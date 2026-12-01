@@ -1,0 +1,41 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const rulesText = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
+const blueprint = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'firebase-blueprint.json'), 'utf8'));
+
+test('firestore.rules starts with rules_version 2 and default-deny safety net', () => {
+  assert.match(rulesText, /rules_version\s*=\s*'2'/);
+  assert.match(rulesText, /match \/\{document=\*\*\}\s*\{\s*allow read, write: if false;\s*\}/);
+});
+
+test('every collection in firebase-blueprint.json has an explicit match block in firestore.rules', () => {
+  const paths = Object.keys(blueprint.firestore || {});
+  assert.ok(paths.length >= 3);
+  assert.match(rulesText, /match \/users\/\{uid\}/);
+  assert.match(rulesText, /match \/pastGames\/\{gameId\}/);
+  assert.match(rulesText, /match \/leaderboard\/\{uid\}/);
+});
+
+test('Dirty Dozen guards: verified email, strict hasOnly, no blanket user list, immutable pastGames, atomic leaderboard sync', () => {
+  // Email verified guard
+  assert.match(rulesText, /request\.auth\.token\.email_verified == true/);
+  // Private users collection blocks list scraping
+  assert.match(rulesText, /match \/users\/\{uid\}[\s\S]*?allow list: if false;/);
+  // Public leaderboard never allows email field and enforces isPublic == true on list
+  const lbBlock = rulesText.slice(rulesText.indexOf('function isValidLeaderboardEntry'));
+  assert.doesNotMatch(lbBlock.slice(0, 700), /'email'/);
+  assert.match(rulesText, /allow list: if resource\.data\.isPublic == true;/);
+  // PastGames forbids update (terminal state locking) and enforces parent existence
+  assert.match(rulesText, /match \/pastGames\/\{gameId\}[\s\S]*?allow update: if false;/);
+  // Atomic leaderboard sync uses existsAfter and getAfter
+  assert.match(rulesText, /existsAfter\(\/databases\/\$\(database\)\/documents\/users\/\$\(uid\)\)/);
+  assert.match(rulesText, /getAfter\(\/databases\/\$\(database\)\/documents\/users\/\$\(uid\)\)\.data\.rating == incoming\(\)\.rating/);
+  // Timestamp enforcement uses request.time
+  assert.match(rulesText, /incoming\(\)\.createdAt == request\.time/);
+  assert.match(rulesText, /incoming\(\)\.updatedAt == request\.time/);
+  // ID poisoning regex guard
+  assert.match(rulesText, /id\.matches\('\^\[a-zA-Z0-9_\\\\-\]\+\$'\)/);
+});

@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#102c25">
+  <title>Napoleon</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script>
+    window.NAPOLEON_WS_URL = 'wss://napoleon-4ufm.onrender.com/ws';
+    window.addEventListener('error', function(e) {
+      const errDiv = document.createElement('div');
+      errDiv.style.cssText = 'position:fixed;top:0;left:0;right:0;background:red;color:white;z-index:99999;padding:10px;font-size:12px;word-break:break-all;';
+      errDiv.textContent = 'Error: ' + e.message + ' at ' + (e.filename || '').split('/').pop() + ':' + e.lineno;
+      document.body.appendChild(errDiv);
+    });
+  </script>
+  <script type="module" src="/app.js?v=50"></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#home" aria-label="Napoleon ホーム">N<span>♠</span></a>
+    <div class="top-actions">
+      <button id="profile-open" class="primary-button profile-nav">プレイヤー登録</button>
+      <button id="account-chip" class="account-chip hidden" type="button"></button>
+    </div>
+  </header>
+
+  <main id="app">
+    <section id="home-screen" class="screen home-screen hero-screen">
+      <div class="space-bg" aria-hidden="true">
+        <div class="space-nebula"></div>
+        <div class="space-stars space-stars-far"></div>
+        <div class="space-stars space-stars-mid"></div>
+        <div class="space-stars space-stars-near"></div>
+      </div>
+      <div class="hero-content">
+        <div class="eyebrow">TRICK-TAKING CARD GAME</div>
+        <h1 class="hero-title">Napoleon</h1>
+        <div class="hero-ace-wrap" aria-hidden="true">
+          <div class="home-ace-spinner">
+            <div class="ace-card">
+              <div class="ace-card-face ace-front">
+                <div class="ace-corner top-left"><span class="ace-rank">A</span><span class="ace-suit-small">♠</span></div>
+                <div class="ace-center">♠</div>
+                <div class="ace-corner bottom-right"><span class="ace-rank">A</span><span class="ace-suit-small">♠</span></div>
+              </div>
+              <div class="ace-card-face ace-back"></div>
+            </div>
+          </div>
+        </div>
+        <button id="home-start" class="hero-start-button" type="button">START</button>
+        <div class="hero-footer">
+          <button id="show-record" class="text-button">PROFILE / RANKINGS</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="mode-select-screen" class="screen mode-select-screen hidden">
+      <div class="space-bg" aria-hidden="true">
+        <div class="space-nebula"></div>
+        <div class="space-stars space-stars-far"></div>
+        <div class="space-stars space-stars-mid"></div>
+        <div class="space-stars space-stars-near"></div>
+      </div>
+      <div class="mode-select-inner">
+        <button class="back-button" data-go-home>← 戻る</button>
+        <div class="eyebrow">SELECT MODE</div>
+        <h1>挑戦するモードを選ぶ</h1>
+
+        <div class="my-rating-container">
+          <div id="my-rating" class="my-rating hidden" aria-label="自分のレート"></div>
+        </div>
+
+        <div id="queue-status-area" class="queue-status-area hidden">
+          <div class="queue-status-text">対戦相手を検索中… <span id="queue-count">1 / 5 人</span></div>
+          <div id="queue-elapsed" class="queue-elapsed">待機中 0:00</div>
+          <button id="cancel-queue-btn" class="quiet-button">キャンセル</button>
+        </div>
+
+        <div class="battle-modes">
+          <article class="mode-card mode-ranked">
+            <div class="mode-mark gold">◆</div>
+            <div class="mode-info">
+              <h2>レートバトル</h2>
+              <p>ランキングに挑む10局の真剣勝負。</p>
+            </div>
+            <div class="mode-action">
+              <button id="start-ranked" class="rank-button">対戦相手を探す</button>
+            </div>
+          </article>
+
+          <article class="mode-card mode-com">
+            <div class="mode-mark green">♠</div>
+            <div class="mode-info">
+              <h2>COM戦</h2>
+              <p>COM4人とすぐに対戦。</p>
+            </div>
+            <div class="mode-action">
+              <button id="start-com" class="primary-button">対戦する</button>
+            </div>
+          </article>
+
+          <article class="mode-card mode-friend">
+            <div class="mode-mark blue">↗</div>
+            <div class="mode-info">
+              <h2>友達対戦</h2>
+              <p>合言葉で対戦。空席にはCOMが入ります。</p>
+            </div>
+            <div class="mode-action mode-friend-controls">
+              <input id="friend-code" maxlength="8" placeholder="合言葉">
+              <button id="create-friend" class="secondary-button">部屋を作る</button>
+              <button id="join-friend" class="quiet-button">参加</button>
+            </div>
+          </article>
+        </div>
+
+        <button id="open-extra-menu" class="extra-menu-btn">
+          <span class="extra-menu-icon">🎮</span>
+          <span>その他の機能（AI指導・過去対局など）</span>
+          <span class="extra-menu-arrow">→</span>
+        </button>
+
+        <section id="lobby-area" class="lobby-area">
+          <div class="lobby-header">
+            <div class="lobby-title">💬 ロビー</div>
+            <div id="concurrent-count" class="concurrent-count">同接: --人</div>
+          </div>
+          <div class="lobby-body">
+            <div class="chat-panel">
+              <div id="chat-log" class="chat-log"></div>
+              <div class="chat-input-row">
+                <input id="chat-input" type="text" maxlength="200" placeholder="メッセージを送信..." autocomplete="off">
+                <button id="chat-send">送信</button>
+              </div>
+            </div>
+          </div>
+          <div id="queue-stats" class="queue-stats"></div>
+        </section>
+
+        <section id="leaderboard" class="leaderboard mode-leaderboard" aria-labelledby="leaderboard-title">
+          <div class="leaderboard-heading">
+            <div><div class="eyebrow">RANKING</div><h2 id="leaderboard-title">TOP PLAYERS</h2></div>
+            <button id="show-ranking" class="leaderboard-count" type="button" aria-expanded="false">VIEW TOP 50</button>
+          </div>
+          <div id="rating-leaders" class="rating-leaders">
+            <div class="leaderboard-loading">LOADING RANKINGS...</div>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <section id="extra-menu-screen" class="screen mode-select-screen hidden">
+      <div class="space-bg" aria-hidden="true">
+        <div class="space-nebula"></div>
+        <div class="space-stars space-stars-far"></div>
+        <div class="space-stars space-stars-mid"></div>
+        <div class="space-stars space-stars-near"></div>
+      </div>
+      <div class="mode-select-inner">
+        <button class="back-button">← 戻る</button>
+        <div class="eyebrow">EXTRA MENU</div>
+        <h1>その他の機能</h1>
+
+        <article class="mode-card mode-quiz">
+          <div class="mode-mark gold">?</div>
+          <div class="mode-info">
+            <h2>何切る問題集</h2>
+            <p>実戦シチュエーションで「何を出すか」「何を捨てるか」の判断を磨く50問。</p>
+          </div>
+          <div class="mode-action">
+            <button id="open-quiz" class="rank-button">挑戦する</button>
+          </div>
+        </article>
+
+        <article class="mode-card mode-training">
+          <div class="mode-mark gold">👨‍🏫</div>
+          <div class="mode-info">
+            <h2>AI指導モード</h2>
+            <p>5人全員の手札を操作し、最適な立ちやカード選択をCOMに教え込みます。</p>
+          </div>
+          <div class="mode-action">
+            <button id="start-training" class="rank-button">開始する</button>
+          </div>
+        </article>
+
+        <article class="mode-card mode-past-games">
+          <div class="mode-mark blue">📜</div>
+          <div class="mode-info">
+            <h2>過去対局</h2>
+            <p>COM戦・レート戦・友人戦の直近10マッチを閲覧・AI分析。</p>
+          </div>
+          <div class="mode-action">
+            <button id="open-past-games" class="secondary-button">履歴を見る</button>
+          </div>
+        </article>
+
+        <article class="mode-card mode-strategy">
+          <div class="mode-mark green">🧠</div>
+          <div class="mode-info">
+            <h2>AI Strategy Lab</h2>
+            <p>AI同士の自己対戦で進化した戦略を確認できます。</p>
+          </div>
+          <div class="mode-action">
+            <button id="open-strategy-lab-from-menu" class="secondary-button">戦略を見る</button>
+          </div>
+        </article>
+
+        <!-- ★ NAPプランラボ（その他メニューへ移動） -->
+        <article class="mode-card mode-nap-lab">
+          <div class="mode-mark gold">🎯</div>
+          <div class="mode-info">
+            <h2>NAPプランラボ</h2>
+            <p>宣言・捨て札・指名・切り順をすべて自分で決め、AIがプラン通りにプレイ。乖離を測定します。</p>
+          </div>
+          <div class="mode-action">
+            <button id="open-nap-plan-lab" class="rank-button">開始する</button>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <section id="profile-screen" class="screen narrow-screen hidden">
+      <button class="back-button" data-go-home>← 戻る</button>
+      <div class="eyebrow">PLAYER CARD</div>
+      <h1>プレイヤー登録</h1>
+      <p class="subcopy">対戦成績を保存するには、プレイヤーIDを登録してください。</p>
+      <form id="profile-form" class="form-card" onsubmit="return false">
+        <label>プレイヤーID<input id="account-id" autocomplete="username" maxlength="20" placeholder="英数字 3〜20文字"></label>
+        <label>パスワード<input id="account-password" type="password" autocomplete="new-password" minlength="8" placeholder="8文字以上"></label>
+        <div class="dorm-profile-inputs">
+          <label>入寮期<select id="reg-dorm-period"></select></label>
+          <label>好きな寮歌（任意）<input id="reg-favorite-song" placeholder="例：都ぞ弥生"></label>
+          <label>主な経歴（任意）<input id="reg-career" placeholder="例：ヤン常委員長"></label>
+          <label>怖い上の年目の「改め」（任意）<input id="reg-scary-senior" placeholder="例：〇〇さん"></label>
+          <label>無限にたべられるもの（任意）<input id="reg-infinite-food" placeholder="例：カレー"></label>
+          <label>好きな立ち（任意）<input id="reg-favorite-standing" placeholder="例：15♠"></label>
+        </div>
+        <div class="form-actions">
+          <button type="button" id="register-account" class="primary-button">新規登録</button>
+          <button type="button" id="login-account" class="secondary-button">ログイン</button>
+        </div>
+        <p class="micro-copy">IDとパスワードを入力して登録してください。</p>
+      </form>
+      <div id="profile-summary" class="profile-summary hidden"></div>
+    </section>
+
+    <section id="game-screen" class="screen game-screen hidden">
+      <div class="game-head">
+        <button id="leave-game" class="back-button">← メニュー</button>
+        <div class="game-meta">
+          <span>第 <b id="round-label">1</b> 局</span>
+          <span id="game-mode-label" class="mode-tag">COM戦</span>
+          <span class="rating-tag"><span id="rating-caption">RATE</span> <b id="rating-label">1000</b></span>
+        </div>
+        <button id="game-log-open" class="game-log-trigger hidden" type="button">局ログ <span id="game-log-count">0</span></button>
+        <div id="phase-label" class="phase-label">準備中</div>
+      </div>
+      <div id="contract-info" class="contract-info hidden" aria-live="polite"></div>
+      <div id="table-message" class="table-message" aria-live="polite">配札しています</div>
+
+      <div id="turn-timer-bar" class="turn-timer-bar hidden" aria-hidden="true">
+        <div id="turn-timer-fill" class="turn-timer-fill"></div>
+        <span id="turn-timer-text" class="turn-timer-text"></span>
+      </div>
+
+      <div class="table-area">
+        <div id="players-ring" class="players-ring"></div>
+        <div id="trick-cards" class="trick-cards" aria-label="場札"></div>
+        <div class="center-table">
+          <div class="center-caption">場札</div>
+          <div id="kitty-view" class="kitty-view"></div>
+          <div id="auction-clock" class="auction-clock hidden"></div>
+        </div>
+        <div id="auction-panel" class="action-panel hidden"></div>
+        <div id="call-panel" class="action-panel hidden"></div>
+        <div id="play-panel" class="action-panel hidden"></div>
+        <div id="result-panel" class="result-panel hidden"></div>
+      </div>
+      <div class="hand-dock" id="hand-dock">
+        <div class="hand-label">あなたの手札 <span id="hand-count"></span></div>
+        <div id="hand" class="hand"></div>
+      </div>
+    </section>
+
+    <section id="training-screen" class="screen training-screen hidden">
+      <div id="training-shell" class="training-shell"></div>
+    </section>
+
+    <section id="records-screen" class="screen narrow-screen hidden">
+      <button class="back-button" data-go-home>← 戻る</button>
+      <div class="eyebrow">PLAYER PROFILE</div>
+      <h1>MY STATS</h1>
+      <div id="records-content" class="records-content"><p class="subcopy">プレイヤー登録すると、レートと対戦履歴を確認できます。</p></div>
+    </section>
+
+    <section id="past-games-screen" class="screen narrow-screen hidden">
+      <button class="back-button" data-go-home>← 戻る</button>
+      <div class="eyebrow">MATCH HISTORY</div>
+      <h1>PAST GAMES</h1>
+      <p class="subcopy">直近10マッチの履歴（自端末のみ保存）。AI分析用JSONもダウンロードできます。</p>
+      <div id="past-games-content" class="past-games-content">
+        <p class="subcopy">読み込み中…</p>
+      </div>
+    </section>
+
+    <section id="strategy-screen" class="screen narrow-screen hidden">
+      <button class="back-button" data-go-home>← 戻る</button>
+      <div class="eyebrow">AI STRATEGY LAB</div>
+      <h1>LEARNED STRATEGIES</h1>
+      <p class="subcopy">AI同士の自己対戦で進化した戦略を定期的に確認できます。</p>
+      <div id="strategy-content" class="strategy-content">
+        <p class="subcopy">戦略を読み込み中…</p>
+      </div>
+    </section>
+
+    <section id="quiz-screen" class="screen quiz-screen hidden">
+      <div id="quiz-progress" class="quiz-progress"></div>
+      <div id="quiz-shell" class="quiz-shell">
+        <div class="quiz-loading">読み込み中…</div>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="game-log-dialog" class="game-log-dialog" aria-labelledby="game-log-title">
+    <div class="game-log-head">
+      <div><div class="eyebrow">GAME LOG</div><h2 id="game-log-title">局ログ</h2></div>
+      <div style="display:flex;gap:8px;">
+        <button id="game-log-download" class="quiet-button" type="button">ログDL</button>
+        <button id="game-log-close" class="quiet-button" type="button">閉じる</button>
+      </div>
+    </div>
+    <div id="game-log-list" class="game-log-list" aria-live="polite"></div>
+  </dialog>
+
+  <div id="toast" class="toast" role="status"></div>
+
+  <dialog id="message-dialog">
+    <div class="dialog-inner">
+      <div id="dialog-eyebrow" class="eyebrow">Napoleon</div>
+      <h2 id="dialog-title"></h2>
+      <div id="dialog-card" class="dialog-card-slot hidden"></div>
+      <p id="dialog-body"></p>
+      <button id="dialog-ok" class="primary-button">OK</button>
+    </div>
+  </dialog>
+</body>
+</html>

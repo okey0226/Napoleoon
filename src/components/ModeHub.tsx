@@ -1,0 +1,940 @@
+import { useEffect, useState } from 'react';
+import {
+  ArrowLeft,
+  Bell,
+  BellRing,
+  BookOpen,
+  Check,
+  ChevronRight,
+  Copy,
+  Cpu,
+  History,
+  MessageSquare,
+  RefreshCw,
+  RotateCcw,
+  Send,
+  Smartphone,
+  Trophy,
+  User,
+  Users,
+  Volume2,
+  VolumeX,
+  WifiOff,
+} from 'lucide-react';
+import type { LeaderboardEntry, ScreenId, UserProfile } from '../types/app.ts';
+import type { RematchPublicView } from '../game/rematch.ts';
+import type { NotificationSettingsState } from '../utils/pushNotifications.ts';
+import { PWAInstallButton } from './PWAInstallButton.tsx';
+import { subscribeLeaderboard } from '../firebase.ts';
+import { buildRoomInviteUrl } from '../utils/profileHelpers.ts';
+import { formatQueueDuration } from '../utils/rankedHelpers.ts';
+import { TURN_FREE_SECONDS, TURN_BANK_SECONDS } from '../game/timers.ts';
+import titleSalonBackdrop from '../assets/images/title_salon_backdrop_1795258754146.jpg';
+import bannerRankedDuel from '../assets/images/banner_ranked_duel_1795258754017.jpg';
+import bannerComTactics from '../assets/images/banner_com_tactics_1795258752406.jpg';
+import bannerFriendLounge from '../assets/images/banner_friend_lounge_1795258753298.jpg';
+
+interface ModeHubProps {
+  mode: 'hub' | 'extra';
+  profile: UserProfile | null;
+  comRating?: number;
+  isOnline: boolean;
+  wsConnected: boolean;
+  presenceCount: number;
+  rankedQueueSize: number;
+  queueStatusText: string | null;
+  queueJoinedAt: number | null;
+  friendLobby: { code: string; count: number; host: boolean } | null;
+  resumableMatch: { matchId: string; mode: 'ranked' | 'friend'; round: number; reconnectToken?: string | null } | null;
+  rematchState: RematchPublicView | null;
+  chatMessages: Array<{ from: string; text: string; at: number }>;
+  muted: boolean;
+  notificationSettings: NotificationSettingsState | null;
+  notificationBusy: boolean;
+  onEnablePush: () => void;
+  onToggleMute: () => void;
+  onOpenRules: () => void;
+  onNavigate: (screen: ScreenId) => void;
+  onStartCom: () => void;
+  onJoinRanked: () => void;
+  onCreateFriend: (code: string) => void;
+  onJoinFriend: (code: string) => void;
+  onStartFriendNow: () => void;
+  onResumeActiveMatch: () => void;
+  onToggleRematchReady: (ready: boolean) => void;
+  onRematchStartNow: () => void;
+  onLeaveRematchGroup: () => void;
+  onCancelQueueOrRoom: () => void;
+  onSendChat: (text: string) => void;
+}
+
+export function ModeHub({
+  mode,
+  profile,
+  comRating = profile?.comRating ?? 1000,
+  isOnline,
+  wsConnected,
+  presenceCount,
+  rankedQueueSize,
+  queueStatusText,
+  queueJoinedAt,
+  friendLobby,
+  resumableMatch,
+  rematchState,
+  chatMessages,
+  muted,
+  notificationSettings,
+  notificationBusy,
+  onEnablePush,
+  onToggleMute,
+  onOpenRules,
+  onNavigate,
+  onStartCom,
+  onJoinRanked,
+  onCreateFriend,
+  onJoinFriend,
+  onStartFriendNow,
+  onResumeActiveMatch,
+  onToggleRematchReady,
+  onRematchStartNow,
+  onLeaveRematchGroup,
+  onCancelQueueOrRoom,
+  onSendChat,
+}: ModeHubProps) {
+  const [friendCode, setFriendCode] = useState('');
+  const [chatText, setChatText] = useState('');
+  const [leaders, setLeaders] = useState<LeaderboardEntry[]>([]);
+  const [showAllLeaders, setShowAllLeaders] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [queueElapsedSec, setQueueElapsedSec] = useState(0);
+  const [socialTab, setSocialTab] = useState<'ranking' | 'chat'>('ranking');
+  const [imgErrors, setImgErrors] = useState<Record<string, boolean>>({});
+
+  const markImgErr = (key: string) => {
+    setImgErrors(prev => (prev[key] ? prev : { ...prev, [key]: true }));
+  };
+
+  useEffect(() => {
+    if (!queueJoinedAt) {
+      setQueueElapsedSec(0);
+      return;
+    }
+    const update = () => setQueueElapsedSec(Math.max(0, Math.floor((Date.now() - queueJoinedAt) / 1000)));
+    update();
+    const iv = setInterval(update, 1000);
+    return () => clearInterval(iv);
+  }, [queueJoinedAt]);
+
+  useEffect(() => {
+    if (mode !== 'hub') return;
+    const unsub = subscribeLeaderboard(
+      rows => setLeaders(rows),
+      () => {},
+    );
+    return () => unsub();
+  }, [mode]);
+
+  const handleCopyInvite = async () => {
+    if (!friendLobby?.code) return;
+    const url = buildRoomInviteUrl(window.location.origin, friendLobby.code);
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedCode(true);
+      setTimeout(() => setCopiedCode(false), 2200);
+    } catch {}
+  };
+
+  // Fallback extra screen if explicitly routed
+  if (mode === 'extra') {
+    return (
+      <div className="relative min-h-[100dvh] bg-[#061310] overflow-hidden">
+        <div className="relative z-10 px-4 sm:px-8 py-6 max-w-4xl mx-auto">
+          <div className="flex items-center justify-between mb-6">
+            <button
+              type="button"
+              onClick={() => onNavigate('hub')}
+              className="min-h-[44px] flex items-center gap-1.5 text-sm text-[#cbd8d1] hover:text-white transition-colors"
+            >
+              <ArrowLeft className="w-4 h-4" />
+              ロビーへ戻る
+            </button>
+          </div>
+          <h1 className="font-display text-3xl sm:text-4xl font-bold text-[#fbf6ea] mb-5">戦績・その他</h1>
+          <div className="game-panel-surface flex items-center justify-between gap-4 p-5 rounded-xl border border-[#e1bc70]/30">
+            <div className="flex items-center gap-3.5">
+              <div className="w-11 h-11 rounded-lg border border-[#e1bc70]/30 bg-[#081a15] flex items-center justify-center shrink-0">
+                <History className="w-5 h-5 text-[#e1bc70]" />
+              </div>
+              <div>
+                <h2 className="text-base font-bold text-white">戦績・対局履歴</h2>
+                <p className="text-xs text-[#9cb5a9] mt-0.5">順位分布・役職別勝率・各局ログを確認</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('past-games')}
+              className="btn-gold-cta min-h-[44px] px-6 py-2 rounded-lg text-[#0b1c16] font-bold text-xs whitespace-nowrap"
+            >
+              開く
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const displayedLeaders = showAllLeaders ? leaders : leaders.slice(0, 6);
+
+  return (
+    <div className="relative min-h-[100dvh] pb-[env(safe-area-inset-bottom)] flex flex-col bg-[#061310] overflow-x-hidden">
+      {/* Ambient Salon Key-Art Backdrop */}
+      <div className="fixed inset-0 pointer-events-none" aria-hidden="true">
+        {!imgErrors.bg && (
+          <img
+            src={titleSalonBackdrop}
+            alt=""
+            referrerPolicy="no-referrer"
+            onError={() => markImgErr('bg')}
+            className="w-full h-full object-cover object-center opacity-25 scale-105 blur-[2px]"
+          />
+        )}
+        <div className="absolute inset-0 bg-gradient-to-b from-[#05120f]/92 via-[#071915]/88 to-[#040d0b]/96" />
+      </div>
+
+      {/* Top Game HUD Bar (3 Zones: Player Nameplate — Clean Nav Links — Presence & Audio) */}
+      <header className="relative z-20 border-b border-[#e1bc70]/20 bg-[#061511]/88 backdrop-blur-md">
+        <div className="max-w-[1380px] mx-auto px-4 sm:px-6 lg:px-8 h-16 sm:h-[72px] flex items-center justify-between gap-4">
+          {/* Zone 1: Player Nameplate (Social Game Top-Left Profile Banner) */}
+          <button
+            type="button"
+            onClick={() => onNavigate('profile')}
+            className="min-h-[46px] flex items-center gap-3 pr-3 py-1 rounded-xl hover:bg-white/5 transition-colors text-left min-w-0 shrink cursor-pointer"
+          >
+            <div className="relative w-10 h-10 sm:w-11 sm:h-11 rounded-xl border border-[#e1bc70]/55 bg-[#0c261f] flex items-center justify-center overflow-hidden shrink-0 shadow-md">
+              {profile?.photoURL ? (
+                <img
+                  src={profile.photoURL}
+                  alt={profile.id}
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                <User className="w-5 h-5 text-[#e1bc70]" />
+              )}
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <span className="text-sm sm:text-[15px] font-bold text-[#fbf6ea] truncate max-w-[130px] sm:max-w-[190px]">
+                  {profile ? profile.id : 'ゲストプレイヤー'}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 text-[11px] text-[#9eb7ab] whitespace-nowrap">
+                {profile ? (
+                  <>
+                    <span className="font-mono-num font-bold text-[#f4d78e]">R{profile.rating}</span>
+                    {profile.dorm && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="truncate max-w-[120px]">{profile.dorm}</span>
+                      </>
+                    )}
+                  </>
+                ) : (
+                  <span className="text-[#e1bc70] font-semibold">Googleでログイン</span>
+                )}
+              </div>
+            </div>
+          </button>
+
+          {/* Zone 2: Clean Single-Line Navigation Links */}
+          <nav className="hidden md:flex items-center gap-7 text-xs font-semibold text-[#c5d6cd]">
+            <button
+              type="button"
+              onClick={() => onNavigate('past-games')}
+              className="min-h-[44px] hover:text-[#f4d78e] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              戦績・履歴
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('strategy')}
+              className="min-h-[44px] hover:text-[#f4d78e] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              AI戦略ラボ
+            </button>
+            <button
+              type="button"
+              onClick={onOpenRules}
+              className="min-h-[44px] hover:text-[#f4d78e] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              ルール
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('profile')}
+              className="min-h-[44px] hover:text-[#f4d78e] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              プロフィール
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('title')}
+              className="min-h-[44px] hover:text-[#f4d78e] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              タイトル
+            </button>
+          </nav>
+
+          {/* Zone 3: Presence Info + PWA Install + Audio Toggle */}
+          <div className="flex items-center gap-2 sm:gap-3.5 shrink-0">
+            <div className="hidden sm:flex items-center gap-2 text-xs text-[#9cb5a9] font-mono-num whitespace-nowrap">
+              <span>オンライン <strong className="text-[#f3f5ef]">{presenceCount}</strong></span>
+              <span aria-hidden="true">·</span>
+              <span>待機 <strong className="text-[#f4d78e]">{rankedQueueSize}/5</strong></span>
+            </div>
+            <PWAInstallButton compact />
+            <button
+              type="button"
+              onClick={onOpenRules}
+              aria-label="ルールを見る"
+              className="md:hidden min-h-[44px] min-w-[44px] flex items-center justify-center text-[#c5d6cd] hover:text-[#f4d78e] transition-colors"
+            >
+              <BookOpen className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={onToggleMute}
+              aria-label={muted ? '音声オン' : '音声オフ'}
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-lg border border-white/10 bg-white/[0.03] hover:border-[#e1bc70]/40 text-[#c5d6cd] hover:text-[#f4d78e] transition-colors cursor-pointer"
+            >
+              {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4 text-[#e1bc70]" />}
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Lobby Content */}
+      <main className="relative z-10 flex-1 w-full max-w-[1380px] mx-auto px-4 sm:px-6 lg:px-8 py-5 sm:py-6 flex flex-col gap-5">
+        {/* Critical Status Banners (Offline / Resumable Match / Active Queue or Room) */}
+        {!isOnline && (
+          <div
+            role="alert"
+            className="p-4 rounded-xl border border-[#ff8b7b]/60 bg-[#361714]/95 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-lg"
+          >
+            <div className="flex items-start gap-3">
+              <WifiOff className="w-5 h-5 text-[#ff9e82] shrink-0 mt-0.5" />
+              <div>
+                <div className="text-sm font-bold text-white">オフラインです</div>
+                <p className="text-xs text-[#ffd2c8] mt-0.5">
+                  ネットワーク接続が切れています。通信回復後にページを再読み込み（リフレッシュ）してください。
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="btn-gold-cta min-h-[44px] px-4 py-2 rounded-lg text-[#0c2019] font-bold text-xs flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              ページを再読み込み
+            </button>
+          </div>
+        )}
+
+        {resumableMatch && (
+          <div className="p-4 rounded-xl border border-[#83e3b4]/55 bg-[#0e3026]/95 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-lg">
+            <div>
+              <div className="text-sm font-bold text-[#9cf0c5]">
+                進行中の{resumableMatch.mode === 'ranked' ? 'レート戦' : '友人戦'}（第{resumableMatch.round}局）があります
+              </div>
+              <p className="text-xs text-[#b7d1c4] mt-0.5">
+                現在の席へそのまま復帰して対局を続けられます。
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onResumeActiveMatch}
+              className="min-h-[44px] px-5 py-2 rounded-lg bg-[#83e3b4] hover:bg-[#9eecc4] text-[#072017] font-bold text-xs flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              対局に復帰する
+            </button>
+          </div>
+        )}
+
+        {rematchState && !queueStatusText && !friendLobby && (
+          <div
+            data-testid="rematch-retention-banner"
+            className="game-panel-surface p-4 rounded-lg border-[1.5px] border-[#83e3b4]/55 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-lg"
+          >
+            <div className="space-y-2 min-w-0">
+              <div className="flex flex-wrap items-center gap-2 text-sm font-bold text-[#9cf0c5]">
+                <RotateCcw className="w-4 h-4 shrink-0" />
+                <span>
+                  前回のメンバーとマッチング維持中（
+                  {rematchState.mode === 'ranked'
+                    ? 'レート戦'
+                    : `友達対戦${rematchState.code ? ` · ${rematchState.code}` : ''}`}
+                  ）
+                </span>
+                <span className="font-mono-num text-xs text-[#f4d78e]">
+                  再戦準備 {rematchState.readyCount}/{rematchState.activeCount}人
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {rematchState.members.map(m => {
+                  const statusLabel =
+                    m.status === 'ready'
+                      ? '再戦準備OK'
+                      : m.status === 'left'
+                        ? '退出'
+                        : m.inLobby
+                          ? 'ロビー待機'
+                          : '結果画面';
+                  const chipCls =
+                    m.status === 'ready'
+                      ? 'border-[#83e3b4]/55 bg-[#0f3529] text-[#a3f4cb]'
+                      : m.status === 'left'
+                        ? 'border-white/10 bg-white/5 text-[#6d8277] line-through'
+                        : 'border-[#e1bc70]/35 bg-[#112620] text-[#dce6e0]';
+                  return (
+                    <span
+                      key={m.seat}
+                      className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-[11px] font-semibold ${chipCls}`}
+                    >
+                      <span className="truncate max-w-[100px]">{m.username}</span>
+                      <span className="text-[10px] opacity-85">{statusLabel}</span>
+                    </span>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                data-testid="lobby-rematch-ready-btn"
+                onClick={() => onToggleRematchReady(rematchState.myStatus !== 'ready')}
+                className={`min-h-[42px] px-4 py-2 rounded-md text-xs font-extrabold whitespace-nowrap cursor-pointer transition-colors ${
+                  rematchState.myStatus === 'ready'
+                    ? 'border border-[#83e3b4]/60 bg-[#123d2f] text-[#a8f5ce] hover:bg-[#184c3b]'
+                    : 'btn-gold-cta text-[#0b1c16]'
+                }`}
+              >
+                <span className="relative z-10">
+                  {rematchState.myStatus === 'ready' ? '再戦待機中（解除）' : '同じメンバーで再戦する'}
+                </span>
+              </button>
+              {rematchState.canStartNow && (
+                <button
+                  type="button"
+                  onClick={onRematchStartNow}
+                  className="btn-bankara-brass-dark min-h-[42px] px-3.5 py-2 rounded-md text-xs font-bold whitespace-nowrap cursor-pointer"
+                >
+                  <span className="relative z-10">COM補充して再戦</span>
+                </button>
+              )}
+              {rematchState.canRequeueGroup && (
+                <button
+                  type="button"
+                  onClick={onRematchStartNow}
+                  className="btn-bankara-brass-dark min-h-[42px] px-3.5 py-2 rounded-md text-xs font-bold whitespace-nowrap cursor-pointer"
+                >
+                  <span className="relative z-10">このメンバーでレート戦募集</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onLeaveRematchGroup}
+                className="btn-bankara-iron min-h-[42px] px-3.5 py-2 rounded-md text-xs font-bold whitespace-nowrap cursor-pointer"
+              >
+                <span className="relative z-10">維持を解除</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {(queueStatusText || friendLobby) && (
+          <div className="game-panel-surface p-4 rounded-lg border-[1.5px] border-[#b89450]/55 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-lg">
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-sm font-bold text-[#f4d78e]">
+                <span>
+                  {friendLobby
+                    ? `ルーム「${friendLobby.code}」 · ${friendLobby.count}/5人`
+                    : queueStatusText}
+                </span>
+                {!friendLobby && queueJoinedAt && (
+                  <span className="font-mono-num text-xs font-semibold text-[#cbe0d5]">
+                    経過 {formatQueueDuration(queueElapsedSec)}
+                  </span>
+                )}
+              </div>
+              {friendLobby && (
+                <div className="text-[11px] text-[#9cb4a8]">
+                  10局戦 · 制限時間なし
+                </div>
+              )}
+              {!friendLobby && (
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-3 text-[11px] text-[#9cb4a8]">
+                    <span className="flex items-center gap-1" aria-label={`待機席 ${rankedQueueSize} / 5`}>
+                      {[0, 1, 2, 3, 4].map(slot => (
+                        <span
+                          key={slot}
+                          className={`w-5 h-1.5 border transition-colors ${
+                            slot < rankedQueueSize
+                              ? 'bg-[#e1bc70] border-[#f8e5ae]/70'
+                              : 'bg-[#09120f] border-white/20'
+                          }`}
+                        />
+                      ))}
+                    </span>
+                    <span>5人揃い次第自動で開始 · 10局戦 · {TURN_FREE_SECONDS}+{TURN_BANK_SECONDS}秒</span>
+                  </div>
+                  <div className="flex items-center gap-1.5 text-[11px] text-[#83e3b4]">
+                    <Smartphone className="w-3.5 h-3.5 shrink-0" />
+                    <span>別アプリへ切り替えても待機を継続します（最大30分）</span>
+                  </div>
+                </div>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {!friendLobby && (
+                notificationSettings?.pushSubscribed ? (
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('profile')}
+                    className="min-h-[40px] px-3 py-2 rounded-md border border-[#83e3b4]/45 bg-[#0e2d23]/90 text-[#83e3b4] text-xs font-bold flex items-center gap-1.5 whitespace-nowrap cursor-pointer hover:bg-[#143a2e] transition-colors"
+                  >
+                    <BellRing className="w-3.5 h-3.5 shrink-0" />
+                    <span>5人集合通知 ON</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={notificationBusy}
+                    onClick={onEnablePush}
+                    className="btn-bankara-brass-dark min-h-[40px] px-3.5 py-2 rounded-md text-xs font-bold flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
+                  >
+                    <Bell className="relative z-10 w-3.5 h-3.5 text-[#f4d78e]" />
+                    <span className="relative z-10">{notificationBusy ? '設定中...' : '5人集合プッシュ通知をON'}</span>
+                  </button>
+                )
+              )}
+              {friendLobby && (
+                <button
+                  type="button"
+                  onClick={handleCopyInvite}
+                  className="btn-bankara-brass-dark min-h-[40px] px-3.5 py-2 rounded-md text-xs font-bold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                >
+                  {copiedCode ? <Check className="relative z-10 w-3.5 h-3.5 text-[#83e3b4]" /> : <Copy className="relative z-10 w-3.5 h-3.5" />}
+                  <span className="relative z-10">{copiedCode ? '招待リンクをコピー済み' : '招待リンクをコピー'}</span>
+                </button>
+              )}
+              {friendLobby?.host && (
+                <button
+                  type="button"
+                  onClick={onStartFriendNow}
+                  className="btn-gold-cta min-h-[40px] px-4 py-2 rounded-md font-extrabold text-xs whitespace-nowrap cursor-pointer"
+                >
+                  <span className="relative z-10">COM補充して開始</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onCancelQueueOrRoom}
+                className="btn-bankara-iron min-h-[40px] px-4 py-2 rounded-md text-xs font-bold whitespace-nowrap cursor-pointer"
+              >
+                <span className="relative z-10">キャンセル</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Asymmetric Game Lobby Stage: 8-Col Dominant Battle Canvas + 4-Col Slim Social Rail */}
+        <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
+          {/* LEFT 8-COL: Giant Hero Mode + Asymmetric 7:5 Secondary Strip */}
+          <div className="lg:col-span-8 flex flex-col gap-4">
+            {/* DOMINANT HERO STAGE: Ranked Battle (Forged Black-Iron & Tarnished Brass Plate) */}
+            <article className="mode-banner-card bankara-hero-plate group relative flex-1 rounded-lg overflow-hidden min-h-[310px] sm:min-h-[370px] lg:min-h-[430px] flex flex-col justify-between p-6 sm:p-9">
+              {/* Background Key Art + Heavy Ink Vignette + Weathered Distress Film */}
+              <div className="absolute inset-0 pointer-events-none" aria-hidden="true">
+                {!imgErrors.ranked && (
+                  <img
+                    src={bannerRankedDuel}
+                    alt=""
+                    referrerPolicy="no-referrer"
+                    onError={() => markImgErr('ranked')}
+                    className="w-full h-full object-cover object-right scale-[1.01] contrast-[1.08] saturate-[0.86] transition-transform duration-500 group-hover:scale-[1.035]"
+                  />
+                )}
+                <div className="absolute inset-0 bg-gradient-to-r from-[#050c0a]/96 via-[#081511]/80 to-[#081511]/20" />
+                <div className="absolute inset-0 bg-gradient-to-t from-[#040a08]/94 via-transparent to-[#040a08]/42" />
+                <div className="bankara-distress-film absolute inset-0 opacity-75" />
+              </div>
+
+              {/* Forged Brass Corner Rivets + Outer Frame Guard */}
+              <span className="bankara-rivet pointer-events-none absolute top-3 left-3 z-20" aria-hidden="true" />
+              <span className="bankara-rivet pointer-events-none absolute top-3 right-3 z-20" aria-hidden="true" />
+              <span className="bankara-rivet pointer-events-none absolute bottom-3 left-3 z-20" aria-hidden="true" />
+              <span className="bankara-rivet pointer-events-none absolute bottom-3 right-3 z-20" aria-hidden="true" />
+              <div className="pointer-events-none absolute top-2 left-2 w-7 h-7 border-t-2 border-l-2 border-[#d4aa58]/70" aria-hidden="true" />
+              <div className="pointer-events-none absolute bottom-2 right-2 w-7 h-7 border-b-2 border-r-2 border-[#d4aa58]/55" aria-hidden="true" />
+
+              {/* Top Row: Queue Status */}
+              <div className="relative z-10 flex items-center justify-between gap-3 pt-1">
+                <div className="inline-flex items-center gap-2 text-xs font-mono-num text-[#d8e0da]">
+                  <Trophy className="w-4 h-4 text-[#e0b862]" />
+                  <span>
+                    待機 <strong className="text-[#f4d78e]">{rankedQueueSize}/5人</strong>
+                  </span>
+                  {!wsConnected && isOnline && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="text-[#ff9e82] font-sans">接続中...</span>
+                    </>
+                  )}
+                </div>
+
+                {/* Live 5-Seat Forged Brass Queue Bars */}
+                <div className="flex items-center gap-1.5" aria-hidden="true">
+                  {[0, 1, 2, 3, 4].map(slot => (
+                    <span
+                      key={slot}
+                      className={`h-2 w-6 sm:w-8 border transition-colors ${
+                        slot < rankedQueueSize
+                          ? 'bg-gradient-to-b from-[#f4d98d] to-[#b5842e] border-[#f8e5ae]/80 shadow-[0_0_8px_rgba(244,215,142,0.55)]'
+                          : 'bg-[#09120f]/90 border-white/20 shadow-[inset_0_1px_2px_rgba(0,0,0,0.9)]'
+                      }`}
+                    />
+                  ))}
+                </div>
+              </div>
+
+              {/* Bottom Focal Anchor: Heavy Engraved Title + Forged Brass CTA */}
+              <div className="relative z-10 mt-auto pt-10 flex flex-col sm:flex-row sm:items-end justify-between gap-5">
+                <div>
+                  <h1 className="text-4xl sm:text-5xl lg:text-[3.5rem] font-black text-[#f8f1e0] tracking-tight leading-none drop-shadow-[0_4px_0_rgba(0,0,0,0.88)]">
+                    レートバトル
+                  </h1>
+                  <div className="bankara-brush-rule mt-3.5 w-28 sm:w-36" />
+                </div>
+
+                <button
+                  type="button"
+                  disabled={!isOnline}
+                  onClick={onJoinRanked}
+                  className="btn-gold-cta min-h-[54px] px-8 py-3.5 rounded-md disabled:opacity-45 font-black tracking-[0.04em] text-sm sm:text-base flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <span className="relative z-10">
+                    {profile ? (queueStatusText ? '対戦相手を検索中...' : 'レート戦を探す') : 'Googleログインして参加'}
+                  </span>
+                  <ChevronRight className="relative z-10 w-5 h-5 stroke-[2.5]" />
+                </button>
+              </div>
+            </article>
+
+            {/* ASYMMETRIC SECONDARY STRIP: 7-Col Forged Bronze Friend Bar + 5-Col Oxidized-Steel COM Tile */}
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 shrink-0">
+              {/* Friend Room Horizontal Plate (7 cols — Burnished Bronze & Black Iron) */}
+              <article className="sm:col-span-7 mode-banner-card bankara-bronze-plate relative rounded-lg overflow-hidden flex flex-col justify-between p-4 sm:p-5 min-h-[150px]">
+                <div className="absolute inset-0 pointer-events-none" aria-hidden="true">
+                  {!imgErrors.friend && (
+                    <img
+                      src={bannerFriendLounge}
+                      alt=""
+                      referrerPolicy="no-referrer"
+                      onError={() => markImgErr('friend')}
+                      className="w-full h-full object-cover object-center opacity-50 contrast-[1.1] saturate-[0.8]"
+                    />
+                  )}
+                  <div className="absolute inset-0 bg-gradient-to-r from-[#060d0b]/96 via-[#0a1612]/86 to-[#0a1612]/58" />
+                  <div className="bankara-distress-film absolute inset-0 opacity-75" />
+                </div>
+
+                {/* Corner Rivets */}
+                <span className="bankara-rivet pointer-events-none absolute top-2.5 right-2.5 z-20 opacity-85" aria-hidden="true" />
+                <span className="bankara-rivet pointer-events-none absolute bottom-2.5 left-2.5 z-20 opacity-70" aria-hidden="true" />
+
+                <div className="relative z-10 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Users className="w-4 h-4 text-[#dfa95b] shrink-0" />
+                    <h2 className="text-lg sm:text-xl font-black text-[#f6efe0] tracking-tight drop-shadow-[0_2px_0_rgba(0,0,0,0.85)]">
+                      友達対戦
+                    </h2>
+                  </div>
+                  <span className="text-[11px] font-bold text-[#e2c286]">制限時間なし</span>
+                </div>
+
+                <div className="relative z-10 mt-4 flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                  <input
+                    type="text"
+                    maxLength={8}
+                    value={friendCode}
+                    onChange={e => setFriendCode(e.target.value.toUpperCase())}
+                    placeholder="合言葉（任意）"
+                    aria-label="合言葉"
+                    className="bankara-input flex-1 min-w-0 min-h-[44px] px-3 py-2 rounded-md text-base sm:text-xs font-mono-num tracking-wider text-[#f5efe2] placeholder-[#7f9389]"
+                  />
+                  <div className="flex gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => onCreateFriend(friendCode)}
+                      className="btn-bankara-brass-dark min-h-[44px] flex-1 sm:flex-initial px-4 py-2 rounded-md text-xs font-extrabold tracking-wide whitespace-nowrap cursor-pointer"
+                    >
+                      <span className="relative z-10">作成</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onJoinFriend(friendCode)}
+                      className="btn-bankara-iron min-h-[44px] flex-1 sm:flex-initial px-4 py-2 rounded-md text-xs font-bold tracking-wide whitespace-nowrap cursor-pointer"
+                    >
+                      <span className="relative z-10">参加</span>
+                    </button>
+                  </div>
+                </div>
+              </article>
+
+              {/* COM Quick Launch Plate (5 cols — Oxidized Steel & Patinated Verdigris Iron) */}
+              <button
+                type="button"
+                data-testid="start-com-btn"
+                onClick={onStartCom}
+                className="sm:col-span-5 mode-banner-card bankara-steel-plate group relative rounded-lg overflow-hidden flex flex-col justify-between p-4 sm:p-5 min-h-[150px] text-left cursor-pointer"
+              >
+                <div className="absolute inset-0 pointer-events-none" aria-hidden="true">
+                  {!imgErrors.com && (
+                    <img
+                      src={bannerComTactics}
+                      alt=""
+                      referrerPolicy="no-referrer"
+                      onError={() => markImgErr('com')}
+                      className="w-full h-full object-cover object-center opacity-55 contrast-[1.12] saturate-[0.78] transition-transform duration-500 group-hover:scale-105"
+                    />
+                  )}
+                  <div className="absolute inset-0 bg-gradient-to-tr from-[#050d0b]/96 via-[#081612]/82 to-[#091814]/38" />
+                  <div className="bankara-distress-film absolute inset-0 opacity-75" />
+                </div>
+
+                {/* Steel Rivets */}
+                <span className="bankara-rivet-steel pointer-events-none absolute top-2.5 right-2.5 z-20" aria-hidden="true" />
+                <span className="bankara-rivet-steel pointer-events-none absolute bottom-2.5 left-2.5 z-20 opacity-75" aria-hidden="true" />
+
+                <div className="relative z-10 flex items-center justify-between gap-2 w-full">
+                  <div className="flex items-center gap-2">
+                    <Cpu className="w-4 h-4 text-[#8adbb4] shrink-0" />
+                    <span className="text-lg sm:text-xl font-black text-[#f4f8f5] tracking-tight drop-shadow-[0_2px_0_rgba(0,0,0,0.85)]">
+                      COM戦
+                    </span>
+                  </div>
+                  <span
+                    data-testid="hub-com-rating"
+                    className="mr-4 px-2 py-0.5 rounded bg-[#05100d]/85 border border-[#8adbb4]/35 font-mono-num text-[11px] font-bold text-[#a3ecc8] whitespace-nowrap"
+                  >
+                    COM R{comRating}
+                  </span>
+                </div>
+
+                <div className="relative z-10 mt-4 w-full flex items-center justify-between pt-2.5 border-t border-[#9ad6ba]/20">
+                  <span className="text-xs font-extrabold tracking-wide text-[#a3ecc8] group-hover:text-[#f4fbf7] transition-colors">
+                    すぐに対戦する
+                  </span>
+                  <span className="btn-bankara-brass-dark w-8 h-8 rounded-md flex items-center justify-center">
+                    <ChevronRight className="relative z-10 w-4 h-4 text-[#9ef0c8] stroke-[2.5]" />
+                  </span>
+                </div>
+              </button>
+            </div>
+          </div>
+
+          {/* RIGHT 4-COL: Slim Tabbed Iron Ranking / Chat Rail + Forged Stats Bar */}
+          <div className="lg:col-span-4 flex flex-col gap-3.5">
+            <section className="game-panel-surface flex-1 flex flex-col rounded-lg border-[1.5px] border-[#b89450]/38 overflow-hidden min-h-[300px]">
+              {/* Recessed Iron Tab Header */}
+              <div className="flex items-center justify-between gap-2 px-3.5 pt-3 pb-2.5 border-b border-[#d4aa58]/18 bg-[#07100e]/65">
+                <div
+                  role="tablist"
+                  aria-label="ロビー情報"
+                  className="inline-flex p-1 rounded-md bg-[#050b09] border border-[#b89450]/25 shadow-[inset_0_2px_5px_rgba(0,0,0,0.85)] gap-1"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={socialTab === 'ranking'}
+                    onClick={() => setSocialTab('ranking')}
+                    className={`min-h-[34px] px-3 py-1 rounded text-xs font-extrabold flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer ${
+                      socialTab === 'ranking'
+                        ? 'bankara-tab-active'
+                        : 'text-[#9eb3a8] hover:text-[#f5efe0]'
+                    }`}
+                  >
+                    <Trophy className="w-3.5 h-3.5" />
+                    ランキング
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={socialTab === 'chat'}
+                    onClick={() => setSocialTab('chat')}
+                    className={`min-h-[34px] px-3 py-1 rounded text-xs font-extrabold flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer ${
+                      socialTab === 'chat'
+                        ? 'bankara-tab-active'
+                        : 'text-[#9eb3a8] hover:text-[#f5efe0]'
+                    }`}
+                  >
+                    <MessageSquare className="w-3.5 h-3.5" />
+                    チャット
+                  </button>
+                </div>
+
+                {socialTab === 'ranking' ? (
+                  leaders.length > 6 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllLeaders(v => !v)}
+                      className="text-xs font-bold text-[#e1bc70] hover:underline whitespace-nowrap cursor-pointer"
+                    >
+                      {showAllLeaders ? '上位6名' : `全${leaders.length}名`}
+                    </button>
+                  )
+                ) : (
+                  <span className="text-[11px] text-[#9cb5a9] font-mono-num whitespace-nowrap">
+                    {presenceCount}人
+                  </span>
+                )}
+              </div>
+
+              {/* Tab Content */}
+              {socialTab === 'ranking' ? (
+                <div className="flex-1 p-3 overflow-y-auto emerald-scroll max-h-[460px]">
+                  {displayedLeaders.length === 0 ? (
+                    <div className="h-full min-h-[160px] flex items-center justify-center text-xs text-[#849b90]">
+                      ランキング記録なし
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {displayedLeaders.map((u, idx) => {
+                        const rankColor =
+                          idx === 0
+                            ? 'text-[#f8dc8c]'
+                            : idx === 1
+                              ? 'text-[#dce6ec]'
+                              : idx === 2
+                                ? 'text-[#e3a87b]'
+                                : 'text-[#8aa296]';
+                        return (
+                          <div
+                            key={u.uid}
+                            className="flex items-center justify-between gap-2 px-3 py-2 rounded-md bg-[#07110e]/90 border border-[#d4aa58]/14 shadow-[inset_0_1px_0_rgba(255,240,195,0.06)]"
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <span className={`font-mono-num text-xs font-bold w-5 text-center shrink-0 ${rankColor}`}>
+                                {idx + 1}
+                              </span>
+                              {u.photoURL ? (
+                                <img
+                                  src={u.photoURL}
+                                  alt=""
+                                  referrerPolicy="no-referrer"
+                                  className="w-6 h-6 rounded-full object-cover border border-[#d4aa58]/35 shrink-0"
+                                />
+                              ) : (
+                                <span className="w-6 h-6 rounded-full bg-[#122620] border border-white/12 flex items-center justify-center shrink-0">
+                                  <User className="w-3 h-3 text-[#9eb5a9]" />
+                                </span>
+                              )}
+                              <span className="text-xs font-bold text-[#f3f5ef] truncate">
+                                {u.displayName}
+                              </span>
+                              {u.dorm && (
+                                <span className="text-[11px] text-[#839c90] truncate hidden xl:inline">
+                                  · {u.dorm}
+                                </span>
+                              )}
+                            </div>
+                            <span className="font-mono-num text-xs font-bold text-[#f4d78e] shrink-0">
+                              {u.rating}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="flex-1 flex flex-col p-3 gap-2.5">
+                  <div className="flex-1 min-h-[200px] max-h-[400px] overflow-y-auto emerald-scroll rounded-md bg-[#060e0c] border border-[#d4aa58]/16 shadow-[inset_0_2px_6px_rgba(0,0,0,0.8)] p-3 space-y-1.5 text-xs">
+                    {chatMessages.length === 0 ? (
+                      <div className="text-[#6d8277]">メッセージなし</div>
+                    ) : (
+                      chatMessages.map((m, i) => (
+                        <div key={i} className="leading-snug">
+                          <span className="font-bold text-[#e1bc70] mr-2">{m.from}</span>
+                          <span className="text-[#dce6e0]">{m.text}</span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                  <form
+                    className="flex gap-2"
+                    onSubmit={e => {
+                      e.preventDefault();
+                      if (!chatText.trim()) return;
+                      onSendChat(chatText.trim());
+                      setChatText('');
+                    }}
+                  >
+                    <input
+                      type="text"
+                      maxLength={200}
+                      value={chatText}
+                      onChange={e => setChatText(e.target.value)}
+                      placeholder="メッセージ"
+                      aria-label="ロビーチャットメッセージ"
+                      className="bankara-input flex-1 min-w-0 min-h-[44px] px-3 py-2 rounded-md text-base sm:text-xs text-white placeholder-[#6d8277]"
+                    />
+                    <button
+                      type="submit"
+                      aria-label="送信"
+                      className="btn-bankara-brass-dark min-h-[44px] min-w-[44px] px-3 py-2 rounded-md text-xs font-bold flex items-center justify-center shrink-0 cursor-pointer"
+                    >
+                      <Send className="relative z-10 w-4 h-4" />
+                    </button>
+                  </form>
+                </div>
+              )}
+            </section>
+
+            {/* Forged-Iron Shortcut Bars (Chronicle + AI Strategy Lab) */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-2.5 shrink-0">
+              <button
+                type="button"
+                data-testid="open-extra-menu"
+                onClick={() => onNavigate('past-games')}
+                className="btn-bankara-iron min-h-[52px] px-4 py-2.5 rounded-lg border-[#b89450]/45 flex items-center justify-between gap-3 text-left shrink-0 cursor-pointer"
+              >
+                <div className="relative z-10 flex items-center gap-2.5 min-w-0">
+                  <History className="w-4 h-4 text-[#e0b862] shrink-0" />
+                  <span className="text-sm font-extrabold tracking-wide text-[#f6efe0] truncate">戦績・対局履歴</span>
+                </div>
+                <ChevronRight className="relative z-10 w-4 h-4 text-[#e0b862] shrink-0" />
+              </button>
+              <button
+                type="button"
+                data-testid="open-strategy-lab"
+                onClick={() => onNavigate('strategy')}
+                className="btn-bankara-iron min-h-[52px] px-4 py-2.5 rounded-lg border-[#83e3b4]/35 flex items-center justify-between gap-3 text-left shrink-0 cursor-pointer"
+              >
+                <div className="relative z-10 flex items-center gap-2.5 min-w-0">
+                  <Cpu className="w-4 h-4 text-[#83e3b4] shrink-0" />
+                  <span className="text-sm font-extrabold tracking-wide text-[#f6efe0] truncate">AI戦略ラボ・判断解説</span>
+                </div>
+                <ChevronRight className="relative z-10 w-4 h-4 text-[#83e3b4] shrink-0" />
+              </button>
+            </div>
+          </div>
+        </div>
+      </main>
+    </div>
+  );
+}

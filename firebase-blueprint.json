@@ -1,0 +1,237 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private authenticated player profile including email, ratings, and aggregate match counters.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24,
+          "description": "In-game player display name."
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "Optional Google profile avatar URL."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 128,
+          "description": "Private Google account email address (owner-only)."
+        },
+        "dorm": {
+          "type": "string",
+          "maxLength": 24,
+          "description": "Optional affiliation or dormitory tag."
+        },
+        "rating": {
+          "type": "number",
+          "description": "Online ranked match ELO rating."
+        },
+        "games": {
+          "type": "number",
+          "description": "Total online ranked matches played."
+        },
+        "wins": {
+          "type": "number",
+          "description": "Total online ranked 1st-place finishes."
+        },
+        "comRating": {
+          "type": "number",
+          "description": "COM match rating."
+        },
+        "comGames": {
+          "type": "number",
+          "description": "Total COM matches played."
+        },
+        "comWins": {
+          "type": "number",
+          "description": "Total COM 1st-place finishes."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of account creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last profile update."
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "photoURL",
+        "email",
+        "dorm",
+        "rating",
+        "games",
+        "wins",
+        "comRating",
+        "comGames",
+        "comWins",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LeaderboardEntry": {
+      "title": "LeaderboardEntry",
+      "description": "Public PII-free player projection for the Napoleon rating leaderboard.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the ranked player."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24,
+          "description": "Public player display name."
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "Optional public avatar URL."
+        },
+        "dorm": {
+          "type": "string",
+          "maxLength": 24,
+          "description": "Optional affiliation or dormitory tag."
+        },
+        "rating": {
+          "type": "number",
+          "description": "Online ranked ELO rating."
+        },
+        "games": {
+          "type": "number",
+          "description": "Total online ranked matches played."
+        },
+        "wins": {
+          "type": "number",
+          "description": "Total online ranked 1st-place finishes."
+        },
+        "isPublic": {
+          "type": "boolean",
+          "description": "Explicit visibility flag required to be true for public leaderboard entries."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last leaderboard sync."
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "photoURL",
+        "dorm",
+        "rating",
+        "games",
+        "wins",
+        "isPublic",
+        "updatedAt"
+      ]
+    },
+    "PastGameRecord": {
+      "title": "PastGameRecord",
+      "description": "Immutable owner-only record of a completed Napoleon match including round statistics.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique match record identifier matching document ID."
+        },
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "endedAt": {
+          "type": "number",
+          "description": "Epoch milliseconds when the match ended."
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["com", "ranked", "friend"],
+          "description": "Match mode."
+        },
+        "scores": {
+          "type": "array",
+          "description": "Final cumulative scores for all 5 seats."
+        },
+        "playerNames": {
+          "type": "array",
+          "description": "Display names for all 5 seats."
+        },
+        "mySeat": {
+          "type": "number",
+          "description": "Seat index (0-4) of the recording user."
+        },
+        "myPlacement": {
+          "type": "number",
+          "description": "Final placement (1-5) of the recording user."
+        },
+        "ratingDelta": {
+          "type": "number",
+          "description": "Rating change applied from this match."
+        },
+        "rounds": {
+          "type": "array",
+          "description": "Per-round contract, outcome, role, and suit trick statistics."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when saved."
+        }
+      },
+      "required": [
+        "id",
+        "uid",
+        "endedAt",
+        "mode",
+        "scores",
+        "playerNames",
+        "mySeat",
+        "myPlacement",
+        "ratingDelta",
+        "rounds",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private authenticated user profile documents (owner-only read/write, PII isolated)."
+    },
+    "/leaderboard/{uid}": {
+      "schema": { "$ref": "#/entities/LeaderboardEntry" },
+      "description": "Public PII-free leaderboard projections synced atomically with /users/{uid}."
+    },
+    "/users/{uid}/pastGames/{gameId}": {
+      "schema": { "$ref": "#/entities/PastGameRecord" },
+      "description": "Owner-only immutable match history subcollection under each user."
+    }
+  }
+}

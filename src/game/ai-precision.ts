@@ -1,0 +1,1504 @@
+// ai-precision.ts — Fine-Grained Zero-Blunder & Conditional EV Precision Engine
+// Implements exact situation-specific logic with zero hand-waving:
+//   1. Same-2 Edge Cases (any-seat enemy Same-2 void-break, ally Same-2 void self-destruct prevention, promoted-master Same-2 guard)
+//   2. Color Contract Trump-Pull vs Side-Suit-2 Exact 6-Pattern Conditional Sequencing
+//   3. Yoromeki (♥Q) × Mighty (♠A) Behind-Seats-Only Conditional Risk & ♥Q Guard Protection
+//   4. Color Overruff/Underruff Seat-Order Filter, Napoleon-Aware Secret Deputy Stealth, & Mid-Game All-Take Reserve
+//   5. Next-Trick Lead-Seat Tempo Control (Napoleon 上家/下家 Positional Geometry — Zero Meta-Signaling)
+//   6. Endgame 100% Guaranteed-Win Proof Guard & Risk-Averse CVaR Selection
+//   7. Negative Max-Rank Inference & Napoleon Discarded-Kitty Realistic Prior Sampling
+//   8. Auction-Conditioned Opponent Hand Sampler for Discard & Deputy Call Rollouts
+
+import {
+  SUITS,
+  RANKS,
+  sameColorSuitOf,
+  isSameColorSuit,
+  type BidSignalInfo,
+  type BidSuit,
+  type Card,
+  type Contract,
+  type Suit,
+  type TrickEntry,
+} from './constants.ts';
+
+const RANK_IDX: Record<string, number> = {};
+for (let i = 0; i < RANKS.length; i++) RANK_IDX[RANKS[i]] = i;
+
+const IS_FACE: Record<string, boolean> = { '10': true, J: true, Q: true, K: true, A: true };
+
+const SUIT_RANK_IDS: Record<Suit, string[]> = {
+  '♣': RANKS.map(r => `♣${r}`),
+  '♦': RANKS.map(r => `♦${r}`),
+  '♥': RANKS.map(r => `♥${r}`),
+  '♠': RANKS.map(r => `♠${r}`),
+};
+
+function isFace(c: Card): boolean {
+  return !!IS_FACE[c.rank];
+}
+
+function isTrump(contract: { suit?: string } | null | undefined, c: Card): boolean {
+  return !!contract && contract.suit !== 'NT' && c.suit === contract.suit;
+}
+
+function isRoleCard(c: Card, contract: { suit?: string } | null | undefined): boolean {
+  if (c.id === '♠A' || c.id === '♥Q') return true;
+  if (!contract || !contract.suit || contract.suit === 'NT') return false;
+  return c.rank === 'J' && (c.suit === contract.suit || isSameColorSuit(c.suit, contract.suit));
+}
+
+function powerWithSameTwoMode(
+  contract: { suit?: string } | null | undefined,
+  trickNo: number,
+  card: Card,
+  trick: TrickEntry[],
+  allowSameTwo: boolean,
+): number {
+  const led = trick.length > 0 ? trick[0].card.suit : card.suit;
+  let allSame = true;
+  let mighty = false;
+  for (let i = 0; i < trick.length; i++) {
+    const tc = trick[i].card;
+    if (tc.suit !== led) allSame = false;
+    if (tc.id === '♠A') mighty = true;
+  }
+  if (mighty && card.id === '♥Q') return 10000;
+  if (card.id === '♠A') return 9000;
+  if (contract && contract.suit && contract.suit !== 'NT' && card.rank === 'J') {
+    if (card.suit === contract.suit) return 8000;
+    if (isSameColorSuit(card.suit, contract.suit)) return 7000;
+  }
+  if (allowSameTwo && trickNo > 0 && allSame && card.suit === led && card.rank === '2') return 6000;
+  if (isTrump(contract, card)) return 5000 + (RANK_IDX[card.rank] ?? 0);
+  if (card.suit === led) return 3000 + (RANK_IDX[card.rank] ?? 0);
+  return 1000 + (RANK_IDX[card.rank] ?? 0);
+}
+
+function winnerWithSameTwoMode(
+  contract: { suit?: string } | null | undefined,
+  trickNo: number,
+  trick: TrickEntry[],
+  allowSameTwo: boolean,
+): TrickEntry | null {
+  if (!trick.length) return null;
+  let best = trick[0];
+  let bestPow = powerWithSameTwoMode(contract, trickNo, best.card, trick, allowSameTwo);
+  for (let i = 1; i < trick.length; i++) {
+    const p = powerWithSameTwoMode(contract, trickNo, trick[i].card, trick, allowSameTwo);
+    if (p > bestPow) {
+      bestPow = p;
+      best = trick[i];
+    }
+  }
+  return best;
+}
+
+function countUnseenInSuit(suit: Suit, hand: Card[], seenIds?: Set<string>, trick?: TrickEntry[]): number {
+  const ids = SUIT_RANK_IDS[suit];
+  let mask = 0;
+  for (let i = 0; i < hand.length; i++) {
+    if (hand[i].suit === suit) mask |= 1 << (RANK_IDX[hand[i].rank] ?? 0);
+  }
+  if (trick) {
+    for (let i = 0; i < trick.length; i++) {
+      if (trick[i].card.suit === suit) mask |= 1 << (RANK_IDX[trick[i].card.rank] ?? 0);
+    }
+  }
+  let unseen = 0;
+  for (let r = 0; r < 13; r++) {
+    if ((mask & (1 << r)) !== 0) continue;
+    if (seenIds && seenIds.has(ids[r])) continue;
+    unseen++;
+  }
+  return unseen;
+}
+
+function isHighestUnseenInSuit(card: Card, hand: Card[], seenIds?: Set<string>, trick?: TrickEntry[]): boolean {
+  if (card.rank === 'A') return true;
+  if (!seenIds) return false;
+  const myIdx = RANK_IDX[card.rank] ?? 0;
+  const ids = SUIT_RANK_IDS[card.suit];
+  let mask = 0;
+  for (let i = 0; i < hand.length; i++) {
+    if (hand[i].suit === card.suit) mask |= 1 << (RANK_IDX[hand[i].rank] ?? 0);
+  }
+  if (trick) {
+    for (let i = 0; i < trick.length; i++) {
+      if (trick[i].card.suit === card.suit) mask |= 1 << (RANK_IDX[trick[i].card.rank] ?? 0);
+    }
+  }
+  for (let r = myIdx + 1; r < 13; r++) {
+    if ((mask & (1 << r)) !== 0) continue;
+    if (!seenIds.has(ids[r])) return false;
+  }
+  return true;
+}
+
+const LOG_FACT: number[] = new Array(53).fill(0);
+for (let i = 1; i <= 52; i++) LOG_FACT[i] = LOG_FACT[i - 1] + Math.log(i);
+
+function logChoose(n: number, k: number): number {
+  if (k < 0 || k > n || n > 52) return -Infinity;
+  return LOG_FACT[n] - LOG_FACT[k] - LOG_FACT[n - k];
+}
+
+/**
+ * Exact inclusion-exclusion probability that ALL 4 other seats hold at least 1 card of a suit
+ * when `remCards` unseen cards of that suit are distributed across 4 hands of size `handLen`
+ * (out of `totalPool` unknown cards = 4 * handLen + unknownKitty).
+ */
+export function computeAllFourFollowProb(
+  remCards: number,
+  handLen: number,
+  knownVoidCount: number,
+  unknownKitty = 0,
+): number {
+  if (knownVoidCount > 0) return 0;
+  if (remCards < 4) return 0;
+  const h = Math.max(1, handLen);
+  const N = Math.max(remCards, 4 * h + Math.max(0, unknownKitty));
+  if (remCards > N) return 0;
+
+  const logDen = logChoose(N, remCards);
+  if (!Number.isFinite(logDen)) return 0;
+
+  const pVoid1 = N - h >= remCards ? Math.exp(logChoose(N - h, remCards) - logDen) : 0;
+  const pVoid2 = N - 2 * h >= remCards ? Math.exp(logChoose(N - 2 * h, remCards) - logDen) : 0;
+  const pVoid3 = N - 3 * h >= remCards ? Math.exp(logChoose(N - 3 * h, remCards) - logDen) : 0;
+  const pVoid4 = N - 4 * h >= remCards ? Math.exp(logChoose(N - 4 * h, remCards) - logDen) : 0;
+
+  const pAtLeastOneVoid = 4 * pVoid1 - 6 * pVoid2 + 4 * pVoid3 - pVoid4;
+  return Math.max(0, Math.min(1, 1 - pAtLeastOneVoid));
+}
+
+// ==========================================
+// 1. Same-2 Exact Edge-Case Precision Engine
+// ==========================================
+
+export interface MasterSameTwoVulnerability {
+  vulnerable: boolean;
+  isPromotedNonAce: boolean;
+  firstRound: boolean;
+  unseenSuit: number;
+}
+
+const NOT_VULN_MASTER: MasterSameTwoVulnerability = Object.freeze({
+  vulnerable: false,
+  isPromotedNonAce: false,
+  firstRound: false,
+  unseenSuit: 0,
+});
+
+/**
+ * Generalized Same-2 Vulnerability Guard:
+ * Protects NOT ONLY non-♠A Aces, but ALSO promoted suit masters (e.g., promoted K when A is seen,
+ * promoted Q when A & K are seen) from getting ambushed by an unseen `2` behind us!
+ */
+export function isMasterVulnerableToSameTwo(
+  card: Card,
+  seat: number,
+  hand: Card[],
+  trick: TrickEntry[],
+  trickNo: number,
+  contract: Contract | null | undefined,
+  voids: Array<Record<string, boolean>> | undefined,
+  seenIds?: Set<string>,
+): MasterSameTwoVulnerability {
+  if (trickNo <= 0 || card.id === '♠A' || card.rank === '2') return NOT_VULN_MASTER;
+  if (isRoleCard(card, contract)) return NOT_VULN_MASTER;
+  // Only protect Aces and promoted Kings/Queens (never 10/J)
+  if (card.rank !== 'A' && card.rank !== 'K' && card.rank !== 'Q') return NOT_VULN_MASTER;
+  // If we hold a higher boss card in the same suit (e.g. A+K), leading K protects A and signals AK in NT
+  if (card.rank === 'K' && hand.some(h => h.suit === card.suit && h.rank === 'A')) return NOT_VULN_MASTER;
+  if (card.rank === 'Q' && hand.some(h => h.suit === card.suit && (h.rank === 'A' || h.rank === 'K'))) return NOT_VULN_MASTER;
+
+  const isMaster = isHighestUnseenInSuit(card, hand, seenIds, trick);
+  if (!isMaster) return NOT_VULN_MASTER;
+
+  const suit = card.suit;
+  const ids = SUIT_RANK_IDS[suit];
+  const twoId = ids[0];
+  for (let i = 0; i < hand.length; i++) if (hand[i].id === twoId) return NOT_VULN_MASTER;
+  if (seenIds?.has(twoId)) return NOT_VULN_MASTER;
+  for (let i = 0; i < trick.length; i++) if (trick[i].card.id === twoId) return NOT_VULN_MASTER;
+
+  let inHandMask = 0;
+  for (let k = 0; k < hand.length; k++) {
+    if (hand[k].suit === suit) inHandMask |= 1 << (RANK_IDX[hand[k].rank] ?? 0);
+  }
+  let inTrickMask = 0;
+  for (let k = 0; k < trick.length; k++) {
+    if (trick[k].card.suit === suit) inTrickMask |= 1 << (RANK_IDX[trick[k].card.rank] ?? 0);
+  }
+  let unseenSuit = 0;
+  let priorPlayed = 0;
+  for (let r = 0; r < 13; r++) {
+    const bit = 1 << r;
+    if ((inHandMask & bit) !== 0 || (inTrickMask & bit) !== 0) continue;
+    if (seenIds?.has(ids[r])) priorPlayed++;
+    else unseenSuit++;
+  }
+  const firstRound = priorPlayed < 4;
+  const isPromotedNonAce = card.rank !== 'A';
+  // For promoted non-Ace masters (K/Q), only guard on 1st round of the suit when enough cards remain for Same-2 ambush!
+  // Never block Round-2+ promoted trump/side Kings (e.g. ♥K after ♥A pulled trumps on Trick 0).
+  if (isPromotedNonAce && (!firstRound || unseenSuit < 6)) {
+    return { vulnerable: false, isPromotedNonAce, firstRound, unseenSuit };
+  }
+
+  if (trick.length === 0) {
+    for (let s = 0; s < 5; s++) {
+      if (s !== seat && voids?.[s]?.[suit]) return { vulnerable: false, isPromotedNonAce, firstRound, unseenSuit };
+    }
+    if (unseenSuit < 4) return { vulnerable: false, isPromotedNonAce, firstRound, unseenSuit };
+    return { vulnerable: true, isPromotedNonAce, firstRound, unseenSuit };
+  }
+
+  if (trick.length >= 4) return { vulnerable: false, isPromotedNonAce, firstRound, unseenSuit };
+  const ledSuit = trick[0].card.suit;
+  if (suit !== ledSuit) return { vulnerable: false, isPromotedNonAce, firstRound, unseenSuit };
+  for (let i = 0; i < trick.length; i++) {
+    if (trick[i].card.suit !== ledSuit) return { vulnerable: false, isPromotedNonAce, firstRound, unseenSuit };
+  }
+  const seatsBehindCount = 4 - trick.length;
+  for (let k = trick.length + 1; k < 5; k++) {
+    const s = (trick[0].seat + k) % 5;
+    if (voids?.[s]?.[ledSuit]) return { vulnerable: false, isPromotedNonAce, firstRound, unseenSuit };
+  }
+  if (unseenSuit < seatsBehindCount) return { vulnerable: false, isPromotedNonAce, firstRound, unseenSuit };
+  return { vulnerable: true, isPromotedNonAce, firstRound, unseenSuit };
+}
+
+export interface SameTwoVoidAnalysis {
+  /** Enemy played Same-2 (in ANY position 1..4!) and is currently winning via Same-2 while I am void -> can break! */
+  enemySameTwoActive: boolean;
+  /** Best non-trump void-breaking card that immediately restores a teammate to the lead without wasting trumps */
+  recommendedEnemyBreakCard: Card | null;
+  /** Ally played Same-2 (in ANY position 1..4!) and is currently winning via Same-2, BUT I am void so ANY card I play kills ally's 2! */
+  allySameTwoSelfDestruct: boolean;
+  /** Who wins once Same-2 collapses due to my mandatory off-suit play */
+  postBreakWinnerSeat: number;
+  /** True when my unavoidable void collapse resurrects an ENEMY card (e.g. enemy's ♦A) as the true winner! */
+  resurrectsEnemyWinner: boolean;
+}
+
+/**
+ * Exact Same-2 Void Interaction Analyzer:
+ * Handles BOTH critical edge cases:
+ *  (A) Enemy plays Same-2 in 1st, 2nd, 3rd, OR 4th seat -> void player breaks allSameSuit with a cheap off-suit card to rescue ally's A/K!
+ *  (B) Ally plays Same-2 in 1st, 2nd, 3rd, OR 4th seat -> void player CANNOT follow suit, so ally's Same-2 WILL collapse!
+ *      Prevents the catastrophic blunder of smearing face cards onto a doomed ally Same-2 and resurrecting enemy's A!
+ */
+export function analyzeSameTwoVoidInteraction(params: {
+  seat: number;
+  pool: Card[];
+  trick: TrickEntry[];
+  trickNo: number;
+  contract: Contract;
+  isTeammateSeat: (s: number) => boolean;
+  isLast: boolean;
+  allEnemiesPlayed: boolean;
+  avoidAllTake: boolean;
+  tryTrapAllTake: boolean;
+  mightyOut: boolean;
+  followSuitCounts: Record<string, number>;
+  myTrumpCount: number;
+}): SameTwoVoidAnalysis {
+  const none: SameTwoVoidAnalysis = {
+    enemySameTwoActive: false,
+    recommendedEnemyBreakCard: null,
+    allySameTwoSelfDestruct: false,
+    postBreakWinnerSeat: -1,
+    resurrectsEnemyWinner: false,
+  };
+  const { seat, pool, trick, trickNo, contract, isTeammateSeat, isLast, allEnemiesPlayed, avoidAllTake, tryTrapAllTake, mightyOut, followSuitCounts, myTrumpCount } = params;
+  if (trickNo <= 0 || trick.length === 0 || pool.length === 0) return none;
+
+  const ledSuit = trick[0].card.suit;
+  // Must be void in ledSuit for off-suit void-breaking / self-destruction to occur
+  const isVoidInLed = pool.every(c => c.suit !== ledSuit);
+  if (!isVoidInLed) return none;
+
+  // All cards played BEFORE me must currently match ledSuit for Same-2 to be provisionally live
+  for (let i = 0; i < trick.length; i++) {
+    if (trick[i].card.suit !== ledSuit) return none;
+  }
+
+  // Evaluate provisional winner WITH Same-2 active vs WITHOUT Same-2
+  const withTwoWinner = winnerWithSameTwoMode(contract, trickNo, trick, true);
+  if (!withTwoWinner) return none;
+  const twoIsProvisionalWinner = withTwoWinner.card.suit === ledSuit && withTwoWinner.card.rank === '2';
+  if (!twoIsProvisionalWinner) return none;
+
+  const withoutTwoWinner = winnerWithSameTwoMode(contract, trickNo, trick, false);
+  const postBreakSeat = withoutTwoWinner ? withoutTwoWinner.seat : -1;
+
+  // Case B: ALLY currently holds provisional win via Same-2, but I am VOID -> ally's Same-2 WILL die!
+  if (isTeammateSeat(withTwoWinner.seat)) {
+    const resurrectsEnemy = postBreakSeat >= 0 && !isTeammateSeat(postBreakSeat);
+    return {
+      enemySameTwoActive: false,
+      recommendedEnemyBreakCard: null,
+      allySameTwoSelfDestruct: true,
+      postBreakWinnerSeat: postBreakSeat,
+      resurrectsEnemyWinner: resurrectsEnemy,
+    };
+  }
+
+  // Case A: ENEMY holds provisional win via Same-2 (in ANY seat 1..4!) -> can I void-break to restore a teammate?
+  const postBreakCard = withoutTwoWinner?.card;
+  const restoredCardStrong =
+    isLast ||
+    allEnemiesPlayed ||
+    (!!postBreakCard && (postBreakCard.rank === 'A' || postBreakCard.rank === 'K' || isTrump(contract, postBreakCard) || isRoleCard(postBreakCard, contract)));
+  if (postBreakSeat >= 0 && isTeammateSeat(postBreakSeat) && restoredCardStrong && !avoidAllTake && !tryTrapAllTake) {
+    // Non-trump, non-role off-suit card collapses enemy Same-2 without spending a trump!
+    const nonTrumpBreakers = pool.filter(c =>
+      c.suit !== ledSuit &&
+      !isTrump(contract, c) &&
+      !isRoleCard(c, contract) &&
+      !(c.id === '♥Q' && !mightyOut),
+    );
+    if (nonTrumpBreakers.length > 0) {
+      // If 5th seat or all enemies already played: smear a safe non-master loser face card while breaking Same-2!
+      if (isLast || allEnemiesPlayed) {
+        const safeFaceFeed = nonTrumpBreakers
+          .filter(c => isFace(c) && c.rank !== 'A')
+          .sort((a, b) => (RANK_IDX[a.rank] ?? 0) - (RANK_IDX[b.rank] ?? 0))[0];
+        if (safeFaceFeed) {
+          return {
+            enemySameTwoActive: true,
+            recommendedEnemyBreakCard: safeFaceFeed,
+            allySameTwoSelfDestruct: false,
+            postBreakWinnerSeat: postBreakSeat,
+            resurrectsEnemyWinner: false,
+          };
+        }
+      }
+      // Otherwise pick the cheapest non-face, non-2 breaker (preferring singleton void creation when holding trumps)
+      const nonFaceBreakers = nonTrumpBreakers.filter(c => !isFace(c));
+      const candidatePool = nonFaceBreakers.length > 0 ? nonFaceBreakers : nonTrumpBreakers;
+      const chosen = candidatePool.slice().sort((a, b) => {
+        const aTwo = a.rank === '2' ? 100 : 0;
+        const bTwo = b.rank === '2' ? 100 : 0;
+        const aAce = a.rank === 'A' ? 200 : 0;
+        const bAce = b.rank === 'A' ? 200 : 0;
+        const aVoidCreate = contract.suit !== 'NT' && myTrumpCount >= 1 && !isFace(a) && followSuitCounts[a.suit] === 1 ? -15 : 0;
+        const bVoidCreate = contract.suit !== 'NT' && myTrumpCount >= 1 && !isFace(b) && followSuitCounts[b.suit] === 1 ? -15 : 0;
+        const aScore = aTwo + aAce + aVoidCreate + (RANK_IDX[a.rank] ?? 0);
+        const bScore = bTwo + bAce + bVoidCreate + (RANK_IDX[b.rank] ?? 0);
+        return aScore - bScore;
+      })[0];
+      return {
+        enemySameTwoActive: true,
+        recommendedEnemyBreakCard: chosen,
+        allySameTwoSelfDestruct: false,
+        postBreakWinnerSeat: postBreakSeat,
+        resurrectsEnemyWinner: false,
+      };
+    }
+  }
+
+  return {
+    enemySameTwoActive: true,
+    recommendedEnemyBreakCard: null,
+    allySameTwoSelfDestruct: false,
+    postBreakWinnerSeat: postBreakSeat,
+    resurrectsEnemyWinner: postBreakSeat >= 0 && !isTeammateSeat(postBreakSeat),
+  };
+}
+
+// ==========================================
+// 2. Color Contract: Trump-Pull vs Side-Suit-2 Exact Sequencing Engine
+// ==========================================
+
+export type ColorTrumpVsSideTwoPattern =
+  | 'NONE'
+  | 'TRICK0_PROTECT_A_PLUS_2'
+  | 'ROCK_SOLID_TRUMP_SWEEP'
+  | 'KILLER_BLOCKED'
+  | 'LOW_R_OR_POST_ROUND2_SKIP'
+  | 'GOLDEN_WINDOW_A_PLUS_2'
+  | 'GOLDEN_WINDOW_THIN_TRUMP'
+  | 'GOLDEN_WINDOW_SIDE_TWO'
+  | 'TRAP_HOLD_OVER_LEAD'
+  | 'DEPUTY_GOLDEN_SIDE_TWO';
+
+export interface SideTwoSequenceDecision {
+  suit: Suit;
+  pattern: ColorTrumpVsSideTwoPattern;
+  trueRemainingInSuit: number;
+  allFollowProb: number;
+  killerThreat: 'NONE' | 'URA_J' | 'MIGHTY';
+  /** Additive score adjustment for leading this side-suit's `2` */
+  sideTwoLeadAdj: number;
+  /** Additive score adjustment for leading this side-suit's `A` on Trick 0 (negative when protecting A+2!) */
+  sameSuitAceTrick0Adj: number;
+  /** Additive score adjustment for trump leads (positive when sweep/blocked, negative when golden window prefers side-2 first!) */
+  trumpLeadAdj: number;
+}
+
+/**
+ * Fine-grained 6-pattern conditional analyzer for Color contracts:
+ * Computes exact EV-optimal ordering between pulling trumps and leading a side-suit `2`.
+ */
+export function evaluateColorTrumpVsSideTwo(params: {
+  seat: number;
+  hand: Card[];
+  contract: Contract;
+  trickNo: number;
+  voids: Array<Record<string, boolean>>;
+  seenIds?: Set<string>;
+  isNap: boolean;
+  isDeputy: boolean;
+  myTrumpCount: number;
+  unseenTrumps: number;
+  hasTrumpJ: boolean;
+  hasSameColorJ: boolean;
+  hasTrumpA: boolean;
+  sideMasters: number;
+  napNeed: number;
+  suitCounts: Record<string, number>;
+  /** Exact known kitty cards if Napoleon (optional; if omitted, uses seenIds which already includes Napoleon's discardedKitty!) */
+  unknownKittyCount: number;
+}): Partial<Record<Suit, SideTwoSequenceDecision>> {
+  const out: Partial<Record<Suit, SideTwoSequenceDecision>> = {};
+  const {
+    seat, hand, contract, trickNo, voids, seenIds, isNap, isDeputy,
+    myTrumpCount, unseenTrumps, hasTrumpJ, hasSameColorJ, hasTrumpA,
+    sideMasters, napNeed, suitCounts, unknownKittyCount,
+  } = params;
+
+  if (!contract || contract.suit === 'NT') return out;
+  if (!isNap && !isDeputy) return out;
+
+  const trump = contract.suit as Suit;
+  const sameColor = sameColorSuitOf(trump);
+
+  // Count how many trumps have already been played/seen (outside my hand) to detect the Round-2 discard cliff!
+  const trumpsPlayed = 13 - myTrumpCount - unseenTrumps;
+
+  // Estimate Napoleon's rock-solid trump sweep readiness
+  const highTrumpHonors = (hasTrumpJ ? 1 : 0) + (hasSameColorJ ? 1 : 0) + (hasTrumpA ? 1 : 0);
+  const hasMighty = hand.some(c => c.id === '♠A');
+  const rockSolidSweep =
+    isNap &&
+    (
+      (myTrumpCount >= 5 && highTrumpHonors >= 2 && (sideMasters >= 1 || hasMighty)) ||
+      (myTrumpCount >= 6 && highTrumpHonors >= 1) ||
+      (myTrumpCount >= 4 && unseenTrumps <= 4 && highTrumpHonors >= 2 && sideMasters >= 2) ||
+      (napNeed <= 3 && myTrumpCount >= 3 && highTrumpHonors >= 1)
+    );
+
+  // Thin-trump Napoleon who risks running out of trumps if pulling aggressively
+  const thinTrumpNap =
+    isNap &&
+    ((myTrumpCount <= 3 && unseenTrumps >= 5) || (myTrumpCount === 4 && highTrumpHonors === 0 && unseenTrumps >= 6));
+
+  for (const s of SUITS) {
+    if (s === trump) continue;
+    const twoId = `${s}2`;
+    if (!hand.some(c => c.id === twoId)) continue;
+
+    // Exact remaining cards of suit `s` outside my hand & seenIds (Napoleon's seenIds already contains discardedKitty!)
+    const unseenInS = countUnseenInSuit(s, hand, seenIds);
+    const trueR = Math.max(0, unseenInS - (unknownKittyCount > 0 ? Math.min(1, Math.floor((unseenInS / 40) * unknownKittyCount)) : 0));
+
+    let knownVoidsInS = 0;
+    for (let p = 0; p < 5; p++) {
+      if (p !== seat && voids[p]?.[s]) knownVoidsInS++;
+    }
+    const allFollowProb = computeAllFourFollowProb(unseenInS, hand.length, knownVoidsInS, unknownKittyCount);
+
+    // Exact killer-card check:
+    //  - sameColor suit's `2` loses to 裏J (7000 > 6000)
+    //  - ♠2 (when trump !== ♠) loses to ♠A (9000 > 6000) — and collides with Deputy's called ♠A!
+    let killerThreat: 'NONE' | 'URA_J' | 'MIGHTY' = 'NONE';
+    if (s === sameColor) {
+      const uraId = `${sameColor}J`;
+      if (!hand.some(c => c.id === uraId) && !seenIds?.has(uraId)) {
+        killerThreat = 'URA_J';
+      }
+    } else if (s === '♠') {
+      if (!hand.some(c => c.id === '♠A') && !seenIds?.has('♠A')) {
+        killerThreat = 'MIGHTY';
+      }
+    }
+
+    const holdsSameAce = hand.some(c => c.id === `${s}A` && c.id !== '♠A');
+    const holdsSameKing = hand.some(c => c.id === `${s}K`);
+    const mySuitLen = suitCounts[s] || 0;
+    const napVoidInS = !!voids[contract.nap]?.[s];
+
+    // Pattern 0: Trick 0 with BOTH `${s}A` and `${s}2`!
+    // Never cash `${s}A` on Trick 0 when `trueR >= 10` & no killer — it drains 4 cards of `s` and ruins Trick-1 Same-2!
+    if (trickNo === 0) {
+      if (holdsSameAce && killerThreat === 'NONE' && trueR >= 10 && knownVoidsInS === 0) {
+        out[s] = {
+          suit: s,
+          pattern: 'TRICK0_PROTECT_A_PLUS_2',
+          trueRemainingInSuit: trueR,
+          allFollowProb,
+          killerThreat,
+          sideTwoLeadAdj: -20, // Trick 0 Same-2 is OFF anyway
+          sameSuitAceTrick0Adj: -46, // Hold `${s}A` for after Trick-1 `${s}2` + trump pull!
+          trumpLeadAdj: 12, // Pull Trump Round 1 on Trick 0 cleanly!
+        };
+      } else {
+        out[s] = {
+          suit: s,
+          pattern: 'NONE',
+          trueRemainingInSuit: trueR,
+          allFollowProb,
+          killerThreat,
+          sideTwoLeadAdj: 0,
+          sameSuitAceTrick0Adj: 0,
+          trumpLeadAdj: 0,
+        };
+      }
+      continue;
+    }
+
+    // Pattern 1: Killer card still live in enemy hands -> NEVER lead this side-2 before trumps/safe low cards!
+    if (killerThreat !== 'NONE') {
+      out[s] = {
+        suit: s,
+        pattern: 'KILLER_BLOCKED',
+        trueRemainingInSuit: trueR,
+        allFollowProb,
+        killerThreat,
+        sideTwoLeadAdj: -10,
+        sameSuitAceTrick0Adj: 0,
+        trumpLeadAdj: 10,
+      };
+      continue;
+    }
+
+    // Pattern 2: Known void, low remaining R <= 9 (void risk >= 20%), or Trump Round 2+ already happened (discards created voids!)
+    const postRound2Cliff = trumpsPlayed >= 5 && unseenTrumps <= 4;
+    if (knownVoidsInS > 0 || trueR <= 9 || allFollowProb < 0.80 || (postRound2Cliff && allFollowProb < 0.90)) {
+      out[s] = {
+        suit: s,
+        pattern: 'LOW_R_OR_POST_ROUND2_SKIP',
+        trueRemainingInSuit: trueR,
+        allFollowProb,
+        killerThreat,
+        sideTwoLeadAdj: knownVoidsInS > 0 ? -11 : -8,
+        sameSuitAceTrick0Adj: 0,
+        trumpLeadAdj: isNap ? 10 : 0,
+      };
+      continue;
+    }
+
+    // Pattern 3: Rock-solid trump sweep Napoleon -> do NOT gamble 9-14% natural-void disaster when trumps + masters clinch!
+    if (rockSolidSweep && !holdsSameAce && trickNo <= 4) {
+      out[s] = {
+        suit: s,
+        pattern: 'ROCK_SOLID_TRUMP_SWEEP',
+        trueRemainingInSuit: trueR,
+        allFollowProb,
+        killerThreat,
+        sideTwoLeadAdj: -8,
+        sameSuitAceTrick0Adj: 0,
+        trumpLeadAdj: 16,
+      };
+      continue;
+    }
+
+    // Pattern 4: Deputy Golden Side-2 (Trick 1..2, before Round-2 cliff, trueR >= 11, Nap not void in s)
+    if (isDeputy && !isNap) {
+      if (trickNo >= 1 && trickNo <= 2 && trumpsPlayed <= 5 && trueR >= 11 && !napVoidInS) {
+        out[s] = {
+          suit: s,
+          pattern: 'DEPUTY_GOLDEN_SIDE_TWO',
+          trueRemainingInSuit: trueR,
+          allFollowProb,
+          killerThreat,
+          sideTwoLeadAdj: trueR >= 12 ? 32 : 24,
+          sameSuitAceTrick0Adj: 0,
+          trumpLeadAdj: -8, // Fire side-2 ONCE so Nap smears a face, then transfer lead back via trump next trick!
+        };
+      } else {
+        out[s] = {
+          suit: s,
+          pattern: 'LOW_R_OR_POST_ROUND2_SKIP',
+          trueRemainingInSuit: trueR,
+          allFollowProb,
+          killerThreat,
+          sideTwoLeadAdj: -8,
+          sameSuitAceTrick0Adj: 0,
+          trumpLeadAdj: 8,
+        };
+      }
+      continue;
+    }
+
+    // Pattern 5: Napoleon Golden Window (Trick 1..3, pre-Round-2 discard cliff, trueR >= 11, zero killer, zero void)
+    if (trickNo >= 1 && trickNo <= 3 && trumpsPlayed <= 5 && trueR >= 11) {
+      if (holdsSameAce) {
+        // GOLDEN A+2 SEQUENCE: fire `2` NOW (90.6%+ follow) -> pull trumps -> cash `A` later!
+        out[s] = {
+          suit: s,
+          pattern: 'GOLDEN_WINDOW_A_PLUS_2',
+          trueRemainingInSuit: trueR,
+          allFollowProb,
+          killerThreat,
+          sideTwoLeadAdj: 48,
+          sameSuitAceTrick0Adj: 0,
+          trumpLeadAdj: -16,
+        };
+        continue;
+      }
+      if (thinTrumpNap) {
+        // THIN TRUMP NAPOLEON: take free trick + tempo with side-2 BEFORE depleting thin trumps!
+        out[s] = {
+          suit: s,
+          pattern: 'GOLDEN_WINDOW_THIN_TRUMP',
+          trueRemainingInSuit: trueR,
+          allFollowProb,
+          killerThreat,
+          sideTwoLeadAdj: trueR >= 12 ? 44 : 36,
+          sameSuitAceTrick0Adj: 0,
+          trumpLeadAdj: -18,
+        };
+        continue;
+      }
+      if (mySuitLen === 1) {
+        // Singleton `2` with trueR >= 11 (91-94% follow, all 5 faces outside!):
+        // Prime Golden Window on Trick 1 (between Trump R1 & R2), or when trumps aren't strong enough to sweep immediately.
+        const shouldFireNow = trickNo === 1 && (trueR >= 12 || myTrumpCount <= 4);
+        out[s] = {
+          suit: s,
+          pattern: 'GOLDEN_WINDOW_SIDE_TWO',
+          trueRemainingInSuit: trueR,
+          allFollowProb,
+          killerThreat,
+          sideTwoLeadAdj: shouldFireNow ? (trueR >= 12 ? 32 : 24) : 14,
+          sameSuitAceTrick0Adj: 0,
+          trumpLeadAdj: shouldFireNow && myTrumpCount <= 4 ? -6 : 0,
+        };
+        continue;
+      }
+    }
+
+    // Pattern 6: Trap-Hold vs Lead (`mySuitLen` is 2-3 low cards + `2`, NO Ace/King, `trueR` is 10-11):
+    // Leading `2` exposes Same-2 so enemies dodge with low cards (0-1pt), whereas holding `2` to ambush enemy A/K yields 2-4pts!
+    if (mySuitLen >= 2 && !holdsSameAce && !holdsSameKing && trueR >= 10) {
+      out[s] = {
+        suit: s,
+        pattern: 'TRAP_HOLD_OVER_LEAD',
+        trueRemainingInSuit: trueR,
+        allFollowProb,
+        killerThreat,
+        sideTwoLeadAdj: -6,
+        sameSuitAceTrick0Adj: 0,
+        trumpLeadAdj: 6,
+      };
+      continue;
+    }
+
+    out[s] = {
+      suit: s,
+      pattern: 'NONE',
+      trueRemainingInSuit: trueR,
+      allFollowProb,
+      killerThreat,
+      sideTwoLeadAdj: 0,
+      sameSuitAceTrick0Adj: 0,
+      trumpLeadAdj: 0,
+    };
+  }
+
+  return out;
+}
+
+// ==========================================
+// 3. Yoromeki (♥Q) × Mighty (♠A) Behind-Seats-Only Risk & ♥Q Guard Engine
+// ==========================================
+
+export interface BehindHeartQRisk {
+  /** Conditional probability [0..1] that an ENEMY seat strictly BEHIND me in this trick holds ♥Q */
+  enemyBehindRisk: number;
+  /** Number of enemy seats behind me that could legally still hold ♥Q */
+  eligibleEnemyBehindCount: number;
+  /** True when ♠A is 100% immune to ♥Q sniping in THIS trick (either ♥Q seen/in hand OR zero enemy ♥-holders behind!) */
+  mightySafeThisTrick: boolean;
+}
+
+/**
+ * Computes exact behind-seats-only conditional probability that playing ♠A RIGHT NOW gets sniped by ♥Q.
+ * Distinguishes:
+ *  - Leading (all 4 other seats behind) vs 2nd/3rd/4th/5th seat (only remaining seats behind)
+ *  - Teammate behind (never snipes our ♠A!) vs Enemy behind
+ *  - Heart-void seats behind (0% chance of holding ♥Q!)
+ *  - Optional Bayesian `heartQSeatBias` from negative inference!
+ */
+export function computeBehindHeartQRisk(params: {
+  seat: number;
+  hand: Card[];
+  trick: TrickEntry[];
+  voids: Array<Record<string, boolean>>;
+  seenIds?: Set<string>;
+  isTeammateSeat: (s: number) => boolean;
+  heartQSeatBias?: number[];
+}): BehindHeartQRisk {
+  const { seat, hand, trick, voids, seenIds, isTeammateSeat, heartQSeatBias } = params;
+
+  // If ♥Q is already in trick, playing ♠A is 100% lethal (handled by hard filter, but mark risk = 1)
+  if (trick.some(t => t.card.id === '♥Q')) {
+    return { enemyBehindRisk: 1, eligibleEnemyBehindCount: 1, mightySafeThisTrick: false };
+  }
+  // If ♥Q is in my hand or already played/discarded -> 100% safe!
+  if (hand.some(c => c.id === '♥Q') || seenIds?.has('♥Q')) {
+    return { enemyBehindRisk: 0, eligibleEnemyBehindCount: 0, mightySafeThisTrick: true };
+  }
+  // 5th seat -> nobody behind!
+  if (trick.length >= 4) {
+    return { enemyBehindRisk: 0, eligibleEnemyBehindCount: 0, mightySafeThisTrick: true };
+  }
+
+  const seatsBehind: number[] = [];
+  if (trick.length === 0) {
+    for (let s = 0; s < 5; s++) if (s !== seat) seatsBehind.push(s);
+  } else {
+    for (let k = trick.length + 1; k < 5; k++) {
+      seatsBehind.push((trick[0].seat + k) % 5);
+    }
+  }
+
+  // Compute normalized posterior across ALL 4 other seats (not void in ♥)
+  let totalWeight = 0;
+  let enemyBehindWeight = 0;
+  let eligibleEnemyBehindCount = 0;
+  for (let s = 0; s < 5; s++) {
+    if (s === seat) continue;
+    if (voids[s]?.['♥']) continue;
+    const w = heartQSeatBias ? Math.max(0, heartQSeatBias[s] ?? 1) : 1;
+    if (w <= 0) continue;
+    totalWeight += w;
+    if (seatsBehind.includes(s) && !isTeammateSeat(s)) {
+      enemyBehindWeight += w;
+      eligibleEnemyBehindCount++;
+    }
+  }
+
+  if (totalWeight <= 0 || eligibleEnemyBehindCount === 0) {
+    return { enemyBehindRisk: 0, eligibleEnemyBehindCount: 0, mightySafeThisTrick: true };
+  }
+  const risk = Math.max(0, Math.min(1, enemyBehindWeight / totalWeight));
+  return {
+    enemyBehindRisk: risk,
+    eligibleEnemyBehindCount,
+    mightySafeThisTrick: risk <= 0.02,
+  };
+}
+
+/**
+ * Checks whether an enemy seat behind us can still hold ♠A (for ♥Q guard discipline when ♥ is led).
+ */
+export function canEnemyHoldMightyBehind(params: {
+  seat: number;
+  hand: Card[];
+  trick: TrickEntry[];
+  voids: Array<Record<string, boolean>>;
+  seenIds?: Set<string>;
+  isTeammateSeat: (s: number) => boolean;
+}): boolean {
+  const { seat, hand, trick, voids, seenIds, isTeammateSeat } = params;
+  if (hand.some(c => c.id === '♠A') || seenIds?.has('♠A')) return false;
+  if (trick.some(t => t.card.id === '♠A')) return false;
+  if (trick.length >= 4) return false;
+
+  const startK = trick.length === 0 ? 1 : trick.length + 1;
+  const anchor = trick.length === 0 ? seat : trick[0].seat;
+  for (let k = startK; k < 5; k++) {
+    const s = (anchor + k) % 5;
+    if (s === seat || isTeammateSeat(s)) continue;
+    if (!voids[s]?.['♠']) return true;
+  }
+  return false;
+}
+
+// ==========================================
+// 4. Color Overruff Risk, Secret Deputy Stealth & Mid-Game All-Take Reserve
+// ==========================================
+
+export interface OverruffEvaluation {
+  isOverruffingEnemyTrump: boolean;
+  enemyCanOverOverruffBehind: boolean;
+  /** Penalty to add to `cost` when overruffing with a precious trump into an enemy higher trump behind */
+  overruffPenalty: number;
+}
+
+/**
+ * Exact Color Overruff / Underruff Seat-Order Filter:
+ * When an enemy has already ruffed/played a trump and we are considering overruffing with card `c`,
+ * checks whether an unplayed enemy behind us (especially Napoleon!) can over-overruff us on a cheap trick.
+ */
+export function evaluateColorOverruffRisk(params: {
+  card: Card;
+  seat: number;
+  hand: Card[];
+  trick: TrickEntry[];
+  contract: Contract;
+  curWinPow: number;
+  allyWinning: boolean;
+  trickPts: number;
+  voids: Array<Record<string, boolean>>;
+  seenIds?: Set<string>;
+  seatsBehind: number[];
+  isTeammateSeat: (s: number) => boolean;
+  onNapSide: boolean;
+}): OverruffEvaluation {
+  const none: OverruffEvaluation = { isOverruffingEnemyTrump: false, enemyCanOverOverruffBehind: false, overruffPenalty: 0 };
+  const { card, hand, trick, contract, curWinPow, allyWinning, trickPts, voids, seenIds, seatsBehind, isTeammateSeat, onNapSide } = params;
+  if (!contract || contract.suit === 'NT' || allyWinning || seatsBehind.length === 0) return none;
+  // Must already have an enemy trump (5000..8000) winning the trick
+  if (curWinPow < 5000 || curWinPow >= 9000) return none;
+  const trump = contract.suit as Suit;
+  const sameColor = sameColorSuitOf(trump);
+  const myPow = powerWithSameTwoMode(contract, 1, card, [...trick, { seat: params.seat, card }], false);
+  if (myPow < 5000 || myPow <= curWinPow) return none;
+
+  const ledSuit = trick[0].card.suit;
+  // Check which unseen cards strictly beat `myPow`
+  const mightyUnseen = !hand.some(h => h.id === '♠A') && !seenIds?.has('♠A') && !trick.some(t => t.card.id === '♠A');
+  const trumpJId = `${trump}J`;
+  const uraJId = `${sameColor}J`;
+  const trumpJUnseen = !hand.some(h => h.id === trumpJId) && !seenIds?.has(trumpJId) && !trick.some(t => t.card.id === trumpJId);
+  const uraJUnseen = !hand.some(h => h.id === uraJId) && !seenIds?.has(uraJId) && !trick.some(t => t.card.id === uraJId);
+
+  let higherUnseenTrumps = 0;
+  if (myPow < 9000 && mightyUnseen) higherUnseenTrumps++;
+  if (myPow < 8000 && trumpJUnseen) higherUnseenTrumps++;
+  if (myPow < 7000 && uraJUnseen) higherUnseenTrumps++;
+  if (myPow < 6000) {
+    const myRankIdx = RANK_IDX[card.rank] ?? 0;
+    const ids = SUIT_RANK_IDS[trump];
+    for (let r = myRankIdx + 1; r < 13; r++) {
+      if (RANKS[r] === 'J') continue;
+      const id = ids[r];
+      if (!hand.some(h => h.id === id) && !seenIds?.has(id) && !trick.some(t => t.card.id === id)) {
+        higherUnseenTrumps++;
+      }
+    }
+  }
+  if (higherUnseenTrumps === 0) {
+    return { isOverruffingEnemyTrump: true, enemyCanOverOverruffBehind: false, overruffPenalty: 0 };
+  }
+
+  // Check if any ENEMY behind us can actually play a trump/role card here
+  let napBehindCanOverruff = false;
+  let otherEnemyBehindCanOverruff = false;
+  for (const s of seatsBehind) {
+    if (isTeammateSeat(s)) continue;
+    const canPlayTrump = ledSuit === trump || !!voids[s]?.[ledSuit];
+    const canPlayUraJ = (ledSuit === sameColor || !!voids[s]?.[ledSuit]) && uraJUnseen && myPow < 7000;
+    const canPlayMighty = (ledSuit === '♠' || !!voids[s]?.[ledSuit]) && mightyUnseen && myPow < 9000;
+    const trumpNotVoid = !voids[s]?.[trump];
+    if ((canPlayTrump && trumpNotVoid) || canPlayUraJ || canPlayMighty) {
+      if (!onNapSide && s === contract.nap) napBehindCanOverruff = true;
+      else otherEnemyBehindCanOverruff = true;
+    }
+  }
+
+  if (!napBehindCanOverruff && !otherEnemyBehindCanOverruff) {
+    return { isOverruffingEnemyTrump: true, enemyCanOverOverruffBehind: false, overruffPenalty: 0 };
+  }
+
+  // Expensive high trump (裏J / trumpA / trumpK / 正J into ♠A) wasted on a <= 2pt trick right before Napoleon!
+  const isPreciousTrump =
+    myPow === 8000 ||
+    myPow === 7000 ||
+    (card.suit === trump && (card.rank === 'A' || card.rank === 'K'));
+
+  let penalty = 0;
+  if (trickPts <= 2) {
+    if (napBehindCanOverruff) {
+      penalty = isPreciousTrump ? (trickPts <= 1 ? 520 : 380) : (trickPts === 0 ? 240 : 120);
+    } else if (otherEnemyBehindCanOverruff && isPreciousTrump && trickPts <= 1) {
+      penalty = 260;
+    }
+  }
+  return {
+    isOverruffingEnemyTrump: true,
+    enemyCanOverOverruffBehind: true,
+    overruffPenalty: penalty,
+  };
+}
+
+/**
+ * Napoleon-Aware Secret Deputy Stealth Reveal Decision:
+ * Determines the exact cost adjustment for playing the unrevealed call card:
+ *  - If Napoleon sits BEHIND us and can realistically win/ruff this trick -> STAY STEALTH (+240)
+ *  - If Napoleon ALREADY played and is losing, OR Napoleon sits behind but CANNOT beat curW -> RESCUE on >=2pt trick (-110)
+ */
+export function evaluateSecretDeputyRevealCost(params: {
+  contract: Contract;
+  trick: TrickEntry[];
+  trickNo: number;
+  trickPts: number;
+  curWinPow: number;
+  allyWinning: boolean;
+  seatsBehind: number[];
+  voids: Array<Record<string, boolean>>;
+  unseenTrumps: number;
+}): number {
+  const { contract, trick, trickNo, trickPts, curWinPow, allyWinning, seatsBehind, voids, unseenTrumps } = params;
+  const highBid = contract.num >= 17;
+
+  if (allyWinning) {
+    if (highBid && seatsBehind.length > 0 && curWinPow < 9000) {
+      // On 17-20 high bids, don't stay passive behind if enemies can beat a weak ally card (<7000).
+      if (curWinPow >= 7000) return 80;
+      return -60;
+    }
+    return 320; // Never reveal to overtake Napoleon!
+  }
+
+  // On 17-20 high bids when enemies are winning, Deputy MUST reveal/step in aggressively!
+  if (highBid) {
+    return -160;
+  }
+
+  const napSeat = contract.nap;
+  const napBehind = seatsBehind.includes(napSeat);
+  const ledSuit = trick[0]?.card?.suit;
+  const isNT = contract.suit === 'NT';
+
+  if (napBehind) {
+    const napVoidInLed = !!ledSuit && !!voids[napSeat]?.[ledSuit];
+    const napTrumpVoid = !isNT && !!voids[napSeat]?.[contract.suit];
+    const napCanRuff = !isNT && napVoidInLed && !napTrumpVoid && unseenTrumps >= 1 && curWinPow < 8000;
+    // Only assume Napoleon can follow higher if ledSuit IS trump (Napoleon's strong suit) or enemy is winning with a weak <=10 card!
+    const napLikelyBeatsFollow = !napVoidInLed && (
+      (!isNT && ledSuit === contract.suit && !napTrumpVoid && curWinPow < 7000) ||
+      (curWinPow <= 3008)
+    );
+    if (napCanRuff || napLikelyBeatsFollow) {
+      // Napoleon still sits behind and can realistically win this trick himself -> stay stealth!
+      return trickPts >= 3 ? 65 : 210;
+    }
+  }
+
+  // Napoleon already played (and is losing) OR sits behind with no realistic way to beat curW!
+  if (trickPts >= 2) return -115;
+  if (trickPts === 1 && trickNo >= 5) return -55;
+  return 155;
+}
+
+export interface MidGameAllTakePlan {
+  /** Napoleon side must reserve at least 1 guaranteed low loser card from mid-game onward to prevent 20pt all-take bust */
+  reserveLoserMode: boolean;
+  /** Napoleon side should actively duck/concede 1 safe point right now */
+  avoidAllTakeNow: boolean;
+  /** Alliance side should proactively trap Napoleon into 20pt all-take bust */
+  proactiveAllTakeTrap: boolean;
+  /** Card ID of the single safest loser card Napoleon should keep in reserve (if reserveLoserMode) */
+  reservedLoserCardId: string | null;
+}
+
+/**
+ * Mid-Game All-Take 20pt Prophylaxis:
+ * Prevents the classic mid-game trap where Napoleon sheds all losers at tricks 4-6 and gets locked into a forced 20pt sweep!
+ */
+export function evaluateMidGameAllTakePlan(params: {
+  hand: Card[];
+  contract: Contract;
+  trickNo: number;
+  onNapSide: boolean;
+  napPts: number;
+  allyPts: number;
+  allyNeed: number;
+  seenIds?: Set<string>;
+  unseenFaces: number;
+}): MidGameAllTakePlan {
+  const { hand, contract, trickNo, onNapSide, napPts, allyPts, allyNeed, seenIds, unseenFaces } = params;
+  if (contract.num >= 20 || allyPts > 0) {
+    return { reserveLoserMode: false, avoidAllTakeNow: false, proactiveAllTakeTrap: false, reservedLoserCardId: null };
+  }
+
+  const isNT = contract.suit === 'NT';
+  const trump = contract.suit;
+
+  // Count guaranteed/near-guaranteed winners in my hand
+  let guaranteedWins = 0;
+  for (const c of hand) {
+    if (c.id === '♠A' || (!isNT && c.rank === 'J' && (c.suit === trump || isSameColorSuit(c.suit, trump)))) {
+      guaranteedWins++;
+    } else if (isHighestUnseenInSuit(c, hand, seenIds) && (isNT || c.suit === trump || c.rank === 'A')) {
+      guaranteedWins++;
+    }
+  }
+
+  if (onNapSide) {
+    // Active ducking ONLY when Napoleon has ALREADY reached/exceeded contract.num (zero risk of failing bid!)
+    const avoidAllTakeNow = napPts >= contract.num;
+
+    // Mid-game loser-card reservation kicks in much earlier (trickNo >= 3..4) at ZERO risk to making contract!
+    const reserveLoserMode =
+      avoidAllTakeNow ||
+      (trickNo >= 3 && napPts >= 8 && guaranteedWins >= Math.max(2, hand.length - 2)) ||
+      (trickNo >= 4 && napPts >= contract.num - 4 && guaranteedWins >= Math.max(2, hand.length - 2));
+
+    let reservedLoserCardId: string | null = null;
+    if (reserveLoserMode && hand.length >= 2) {
+      // Pick the single cleanest guaranteed loser card (lowest non-face, non-trump, non-role, non-2)
+      const losers = hand
+        .filter(c => !isFace(c) && !isRoleCard(c, contract) && (isNT || c.suit !== trump) && c.rank !== '2')
+        .sort((a, b) => (RANK_IDX[a.rank] ?? 0) - (RANK_IDX[b.rank] ?? 0));
+      if (losers.length > 0) reservedLoserCardId = losers[0].id;
+    }
+
+    return { reserveLoserMode, avoidAllTakeNow, proactiveAllTakeTrap: false, reservedLoserCardId };
+  }
+
+  // Alliance side: detect when normal defense to allyNeed is mathematically near-impossible,
+  // so pushing Napoleon into a 20pt all-take bust is our highest-EV win path!
+  const myFaces = hand.filter(isFace).length;
+  const totalLiveFaces = unseenFaces + myFaces;
+  const proactiveAllTakeTrap =
+    (trickNo >= 5 && napPts >= contract.num - 2) ||
+    (trickNo >= 4 && napPts >= Math.max(10, contract.num - 4) && totalLiveFaces <= allyNeed + 1);
+
+  return { reserveLoserMode: false, avoidAllTakeNow: false, proactiveAllTakeTrap, reservedLoserCardId: null };
+}
+
+// ==========================================
+// 5. Next-Trick Lead-Seat Tempo Geometry (Zero Meta-Signaling)
+// ==========================================
+
+/**
+ * Evaluates the positional value of `winnerSeat` leading the NEXT trick relative to Napoleon.
+ * For Alliance:
+ *  - `(winnerSeat - nap + 5) % 5 === 4` (Napoleon's 上家, directly BEFORE Napoleon): BEST (+14) — forces Napoleon to act 2nd!
+ *  - `=== 3`: GOOD (+6)
+ *  - `=== 2`: NEUTRAL (0)
+ *  - `=== 1` (Napoleon's 下家, directly AFTER Napoleon): WORST (-10) — hands Napoleon 5th-seat (last) advantage next trick!
+ */
+export function computeNextLeadPositionScore(
+  winnerSeat: number,
+  contract: Contract,
+  onNapSide: boolean,
+  trickNo: number,
+): number {
+  if (trickNo >= 8) return 0; // End-of-hand: pure points dominate
+  const relPos = (winnerSeat - contract.nap + 5) % 5;
+  if (!onNapSide) {
+    if (relPos === 4) return 14;
+    if (relPos === 3) return 6;
+    if (relPos === 2) return 0;
+    if (relPos === 1) return -10;
+    return -24; // Napoleon leading
+  }
+  // Napoleon side: Napoleon leading is best; Deputy directly before/after Napoleon also helpful
+  if (relPos === 0) return 12;
+  if (!contract.solo && contract.deputy === winnerSeat) return 6;
+  return 0;
+}
+
+// ==========================================
+// 6. Endgame 100% Guaranteed-Win Proof & Risk-Averse CVaR Selection
+// ==========================================
+
+export interface EndgameCandidateStats {
+  wins: number;
+  total: number;
+  exactWins: number;
+  exactLosses: number;
+  worldScores: number[];
+}
+
+/**
+ * Selects the optimal endgame move from PIMC Alpha-Beta statistics:
+ *  1. 100% Guaranteed-Win Proof Guard: If >= 1 move proves WIN in EVERY solved world (exactLosses === 0)
+ *     while others lose in >= 1 world, STRICTLY pick among the 100%-guaranteed winners!
+ *  2. Risk-Averse CVaR Blend (counters Double-Dummy over-optimism):
+ *     Ranks by `0.82 * weightedMean + 0.18 * worst20PctMean` so brittle "ally must see my cards" gambles lose to rock-solid lines!
+ */
+export function selectGuaranteedOrSafeEndgameMove(
+  candidateMoves: Card[],
+  statsMap: Record<string, EndgameCandidateStats>,
+  solvedWorlds: number,
+): Card {
+  if (candidateMoves.length <= 1) return candidateMoves[0];
+
+  // Check for 100% Guaranteed-Win moves (zero losses across all solved worlds when >= 4 worlds were solved)
+  let pool = candidateMoves;
+  if (solvedWorlds >= 4) {
+    const guaranteedWinners = candidateMoves.filter(c => {
+      const st = statsMap[c.id];
+      return st && st.total > 0 && st.exactLosses === 0 && st.exactWins >= Math.max(3, Math.floor(solvedWorlds * 0.6));
+    });
+    if (guaranteedWinners.length > 0) {
+      pool = guaranteedWinners;
+    }
+  }
+
+  let bestCard = pool[0];
+  let bestComposite = -Infinity;
+
+  for (const c of pool) {
+    const st = statsMap[c.id];
+    if (!st || st.total <= 0) continue;
+    const mean = st.wins / st.total;
+    let cvar = mean;
+    if (st.worldScores.length >= 4) {
+      const sorted = st.worldScores.slice().sort((a, b) => a - b);
+      const tailCount = Math.max(1, Math.ceil(sorted.length * 0.2));
+      let tailSum = 0;
+      for (let i = 0; i < tailCount; i++) tailSum += sorted[i];
+      cvar = tailSum / tailCount;
+    }
+    const composite = 0.82 * mean + 0.18 * cvar;
+    if (composite > bestComposite) {
+      bestComposite = composite;
+      bestCard = c;
+    }
+  }
+  return bestCard;
+}
+
+// ==========================================
+// 7. Negative Max-Rank Inference & Realistic Napoleon Kitty Prior Sampler
+// ==========================================
+
+/**
+ * Applies soft Upper-Rank (Max-Rank) elimination constraints from observed trick history:
+ * When seat `s` followed suit under an ENEMY's normal suit winner (`3000 <= prevPow < 5000`) on a point trick
+ * without beating it (and isn't protecting Napoleon as suspected deputy), down-weights unseen cards in `ledSuit`
+ * strictly higher than `prevWinner.card`!
+ * Also down-weights unseen higher trumps when `s` was void and refused to overruff an enemy trump on a 2+pt trick.
+ */
+export function applyMaxRankNegativeInference(params: {
+  seat: number;
+  card: Card;
+  idx: number;
+  ledSuit: Suit;
+  prevWinner: TrickEntry;
+  prevPow: number;
+  tookLead: boolean;
+  trickPts: number;
+  mySeat: number;
+  napSeat: number;
+  contract: Contract;
+  unseens: Card[];
+  unseenIds: Set<string>;
+  isSuspectedDeputy: boolean;
+  initBias: (cardId: string) => number[];
+}): void {
+  const {
+    seat, card, idx, ledSuit, prevWinner, prevPow, tookLead, trickPts,
+    mySeat, napSeat, contract, unseens, unseenIds, isSuspectedDeputy, initBias,
+  } = params;
+
+  if (idx < 1 || seat === mySeat || tookLead || prevWinner.seat === seat) return;
+
+  // Determine whether prevWinner is clearly an ENEMY of `seat`
+  const prevIsNap = prevWinner.seat === napSeat;
+  const prevIsRevealedDeputy = !contract.solo && !!contract.revealedCall && prevWinner.seat === contract.deputy;
+  const seatIsNap = seat === napSeat;
+  const seatIsRevealedDeputy = !contract.solo && !!contract.revealedCall && seat === contract.deputy;
+  const clearlyEnemyWinning =
+    (seatIsNap && !prevIsRevealedDeputy) ||
+    (seatIsRevealedDeputy && !prevIsNap) ||
+    (!seatIsNap && !seatIsRevealedDeputy && !isSuspectedDeputy && (prevIsNap || prevIsRevealedDeputy));
+
+  if (!clearlyEnemyWinning) return;
+
+  // Case A: Followed suit with a non-winning card under an enemy's normal suit card (3000..4999)
+  if (card.suit === ledSuit && prevPow >= 3000 && prevPow < 5000 && trickPts >= 1) {
+    const prevRankIdx = RANK_IDX[prevWinner.card.rank] ?? 0;
+    // Strongest elimination in 5th seat (idx===4) or 2+pt tricks; softer in 3rd/4th seat 1pt tricks
+    const mult = idx === 4
+      ? (trickPts >= 2 ? 0.14 : 0.28)
+      : (trickPts >= 2 ? 0.24 : 0.45);
+    const ids = SUIT_RANK_IDS[ledSuit];
+    for (let r = prevRankIdx + 1; r < 13; r++) {
+      const id = ids[r];
+      if (!unseenIds.has(id)) continue;
+      if (id === '♠A' || id === '♥Q') continue; // May be strategically held
+      if (contract.suit !== 'NT' && RANKS[r] === 'J' && (ledSuit === contract.suit || isSameColorSuit(ledSuit, contract.suit))) continue;
+      initBias(id)[seat] *= mult;
+    }
+  }
+
+  // Case B: Off-suit non-trump discard when an enemy trump (`5000..6999`) was winning a 2+pt trick -> unlikely to hold higher unseen trumps!
+  if (
+    contract.suit !== 'NT' &&
+    card.suit !== ledSuit &&
+    !isTrump(contract, card) &&
+    !isRoleCard(card, contract) &&
+    prevPow >= 5000 &&
+    prevPow < 7000 &&
+    trickPts >= 2
+  ) {
+    const prevRankIdx = RANK_IDX[prevWinner.card.rank] ?? 0;
+    const mult = idx === 4 ? 0.22 : 0.36;
+    for (const u of unseens) {
+      if (u.suit === contract.suit && !isRoleCard(u, contract) && (RANK_IDX[u.rank] ?? 0) > prevRankIdx) {
+        initBias(u.id)[seat] *= mult;
+      }
+    }
+  }
+}
+
+const KITTY_WEIGHT_BUF = new Float64Array(52);
+
+/**
+ * Samples the 2 unseen Napoleon-discarded kitty cards out of `pool` BEFORE dealing to the 4 other players
+ * (used when `mySeat !== contract.nap` and `pool.length === totalNeeded + 2`).
+ * Napoleon strongly avoids discarding role cards, trumps, and Aces, preferring non-trump non-face low cards.
+ */
+export function removeRealisticUnseenKittyFromPool(
+  pool: Card[],
+  kittyCount: number,
+  contract: Contract,
+  rng: () => number,
+  protectedCallCardId?: string | null,
+): void {
+  if (kittyCount <= 0 || pool.length <= kittyCount) return;
+  const isNT = contract.suit === 'NT';
+  const trump = contract.suit;
+  const sameColor = !isNT ? sameColorSuitOf(trump as Suit) : null;
+
+  for (let k = 0; k < kittyCount && pool.length > 0; k++) {
+    const len = pool.length;
+    let tot = 0;
+    for (let i = 0; i < len; i++) {
+      const c = pool[i];
+      let w: number;
+      if (protectedCallCardId && c.id === protectedCallCardId) {
+        w = 0;
+      } else if (
+        c.id === '♠A' ||
+        c.id === '♥Q' ||
+        (!isNT && c.rank === 'J' && (c.suit === trump || c.suit === sameColor))
+      ) {
+        w = 0.02;
+      } else if (!isNT && c.suit === trump) {
+        w = 0.08;
+      } else if (c.rank === 'A') {
+        w = 0.12;
+      } else if (IS_FACE[c.rank]) {
+        // Any discarded face card is publicly revealed; unseen faces CANNOT be buried in hidden kitty
+        w = 0;
+      } else if (c.rank === '2') {
+        w = 0.70;
+      } else {
+        w = 2.4; // Non-trump non-face 3..9: Napoleon's primary discard candidates!
+      }
+      KITTY_WEIGHT_BUF[i] = w;
+      tot += w;
+    }
+    if (tot <= 0) {
+      // Synthetic fallback only if pool contains zero non-face non-protected cards
+      for (let i = 0; i < len; i++) {
+        const c = pool[i];
+        const w = (protectedCallCardId && c.id === protectedCallCardId) ? 0 : 0.01;
+        KITTY_WEIGHT_BUF[i] = w;
+        tot += w;
+      }
+      if (tot <= 0) break;
+    }
+    let r = rng() * tot;
+    let pickedIdx = len - 1;
+    for (let i = 0; i < len; i++) {
+      r -= KITTY_WEIGHT_BUF[i];
+      if (r <= 0) { pickedIdx = i; break; }
+    }
+    pool[pickedIdx] = pool[len - 1];
+    pool.pop();
+  }
+}
+
+/**
+ * Returns only the discarded kitty cards that `ctx.seat` is legally allowed to know:
+ * - Napoleon sees both discarded cards (spot + face).
+ * - Deputy and Alliance only see revealed FACE cards discarded into the kitty.
+ */
+export function visibleDiscardedKitty(
+  ctx: { seat?: number; contract?: Contract | null; discardedKitty?: Card[] } | null | undefined,
+): Card[] {
+  const kitty = ctx?.discardedKitty;
+  if (!Array.isArray(kitty) || kitty.length === 0) return [];
+  if (!ctx?.contract || ctx.seat === ctx.contract.nap) return kitty;
+  return kitty.filter(c => c && IS_FACE[c.rank]);
+}
+
+// ==========================================
+// 8. Auction-Conditioned Opponent Hand Sampler (Discard & Deputy Call Rollouts)
+// ==========================================
+
+export interface AuctionConditioningInput {
+  napSeat?: number;
+  bidHistory?: Array<{ seat?: number; player?: number; num?: number; suit?: string; action?: string }>;
+  receivedSignals?: BidSignalInfo[];
+}
+
+/**
+ * Deals 4 opponent 10-card hands from `pool40` conditioned on observed auction bids / signals!
+ * Maps real opponent seats relative to `napSeat` onto opponent slots `[0, 1, 2, 3]` (representing seats `(nap+1..4) % 5`).
+ * When no auction bids exist, seamlessly falls back to fast uniform Fisher-Yates deal.
+ */
+export function dealAuctionConditionedFourHands(
+  pool40: Card[],
+  rng: () => number,
+  trump: BidSuit,
+  conditioning?: AuctionConditioningInput,
+): Card[][] {
+  const napSeat = conditioning?.napSeat ?? 0;
+  const suitLog: Array<Record<Suit, number>> = [
+    { '♣': 0, '♦': 0, '♥': 0, '♠': 0 },
+    { '♣': 0, '♦': 0, '♥': 0, '♠': 0 },
+    { '♣': 0, '♦': 0, '♥': 0, '♠': 0 },
+    { '♣': 0, '♦': 0, '♥': 0, '♠': 0 },
+  ];
+  const cardBias: Record<string, number[]> = {};
+  const initCardBias = (id: string) => {
+    if (!cardBias[id]) cardBias[id] = [1, 1, 1, 1];
+    return cardBias[id];
+  };
+
+  let hasAnySignal = false;
+  const activeSlots = new Set<number>();
+  const passiveSlots = new Set<number>();
+
+  const seatToOppSlot = (s: number): number => {
+    if (s < 0 || s > 4 || s === napSeat) return -1;
+    return (s - napSeat + 5) % 5 - 1; // 0..3
+  };
+
+  // Ingest bidHistory if available
+  for (const b of conditioning?.bidHistory || []) {
+    const bs = typeof b?.seat === 'number' ? b.seat : (typeof b?.player === 'number' ? b.player : -1);
+    const slot = seatToOppSlot(bs);
+    if (slot < 0) continue;
+    if ((b.num || 0) >= 13 && b.suit) {
+      hasAnySignal = true;
+      activeSlots.add(slot);
+      const strength = Math.max(1, (b.num || 13) - 12);
+      if (b.suit === 'NT') {
+        initCardBias('♠A')[slot] *= 1.55 + strength * 0.12;
+        for (const s of SUITS) initCardBias(`${s}A`)[slot] *= 1.35;
+      } else if (SUITS.includes(b.suit as Suit)) {
+        const bsSuit = b.suit as Suit;
+        const sc = sameColorSuitOf(bsSuit) as Suit;
+        suitLog[slot][bsSuit] += 0.55 + strength * 0.18;
+        suitLog[slot][sc] += 0.14;
+        initCardBias(`${bsSuit}J`)[slot] *= 1.85 + strength * 0.15;
+        initCardBias(`${sc}J`)[slot] *= 1.45 + strength * 0.1;
+        initCardBias(`${bsSuit}A`)[slot] *= 1.55;
+        initCardBias('♠A')[slot] *= 1.25;
+      }
+    } else if (b.action === 'approve' || b.suit === 'PASS') {
+      passiveSlots.add(slot);
+    }
+  }
+
+  // Ingest receivedSignals (passed from chooseDiscard / chooseDeputyCall)
+  for (let idx = 0; idx < (conditioning?.receivedSignals || []).length; idx++) {
+    const sig = conditioning!.receivedSignals![idx];
+    const slot = typeof sig.seat === 'number' ? seatToOppSlot(sig.seat) : (idx % 4);
+    if (slot < 0) continue;
+    if (sig.suit && (sig.num || 0) >= 13) {
+      hasAnySignal = true;
+      activeSlots.add(slot);
+      const strength = Math.max(1, (sig.num || 13) - 12);
+      if (sig.suit === 'NT') {
+        initCardBias('♠A')[slot] *= 1.50;
+        for (const s of SUITS) initCardBias(`${s}A`)[slot] *= 1.30;
+      } else if (SUITS.includes(sig.suit as Suit)) {
+        const sSuit = sig.suit as Suit;
+        const sc = sameColorSuitOf(sSuit) as Suit;
+        suitLog[slot][sSuit] += 0.50 + strength * 0.16;
+        suitLog[slot][sc] += 0.12;
+        initCardBias(`${sSuit}J`)[slot] *= 1.75;
+        initCardBias(`${sc}J`)[slot] *= 1.38;
+        initCardBias(`${sSuit}A`)[slot] *= 1.45;
+      }
+    }
+  }
+
+  if (!hasAnySignal) {
+    const copy = pool40.slice();
+    for (let i = copy.length - 1; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      const tmp = copy[i]; copy[i] = copy[j]; copy[j] = tmp;
+    }
+    return [copy.slice(0, 10), copy.slice(10, 20), copy.slice(20, 30), copy.slice(30, 40)];
+  }
+
+  // Down-weight key role cards on purely passive passers
+  const sameColorTrump = trump !== 'NT' ? sameColorSuitOf(trump) : null;
+  for (let slot = 0; slot < 4; slot++) {
+    if (passiveSlots.has(slot) && !activeSlots.has(slot)) {
+      initCardBias('♠A')[slot] *= 0.72;
+      if (trump !== 'NT' && sameColorTrump) {
+        initCardBias(`${trump}J`)[slot] *= 0.70;
+        initCardBias(`${sameColorTrump}J`)[slot] *= 0.78;
+      }
+    }
+  }
+
+  const suitWeights: Array<Record<Suit, number>> = suitLog.map(sl => ({
+    '♣': Math.exp(Math.max(-2.5, Math.min(2.5, sl['♣']))),
+    '♦': Math.exp(Math.max(-2.5, Math.min(2.5, sl['♦']))),
+    '♥': Math.exp(Math.max(-2.5, Math.min(2.5, sl['♥']))),
+    '♠': Math.exp(Math.max(-2.5, Math.min(2.5, sl['♠']))),
+  }));
+
+  const hands: Card[][] = [[], [], [], []];
+  const cap = [10, 10, 10, 10];
+  const pool = pool40.slice();
+
+  // 1. Place strongly biased role/Ace cards first
+  for (const id of Object.keys(cardBias)) {
+    const idx = pool.findIndex(c => c.id === id);
+    if (idx < 0) continue;
+    const card = pool[idx];
+    const bw = cardBias[id];
+    let tot = 0;
+    const w = [0, 0, 0, 0];
+    for (let s = 0; s < 4; s++) {
+      if (cap[s] <= 0) continue;
+      w[s] = bw[s] * suitWeights[s][card.suit];
+      tot += w[s];
+    }
+    if (tot <= 0) continue;
+    let r = rng() * tot;
+    let chosen = 3;
+    for (let s = 0; s < 4; s++) {
+      if (w[s] <= 0) continue;
+      r -= w[s];
+      if (r <= 0) { chosen = s; break; }
+    }
+    hands[chosen].push(card);
+    cap[chosen]--;
+    pool[idx] = pool[pool.length - 1];
+    pool.pop();
+  }
+
+  // 2. Assign remaining cards via suit-weighted sampling (active bidders first so their bid-suit lengths materialize)
+  const slotOrder = [0, 1, 2, 3].sort((a, b) => (activeSlots.has(b) ? 1 : 0) - (activeSlots.has(a) ? 1 : 0));
+  for (const slot of slotOrder) {
+    const sw = suitWeights[slot];
+    while (cap[slot] > 0 && pool.length > 0) {
+      let tot = 0;
+      for (let j = 0; j < pool.length; j++) tot += sw[pool[j].suit];
+      let r = rng() * tot;
+      let pickIdx = pool.length - 1;
+      for (let j = 0; j < pool.length; j++) {
+        r -= sw[pool[j].suit];
+        if (r <= 0) { pickIdx = j; break; }
+      }
+      hands[slot].push(pool[pickIdx]);
+      cap[slot]--;
+      pool[pickIdx] = pool[pool.length - 1];
+      pool.pop();
+    }
+  }
+
+  return hands;
+}

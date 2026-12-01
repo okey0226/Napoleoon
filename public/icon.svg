@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="35%" r="70%">
+      <stop offset="0%" stop-color="#143d31"/>
+      <stop offset="65%" stop-color="#0a221b"/>
+      <stop offset="100%" stop-color="#061410"/>
+    </radialGradient>
+    <linearGradient id="brass" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f6df9c"/>
+      <stop offset="50%" stop-color="#d8b05c"/>
+      <stop offset="100%" stop-color="#9e7730"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="96" fill="url(#bg)"/>
+  <rect x="28" y="28" width="456" height="456" rx="76" fill="none" stroke="url(#brass)" stroke-width="10" stroke-opacity="0.72"/>
+  <path d="M256 108 C256 108 150 218 150 288 C150 332 184 362 222 362 C238 362 248 355 256 344 C264 355 274 362 290 362 C328 362 362 332 362 288 C362 218 256 108 256 108 Z" fill="url(#brass)"/>
+  <path d="M242 340 L216 404 L296 404 L270 340 Z" fill="url(#brass)"/>
+  <text x="256" y="294" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="92" fill="#081a14">N</text>
+</svg>

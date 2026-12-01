@@ -1,0 +1,271 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================
+    // Hardened Global Helpers
+    // =========================================================
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isVerifiedUser() && request.auth.uid == uid;
+    }
+
+    function isValidRating(val) {
+      return val is number && val >= 100 && val <= 5000;
+    }
+
+    function isValidCounter(val) {
+      return val is number && val >= 0 && val <= 100000;
+    }
+
+    function isValidSeatName(val) {
+      return val is string && val.size() >= 1 && val.size() <= 32;
+    }
+
+    function matchesAuthEmail(emailVal) {
+      return emailVal is string
+        && emailVal.size() <= 128
+        && (
+          ('email' in request.auth.token && emailVal == request.auth.token.email)
+          || (!('email' in request.auth.token) && emailVal == '')
+        );
+    }
+
+    // =========================================================
+    // Validation Blueprints (Anti-Update-Gap)
+    // =========================================================
+    function isValidUserProfile(data, uid) {
+      return data.keys().hasAll([
+        'uid', 'displayName', 'photoURL', 'email', 'dorm',
+        'rating', 'games', 'wins', 'comRating', 'comGames', 'comWins',
+        'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'uid', 'displayName', 'photoURL', 'email', 'dorm',
+        'rating', 'games', 'wins', 'comRating', 'comGames', 'comWins',
+        'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.uid)
+      && data.uid == uid
+      && data.uid == request.auth.uid
+      && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 24
+      && data.photoURL is string && data.photoURL.size() <= 512
+      && matchesAuthEmail(data.email)
+      && data.dorm is string && data.dorm.size() <= 24
+      && isValidRating(data.rating)
+      && isValidCounter(data.games)
+      && isValidCounter(data.wins)
+      && data.wins <= data.games
+      && isValidRating(data.comRating)
+      && isValidCounter(data.comGames)
+      && isValidCounter(data.comWins)
+      && data.comWins <= data.comGames
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidLeaderboardEntry(data, uid) {
+      return data.keys().hasAll([
+        'uid', 'displayName', 'photoURL', 'dorm',
+        'rating', 'games', 'wins', 'isPublic', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'uid', 'displayName', 'photoURL', 'dorm',
+        'rating', 'games', 'wins', 'isPublic', 'updatedAt'
+      ])
+      && isValidId(data.uid)
+      && data.uid == uid
+      && data.uid == request.auth.uid
+      && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 24
+      && data.photoURL is string && data.photoURL.size() <= 512
+      && data.dorm is string && data.dorm.size() <= 24
+      && isValidRating(data.rating)
+      && isValidCounter(data.games)
+      && isValidCounter(data.wins)
+      && data.wins <= data.games
+      && data.isPublic is bool && data.isPublic == true
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidPastGame(data, uid, gameId) {
+      return data.keys().hasAll([
+        'id', 'uid', 'endedAt', 'mode', 'scores', 'playerNames',
+        'mySeat', 'myPlacement', 'ratingDelta', 'rounds', 'createdAt'
+      ])
+      && data.keys().hasOnly([
+        'id', 'uid', 'endedAt', 'mode', 'scores', 'playerNames',
+        'mySeat', 'myPlacement', 'ratingDelta', 'rounds', 'createdAt'
+      ])
+      && isValidId(data.id)
+      && data.id.size() <= 64
+      && data.id == gameId
+      && isValidId(data.uid)
+      && data.uid == uid
+      && data.uid == request.auth.uid
+      && data.endedAt is number && data.endedAt > 0
+      && data.mode is string && data.mode.size() <= 16 && data.mode in ['com', 'ranked', 'friend']
+      && data.scores is list && data.scores.size() == 5
+      && data.scores[0] is number && data.scores[1] is number && data.scores[2] is number
+      && data.scores[3] is number && data.scores[4] is number
+      && data.playerNames is list && data.playerNames.size() == 5
+      && isValidSeatName(data.playerNames[0])
+      && isValidSeatName(data.playerNames[1])
+      && isValidSeatName(data.playerNames[2])
+      && isValidSeatName(data.playerNames[3])
+      && isValidSeatName(data.playerNames[4])
+      && data.mySeat is number && data.mySeat >= 0 && data.mySeat <= 4
+      && data.myPlacement is number && data.myPlacement >= 1 && data.myPlacement <= 5
+      && data.ratingDelta is number && data.ratingDelta >= -500 && data.ratingDelta <= 500
+      && data.rounds is list && data.rounds.size() <= 25
+      && (data.rounds.size() == 0 || data.rounds[0] is map)
+      && data.createdAt is timestamp;
+    }
+
+    // =========================================================
+    // /users/{uid} — Private Profile (Owner-Only, PII Isolated)
+    // =========================================================
+    match /users/{uid} {
+      allow get: if isOwner(uid) && isValidId(uid);
+      allow list: if false;
+
+      allow create: if isOwner(uid)
+        && isValidId(uid)
+        && isValidUserProfile(incoming(), uid)
+        && incoming().rating == 1000
+        && incoming().games == 0
+        && incoming().wins == 0
+        && incoming().comRating == 1000
+        && incoming().comGames == 0
+        && incoming().comWins == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isOwner(uid)
+        && isValidId(uid)
+        && isValidUserProfile(incoming(), uid)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Edit profile display name / dorm / avatar
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'dorm', 'photoURL', 'updatedAt'])
+          ||
+          // Action 2: Refresh Google auth metadata on login
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'email', 'updatedAt'])
+          ||
+          // Action 3: Record completed match stats (monotonic counters & bounded delta)
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'rating', 'games', 'wins', 'comRating', 'comGames', 'comWins', 'updatedAt'
+            ])
+            && incoming().games >= existing().games
+            && incoming().wins >= existing().wins
+            && incoming().comGames >= existing().comGames
+            && incoming().comWins >= existing().comWins
+            && incoming().rating <= existing().rating + 120
+            && incoming().rating >= existing().rating - 120
+            && incoming().comRating <= existing().comRating + 120
+            && incoming().comRating >= existing().comRating - 120
+          )
+        );
+
+      allow delete: if isOwner(uid) && isValidId(uid);
+
+      // =========================================================
+      // /users/{uid}/pastGames/{gameId} — Immutable Match History
+      // =========================================================
+      match /pastGames/{gameId} {
+        allow get: if isOwner(uid)
+          && isValidId(uid)
+          && isValidId(gameId)
+          && exists(/databases/$(database)/documents/users/$(uid));
+
+        allow list: if isOwner(uid)
+          && resource.data.uid == request.auth.uid;
+
+        allow create: if isOwner(uid)
+          && isValidId(uid)
+          && isValidId(gameId)
+          && isValidPastGame(incoming(), uid, gameId)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/users/$(uid));
+
+        allow update: if false;
+
+        allow delete: if isOwner(uid)
+          && isValidId(uid)
+          && isValidId(gameId)
+          && exists(/databases/$(database)/documents/users/$(uid));
+      }
+    }
+
+    // =========================================================
+    // /leaderboard/{uid} — Public PII-Free Rating Projection
+    // =========================================================
+    match /leaderboard/{uid} {
+      allow get: if isValidId(uid) && (
+        (resource == null && isOwner(uid))
+        || (resource != null && existing().isPublic == true)
+      );
+      allow list: if resource.data.isPublic == true;
+
+      allow create: if isOwner(uid)
+        && isValidId(uid)
+        && isValidLeaderboardEntry(incoming(), uid)
+        && incoming().rating == 1000
+        && incoming().games == 0
+        && incoming().wins == 0
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/users/$(uid));
+
+      allow update: if isOwner(uid)
+        && isValidId(uid)
+        && isValidLeaderboardEntry(incoming(), uid)
+        && incoming().uid == existing().uid
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/users/$(uid))
+        && (
+          // Action 1: Sync public profile fields
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'dorm', 'photoURL', 'updatedAt'])
+          ||
+          // Action 2: Atomically sync rating & match counters with /users/{uid}
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['rating', 'games', 'wins', 'updatedAt'])
+            && incoming().games >= existing().games
+            && incoming().wins >= existing().wins
+            && incoming().rating <= existing().rating + 120
+            && incoming().rating >= existing().rating - 120
+            && getAfter(/databases/$(database)/documents/users/$(uid)).data.rating == incoming().rating
+            && getAfter(/databases/$(database)/documents/users/$(uid)).data.games == incoming().games
+            && getAfter(/databases/$(database)/documents/users/$(uid)).data.wins == incoming().wins
+          )
+        );
+
+      allow delete: if isOwner(uid) && isValidId(uid);
+    }
+  }
+}

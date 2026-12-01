@@ -1,0 +1,384 @@
+import { initializeApp } from 'firebase/app';
+import {
+  getAuth,
+  GoogleAuthProvider,
+  signInWithPopup,
+  signOut,
+  onAuthStateChanged,
+  type User,
+} from 'firebase/auth';
+import {
+  getFirestore,
+  doc,
+  getDoc,
+  getDocFromServer,
+  getDocs,
+  setDoc,
+  writeBatch,
+  runTransaction,
+  collection,
+  query,
+  where,
+  limit,
+  onSnapshot,
+  serverTimestamp,
+  type Unsubscribe,
+} from 'firebase/firestore';
+import firebaseConfig from '../firebase-applet-config.json';
+import type { LeaderboardEntry, PastGameRecord, UserProfile } from './types/app.ts';
+import {
+  sanitizeDisplayName,
+  sanitizeDorm,
+  sanitizePastGameForFirestore,
+  computeNextProfileStats,
+} from './utils/profileHelpers.ts';
+
+export enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+export interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId?: string | null;
+    email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId?: string | null;
+      email?: string | null;
+    }[];
+  };
+}
+
+export const firebaseApp = initializeApp(firebaseConfig);
+export const db = getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
+export const auth = getAuth(firebaseApp);
+
+const googleProvider = new GoogleAuthProvider();
+googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null,
+): never {
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth.currentUser?.uid,
+      email: auth.currentUser?.email,
+      emailVerified: auth.currentUser?.emailVerified,
+      isAnonymous: auth.currentUser?.isAnonymous,
+      tenantId: auth.currentUser?.tenantId,
+      providerInfo:
+        auth.currentUser?.providerData?.map(provider => ({
+          providerId: provider.providerId,
+          email: provider.email,
+        })) || [],
+    },
+    operationType,
+    path,
+  };
+  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  throw new Error(JSON.stringify(errInfo));
+}
+
+async function testConnection() {
+  try {
+    await getDocFromServer(doc(db, 'test', 'connection'));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.error('Please check your Firebase configuration.');
+    }
+  }
+}
+void testConnection();
+
+export async function signInWithGoogle(): Promise<User> {
+  const result = await signInWithPopup(auth, googleProvider);
+  return result.user;
+}
+
+export async function signOutGoogle(): Promise<void> {
+  await signOut(auth);
+}
+
+export function subscribeAuthState(cb: (user: User | null) => void): Unsubscribe {
+  return onAuthStateChanged(auth, cb);
+}
+
+function mapUserDocToProfile(uid: string, data: Record<string, any>): UserProfile {
+  return {
+    internalUserId: uid,
+    id: sanitizeDisplayName(data.displayName, 'プレイヤー'),
+    email: typeof data.email === 'string' ? data.email : '',
+    photoURL: typeof data.photoURL === 'string' ? data.photoURL : '',
+    dorm: typeof data.dorm === 'string' ? data.dorm : '',
+    rating: Number(data.rating) || 1000,
+    games: Number(data.games) || 0,
+    wins: Number(data.wins) || 0,
+    comRating: Number(data.comRating) || 1000,
+    comGames: Number(data.comGames) || 0,
+    comWins: Number(data.comWins) || 0,
+  };
+}
+
+export async function ensureUserProfile(user: User): Promise<UserProfile> {
+  const uid = user.uid;
+  const userPath = `users/${uid}`;
+  const lbPath = `leaderboard/${uid}`;
+  const userRef = doc(db, 'users', uid);
+  const lbRef = doc(db, 'leaderboard', uid);
+
+  let snap;
+  try {
+    snap = await getDoc(userRef);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, userPath);
+  }
+
+  const fallbackName = sanitizeDisplayName(
+    user.displayName || (user.email ? user.email.split('@')[0] : ''),
+    'プレイヤー',
+  );
+  const safePhoto = String(user.photoURL || '').slice(0, 512);
+  const safeEmail = String(user.email || '').slice(0, 128);
+
+  if (!snap.exists()) {
+    const batch = writeBatch(db);
+    batch.set(userRef, {
+      uid,
+      displayName: fallbackName,
+      photoURL: safePhoto,
+      email: safeEmail,
+      dorm: '',
+      rating: 1000,
+      games: 0,
+      wins: 0,
+      comRating: 1000,
+      comGames: 0,
+      comWins: 0,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(lbRef, {
+      uid,
+      displayName: fallbackName,
+      photoURL: safePhoto,
+      dorm: '',
+      rating: 1000,
+      games: 0,
+      wins: 0,
+      isPublic: true,
+      updatedAt: serverTimestamp(),
+    });
+    try {
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, userPath);
+    }
+    return {
+      internalUserId: uid,
+      id: fallbackName,
+      email: safeEmail,
+      photoURL: safePhoto,
+      dorm: '',
+      rating: 1000,
+      games: 0,
+      wins: 0,
+      comRating: 1000,
+      comGames: 0,
+      comWins: 0,
+    };
+  }
+
+  const existingProfile = mapUserDocToProfile(uid, snap.data());
+
+  // Ensure matching public leaderboard entry exists
+  try {
+    const lbSnap = await getDoc(lbRef);
+    if (!lbSnap.exists()) {
+      await setDoc(lbRef, {
+        uid,
+        displayName: existingProfile.id,
+        photoURL: existingProfile.photoURL || safePhoto,
+        dorm: existingProfile.dorm || '',
+        rating: 1000,
+        games: 0,
+        wins: 0,
+        isPublic: true,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, lbPath);
+  }
+
+  return existingProfile;
+}
+
+export async function updateUserProfileInfo(
+  uid: string,
+  current: UserProfile,
+  updates: { displayName: string; dorm: string },
+): Promise<UserProfile> {
+  const displayName = sanitizeDisplayName(updates.displayName, current.id);
+  const dorm = sanitizeDorm(updates.dorm);
+  const photoURL = String(current.photoURL || '').slice(0, 512);
+  const userRef = doc(db, 'users', uid);
+  const lbRef = doc(db, 'leaderboard', uid);
+
+  const batch = writeBatch(db);
+  batch.update(userRef, {
+    displayName,
+    dorm,
+    photoURL,
+    updatedAt: serverTimestamp(),
+  });
+  batch.update(lbRef, {
+    displayName,
+    dorm,
+    photoURL,
+    updatedAt: serverTimestamp(),
+  });
+
+  try {
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${uid}`);
+  }
+
+  return {
+    ...current,
+    id: displayName,
+    dorm,
+    photoURL,
+  };
+}
+
+export async function recordMatchOutcomeToFirestore(
+  uid: string,
+  current: UserProfile,
+  outcome: { mode: 'com' | 'ranked' | 'friend'; placement: number; delta: number },
+): Promise<UserProfile> {
+  if (outcome.mode === 'friend') return current;
+  const userRef = doc(db, 'users', uid);
+  const lbRef = doc(db, 'leaderboard', uid);
+
+  try {
+    return await runTransaction(db, async tx => {
+      const userSnap = await tx.get(userRef);
+      const baseProfile = userSnap.exists()
+        ? mapUserDocToProfile(uid, userSnap.data() as Record<string, any>)
+        : current;
+      const next = computeNextProfileStats(baseProfile, outcome);
+      tx.update(userRef, {
+        rating: next.rating,
+        games: next.games,
+        wins: next.wins,
+        comRating: next.comRating,
+        comGames: next.comGames,
+        comWins: next.comWins,
+        updatedAt: serverTimestamp(),
+      });
+      if (outcome.mode === 'ranked') {
+        tx.update(lbRef, {
+          rating: next.rating,
+          games: next.games,
+          wins: next.wins,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      return next;
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${uid}`);
+  }
+}
+
+export async function savePastGameToFirestore(uid: string, rec: PastGameRecord): Promise<void> {
+  const payload = sanitizePastGameForFirestore(uid, rec);
+  const path = `users/${uid}/pastGames/${payload.id}`;
+  try {
+    await setDoc(doc(db, 'users', uid, 'pastGames', payload.id), {
+      ...payload,
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function fetchUserPastGames(uid: string): Promise<PastGameRecord[]> {
+  const path = `users/${uid}/pastGames`;
+  try {
+    const q = query(collection(db, 'users', uid, 'pastGames'), where('uid', '==', uid), limit(30));
+    const snap = await getDocs(q);
+    const items: PastGameRecord[] = [];
+    snap.forEach(d => {
+      const data = d.data();
+      items.push({
+        id: String(data.id || d.id),
+        endedAt: Number(data.endedAt) || 0,
+        mode: data.mode === 'ranked' || data.mode === 'friend' ? data.mode : 'com',
+        scores: Array.isArray(data.scores) ? data.scores.map(Number) : [0, 0, 0, 0, 0],
+        playerNames: Array.isArray(data.playerNames) ? data.playerNames.map(String) : ['P1', 'P2', 'P3', 'P4', 'P5'],
+        mySeat: Number(data.mySeat) || 0,
+        myPlacement: Number(data.myPlacement) || 1,
+        ratingDelta: Number(data.ratingDelta) || 0,
+        rounds: Array.isArray(data.rounds) ? data.rounds : [],
+      });
+    });
+    return items.sort((a, b) => b.endedAt - a.endedAt).slice(0, 20);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export function subscribeLeaderboard(
+  onData: (entries: LeaderboardEntry[]) => void,
+  onError?: (err: Error) => void,
+): Unsubscribe {
+  const path = 'leaderboard';
+  const q = query(collection(db, 'leaderboard'), where('isPublic', '==', true), limit(50));
+  return onSnapshot(
+    q,
+    snap => {
+      const rows: LeaderboardEntry[] = [];
+      snap.forEach(d => {
+        const data = d.data();
+        rows.push({
+          uid: String(data.uid || d.id),
+          displayName: String(data.displayName || 'プレイヤー'),
+          photoURL: String(data.photoURL || ''),
+          dorm: String(data.dorm || ''),
+          rating: Number(data.rating) || 1000,
+          games: Number(data.games) || 0,
+          wins: Number(data.wins) || 0,
+        });
+      });
+      rows.sort((a, b) => b.rating - a.rating || b.wins - a.wins);
+      onData(rows);
+    },
+    error => {
+      if (onError) {
+        try {
+          handleFirestoreError(error, OperationType.LIST, path);
+        } catch (wrapped) {
+          onError(wrapped as Error);
+        }
+      } else {
+        handleFirestoreError(error, OperationType.LIST, path);
+      }
+    },
+  );
+}

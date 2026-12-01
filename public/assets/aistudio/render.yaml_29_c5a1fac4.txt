@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: napoleon-ws
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: WORKER_API_URL
+        value: https://napoleon.uma2001226.workers.dev

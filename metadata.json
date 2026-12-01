@@ -1,0 +1,6 @@
+{
+  "name": "Napoleon",
+  "description": "5人制ナポレオン（トリックテイキング）のレート戦・COM戦・友人戦・AI研究ラボ",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

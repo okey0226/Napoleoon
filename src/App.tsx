@@ -1,0 +1,1122 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { StrategyParams } from './game/constants.ts';
+import {
+  blendStrategyWeights,
+  evolveWeightsFromRound,
+  loadLocalLearnedWeights,
+  normalizeBotStrategy,
+  saveLocalLearnedWeights,
+  type RoundLearningSample,
+} from './game/ai-self-learn.ts';
+import type {
+  GameLogItem,
+  OnlineGameSession,
+  PastGameRecord,
+  ScreenId,
+  UserProfile,
+} from './types/app.ts';
+import type { RematchPublicView } from './game/rematch.ts';
+import { soundFX } from './utils/sound.ts';
+import { shouldPlayChatReceiveSound } from './utils/onlineSoundEvents.ts';
+import {
+  ensureUserProfile,
+  fetchUserPastGames,
+  recordMatchOutcomeToFirestore,
+  savePastGameToFirestore,
+  subscribeAuthState,
+} from './firebase.ts';
+import {
+  applyGuestComOutcome,
+  DEFAULT_GUEST_COM_STATS,
+  mergePastGames,
+  normalizeRoomCode,
+  parseRoomCodeFromLocation,
+  type GuestComStats,
+} from './utils/profileHelpers.ts';
+import { apiUrl, wsUrl } from './utils/network.ts';
+import {
+  registerPlayerForNotifications,
+  sendTestPushNotification,
+  showLocalMatchFoundNotification,
+  subscribeToWebPush,
+  unsubscribeFromWebPush,
+  updateEmailNotificationPreference,
+  type NotificationSettingsState,
+} from './utils/pushNotifications.ts';
+import { TitleScreen } from './components/TitleScreen.tsx';
+import { ModeHub } from './components/ModeHub.tsx';
+import { GameTable } from './components/GameTable.tsx';
+import { RulesModal, GameLogModal } from './components/Modals.tsx';
+import { QuizView } from './components/QuizView.tsx';
+import { StrategyLabView } from './components/StrategyLabView.tsx';
+import { TrainingView } from './components/TrainingView.tsx';
+import { NapPlanLabView } from './components/NapPlanLabView.tsx';
+import { PastGamesView } from './components/PastGamesView.tsx';
+import { ProfileView } from './components/ProfileView.tsx';
+
+const PAST_GAMES_KEY = 'nap_past_games_v1';
+const GUEST_ID_KEY = 'nap_guest_id';
+const GUEST_COM_STATS_KEY = 'nap_guest_com_stats_v1';
+const ACTIVE_MATCH_KEY = 'nap_active_online_match_v1';
+
+interface SavedActiveMatch {
+  matchId: string;
+  mode: 'ranked' | 'friend';
+  reconnectToken?: string | null;
+  uid?: string | null;
+}
+
+function loadSavedActiveMatch(): SavedActiveMatch | null {
+  try {
+    const raw = sessionStorage.getItem(ACTIVE_MATCH_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.matchId === 'string' && parsed.matchId) {
+      return parsed as SavedActiveMatch;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function saveActiveMatch(info: SavedActiveMatch | null): void {
+  try {
+    if (!info) sessionStorage.removeItem(ACTIVE_MATCH_KEY);
+    else sessionStorage.setItem(ACTIVE_MATCH_KEY, JSON.stringify(info));
+  } catch {}
+}
+
+function getOrCreateGuestId(): string {
+  try {
+    const existing = localStorage.getItem(GUEST_ID_KEY);
+    if (existing) return existing;
+    const created = `guest-${Math.random().toString(36).slice(2, 10)}`;
+    localStorage.setItem(GUEST_ID_KEY, created);
+    return created;
+  } catch {
+    return 'guest-default';
+  }
+}
+
+function loadPastGames(): PastGameRecord[] {
+  try {
+    const raw = localStorage.getItem(PAST_GAMES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.slice(0, 20) : [];
+  } catch {
+    return [];
+  }
+}
+
+function loadGuestComStats(): GuestComStats {
+  try {
+    const raw = localStorage.getItem(GUEST_COM_STATS_KEY);
+    if (!raw) return DEFAULT_GUEST_COM_STATS;
+    const parsed = JSON.parse(raw);
+    const comRating = Number(parsed?.comRating);
+    const comGames = Number(parsed?.comGames);
+    const comWins = Number(parsed?.comWins);
+    return {
+      comRating: Number.isFinite(comRating) ? Math.max(100, Math.min(5000, Math.round(comRating * 10) / 10)) : 1000,
+      comGames: Number.isFinite(comGames) ? Math.max(0, Math.trunc(comGames)) : 0,
+      comWins: Number.isFinite(comWins) ? Math.max(0, Math.trunc(comWins)) : 0,
+    };
+  } catch {
+    return DEFAULT_GUEST_COM_STATS;
+  }
+}
+
+function initialScreen(): ScreenId {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('screen') === 'strategy') return 'strategy';
+    if (params.has('autostart')) return 'game';
+    if (params.has('match')) return 'hub';
+    if (parseRoomCodeFromLocation(window.location.pathname, window.location.search)) return 'hub';
+    return 'title';
+  } catch {
+    return 'title';
+  }
+}
+
+function parsePendingMatchFromLocation(): string | null {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const m = (params.get('match') || '').trim();
+    return /^[A-Za-z0-9_-]{4,32}$/.test(m) ? m : null;
+  } catch {
+    return null;
+  }
+}
+
+export default function App() {
+  const [screen, setScreen] = useState<ScreenId>(() => initialScreen());
+  const [gameMode, setGameMode] = useState<'com' | 'online'>('com');
+  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [guestId] = useState<string>(() => getOrCreateGuestId());
+  const [guestComStats, setGuestComStats] = useState<GuestComStats>(() => loadGuestComStats());
+  const [aiWeights, setAiWeights] = useState<StrategyParams>(() => normalizeBotStrategy(loadLocalLearnedWeights()));
+  const [pastGames, setPastGames] = useState<PastGameRecord[]>(() => loadPastGames());
+  const [logs, setLogs] = useState<GameLogItem[]>([]);
+  const [muted, setMuted] = useState<boolean>(() => soundFX.isMuted());
+  const [rulesOpen, setRulesOpen] = useState(false);
+  const [logsOpen, setLogsOpen] = useState(false);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+
+  const effectiveComRating = profile?.comRating ?? guestComStats.comRating;
+
+  const profileRef = useRef<UserProfile | null>(null);
+  profileRef.current = profile;
+
+  const pendingRoomCodeRef = useRef<string | null>(
+    parseRoomCodeFromLocation(window.location.pathname, window.location.search),
+  );
+  const pendingMatchIdRef = useRef<string | null>(parsePendingMatchFromLocation());
+
+  // WebSocket & Online Matchmaking State
+  const wsRef = useRef<WebSocket | null>(null);
+  const pendingWsActionRef = useRef<any | null>(null);
+  const reconnectWsRef = useRef<(() => void) | null>(null);
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine !== false : true,
+  );
+  const [wsConnected, setWsConnected] = useState(false);
+  const [presenceCount, setPresenceCount] = useState(1);
+  const [rankedQueueSize, setRankedQueueSize] = useState(0);
+  const [queueStatusText, setQueueStatusText] = useState<string | null>(null);
+  const [queueJoinedAt, setQueueJoinedAt] = useState<number | null>(null);
+  const [friendLobby, setFriendLobby] = useState<{ code: string; count: number; host: boolean } | null>(null);
+  const [resumableMatch, setResumableMatch] = useState<{ matchId: string; mode: 'ranked' | 'friend'; round: number; reconnectToken?: string | null } | null>(null);
+  const [chatMessages, setChatMessages] = useState<Array<{ from: string; text: string; at: number }>>([]);
+  const [onlineSession, setOnlineSession] = useState<OnlineGameSession | null>(null);
+  const [rematchState, setRematchState] = useState<RematchPublicView | null>(null);
+  const [notificationSettings, setNotificationSettings] = useState<NotificationSettingsState | null>(null);
+  const [notificationBusy, setNotificationBusy] = useState(false);
+  const onlineSessionRef = useRef<OnlineGameSession | null>(null);
+  onlineSessionRef.current = onlineSession;
+
+  const showToast = useCallback((msg: string) => {
+    setToastMsg(msg);
+  }, []);
+
+  useEffect(() => {
+    if (!toastMsg) return;
+    const t = setTimeout(() => setToastMsg(null), 3500);
+    return () => clearTimeout(t);
+  }, [toastMsg]);
+
+  // Sync body dataset.state
+  useEffect(() => {
+    document.body.dataset.state = screen === 'game' ? 'playing' : 'title';
+  }, [screen]);
+
+  // Global navigator.onLine tracking
+  useEffect(() => {
+    const syncOnline = () => {
+      const onlineNow = typeof navigator !== 'undefined' ? navigator.onLine !== false : true;
+      setIsOnline(onlineNow);
+      if (onlineNow) {
+        reconnectWsRef.current?.();
+      }
+    };
+    window.addEventListener('online', syncOnline);
+    window.addEventListener('offline', syncOnline);
+    return () => {
+      window.removeEventListener('online', syncOnline);
+      window.removeEventListener('offline', syncOnline);
+    };
+  }, []);
+
+  // Firebase Auth state subscription + cloud profile & past games sync
+  useEffect(() => {
+    let cancelled = false;
+    const unsub = subscribeAuthState(async user => {
+      if (cancelled) return;
+      if (!user) {
+        setProfile(null);
+        setNotificationSettings(null);
+        setAuthLoading(false);
+        return;
+      }
+      try {
+        const loaded = await ensureUserProfile(user);
+        if (cancelled) return;
+        setProfile(loaded);
+        const ws = wsRef.current;
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(
+              JSON.stringify({
+                type: 'sync-profile',
+                uid: loaded.internalUserId,
+                name: loaded.id,
+                rating: loaded.rating,
+              }),
+            );
+          } catch {}
+        }
+        void registerPlayerForNotifications(loaded.id)
+          .then(settings => {
+            if (!cancelled && settings) setNotificationSettings(settings);
+          })
+          .catch(() => {});
+        try {
+          const cloudGames = await fetchUserPastGames(user.uid);
+          if (!cancelled && cloudGames.length > 0) {
+            setPastGames(prev => {
+              const merged = mergePastGames(cloudGames, prev, 20);
+              try {
+                localStorage.setItem(PAST_GAMES_KEY, JSON.stringify(merged));
+              } catch {}
+              return merged;
+            });
+          }
+        } catch {}
+      } catch {
+        if (!cancelled) {
+          showToast('アカウント情報の同期に失敗しました。');
+        }
+      } finally {
+        if (!cancelled) setAuthLoading(false);
+      }
+    });
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [showToast]);
+
+  // Load AI top weights on mount & blend with locally learned COM weights
+  useEffect(() => {
+    fetch(apiUrl('/api/ai/top-strategy'))
+      .then(r => (r.ok ? r.json() : null))
+      .then(data => {
+        if (data?.weights) {
+          setAiWeights(prev => {
+            const merged = normalizeBotStrategy(blendStrategyWeights(prev, data.weights, 0.45));
+            saveLocalLearnedWeights(merged);
+            return merged;
+          });
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  // Silent internal COM self-learning after each completed COM round
+  const handleComRoundLearned = useCallback((sample: RoundLearningSample) => {
+    setAiWeights(prev => {
+      const next = normalizeBotStrategy(evolveWeightsFromRound(prev, sample));
+      saveLocalLearnedWeights(next);
+      return next;
+    });
+    fetch(apiUrl('/api/ai/learn-round'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(sample),
+    }).catch(() => {});
+  }, []);
+
+  // WebSocket Connection Lifecycle
+  useEffect(() => {
+    let closedByUnmount = false;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let pingTimer: ReturnType<typeof setInterval> | null = null;
+    let attempt = 0;
+
+    const clearPing = () => {
+      if (pingTimer) {
+        clearInterval(pingTimer);
+        pingTimer = null;
+      }
+    };
+
+    const connect = () => {
+      if (closedByUnmount) return;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      const existing = wsRef.current;
+      if (existing && (existing.readyState === WebSocket.OPEN || existing.readyState === WebSocket.CONNECTING)) {
+        return;
+      }
+
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(wsUrl());
+      } catch {
+        setWsConnected(false);
+        const delay = Math.min(5000, 600 * Math.pow(1.6, attempt++));
+        reconnectTimer = setTimeout(connect, delay);
+        return;
+      }
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        attempt = 0;
+        setWsConnected(true);
+        clearPing();
+        pingTimer = setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            try {
+              ws.send(JSON.stringify({ type: 'ping' }));
+            } catch {}
+          }
+        }, 20000);
+
+        // Attempt automatic rejoin if player refreshed or reconnected mid-match
+        const currentSession = onlineSessionRef.current;
+        const saved = loadSavedActiveMatch();
+        if (currentSession && currentSession.state?.phase !== 'result') {
+          try {
+            ws.send(
+              JSON.stringify({
+                type: 'rejoin-match',
+                matchId: currentSession.matchId,
+                reconnectToken: currentSession.reconnectToken || saved?.reconnectToken || null,
+                uid: profileRef.current?.internalUserId || saved?.uid || null,
+              }),
+            );
+          } catch {}
+        } else if (saved) {
+          try {
+            ws.send(
+              JSON.stringify({
+                type: 'rejoin-match',
+                matchId: saved.matchId,
+                reconnectToken: saved.reconnectToken || null,
+                uid: profileRef.current?.internalUserId || saved.uid || null,
+              }),
+            );
+          } catch {}
+        } else if (profileRef.current?.internalUserId) {
+          try {
+            ws.send(JSON.stringify({ type: 'sync-ranked-queue', uid: profileRef.current.internalUserId }));
+          } catch {}
+        }
+
+        const pending = pendingWsActionRef.current;
+        if (pending && ws.readyState === WebSocket.OPEN) {
+          pendingWsActionRef.current = null;
+          try {
+            ws.send(JSON.stringify(pending));
+          } catch {}
+        }
+      };
+
+      ws.onmessage = ev => {
+        let msg: any;
+        try {
+          msg = JSON.parse(String(ev.data));
+        } catch {
+          return;
+        }
+
+        if (msg.type === 'pong' || msg.type === 'connected') {
+          return;
+        }
+        if (msg.type === 'presence') {
+          setPresenceCount(Number(msg.count) || 1);
+          setRankedQueueSize(Number(msg.rankedQueue) || 0);
+        } else if (msg.type === 'chat-history' && Array.isArray(msg.messages)) {
+          setChatMessages(
+            msg.messages.slice(-50).map((m: any) => ({
+              from: String(m.from || 'ゲスト'),
+              text: String(m.text || ''),
+              at: Number(m.at) || Date.now(),
+            })),
+          );
+        } else if (msg.type === 'chat-message') {
+          setChatMessages(prev => [...prev.slice(-49), { from: msg.from, text: msg.text, at: msg.at || Date.now() }]);
+          if (shouldPlayChatReceiveSound(msg, profileRef.current?.id)) {
+            soundFX.playChatReceive();
+          }
+        } else if (msg.type === 'lobby') {
+          setQueueStatusText(String(msg.text || '対戦相手を検索中...'));
+          const serverJoinedAt = typeof msg.joinedAt === 'number' && msg.joinedAt > 0 ? msg.joinedAt : null;
+          setQueueJoinedAt(prev => serverJoinedAt ?? prev ?? Date.now());
+          if (typeof msg.queueCount === 'number') setRankedQueueSize(msg.queueCount);
+          setFriendLobby(null);
+        } else if (msg.type === 'friend-lobby') {
+          setFriendLobby({ code: String(msg.code), count: Number(msg.count) || 1, host: Boolean(msg.host) });
+          setQueueStatusText(null);
+          setQueueJoinedAt(null);
+        } else if (msg.type === 'queue-cancelled') {
+          setQueueStatusText(null);
+          setQueueJoinedAt(null);
+          setFriendLobby(null);
+        } else if (msg.type === 'active-match-available') {
+          setResumableMatch({
+            matchId: String(msg.matchId),
+            mode: msg.mode === 'ranked' ? 'ranked' : 'friend',
+            round: Number(msg.round) || 1,
+            reconnectToken: msg.reconnectToken || null,
+          });
+        } else if (msg.type === 'rejoin-unavailable') {
+          saveActiveMatch(null);
+          setResumableMatch(null);
+        } else if (msg.type === 'rematch-state') {
+          setRematchState(msg.rematch || null);
+        } else if (msg.type === 'rematch-cleared') {
+          setRematchState(null);
+        } else if (msg.type === 'matched') {
+          setQueueStatusText(null);
+          setQueueJoinedAt(null);
+          setFriendLobby(null);
+          setResumableMatch(null);
+          setRematchState(null);
+          const modeVal: 'ranked' | 'friend' = msg.mode === 'ranked' ? 'ranked' : 'friend';
+          if (!msg.rejoined) {
+            setLogs([]);
+            soundFX.playMatchFound();
+            showLocalMatchFoundNotification(modeVal === 'ranked' ? 'レート戦' : '友人戦');
+          } else {
+            showToast('進行中の対局に復帰しました');
+          }
+          const tokenVal = typeof msg.reconnectToken === 'string' ? msg.reconnectToken : null;
+          saveActiveMatch({
+            matchId: String(msg.matchId),
+            mode: modeVal,
+            reconnectToken: tokenVal,
+            uid: profileRef.current?.internalUserId || null,
+          });
+          setOnlineSession({
+            matchId: String(msg.matchId),
+            mode: modeVal,
+            code: msg.code || null,
+            mySeat: Number(msg.seat) || 0,
+            reconnectToken: tokenVal,
+            state: null,
+            privateHand: [],
+            privateLegal: [],
+          });
+          setGameMode('online');
+          setScreen('game');
+        } else if (msg.type === 'game-state') {
+          if (msg.state?.phase === 'result') {
+            saveActiveMatch(null);
+          }
+          setOnlineSession(prev => {
+            if (!prev) return prev;
+            return {
+              ...prev,
+              mySeat: typeof msg.you === 'number' ? msg.you : prev.mySeat,
+              state: msg.state,
+            };
+          });
+        } else if (msg.type === 'private-hand') {
+          setOnlineSession(prev => {
+            if (!prev) return prev;
+            return {
+              ...prev,
+              privateHand: Array.isArray(msg.hand) ? msg.hand : [],
+              privateLegal: Array.isArray(msg.legal) ? msg.legal : [],
+            };
+          });
+        } else if (msg.type === 'game-stamp') {
+          window.dispatchEvent(new CustomEvent('nap-ws-stamp', { detail: msg }));
+        } else if (msg.type === 'room-error') {
+          showToast(String(msg.message || '通信エラーが発生しました'));
+        }
+      };
+
+      ws.onclose = () => {
+        clearPing();
+        if (wsRef.current === ws) {
+          wsRef.current = null;
+        }
+        setWsConnected(false);
+        if (!closedByUnmount) {
+          const delay = Math.min(5000, 600 * Math.pow(1.6, attempt++));
+          reconnectTimer = setTimeout(connect, delay);
+        }
+      };
+    };
+
+    const reconnectNow = () => {
+      if (closedByUnmount) return;
+      const cur = wsRef.current;
+      if (!cur || cur.readyState === WebSocket.CLOSED || cur.readyState === WebSocket.CLOSING) {
+        attempt = 0;
+        connect();
+      }
+    };
+
+    reconnectWsRef.current = reconnectNow;
+    const handleOnline = () => reconnectNow();
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') reconnectNow();
+    };
+    window.addEventListener('online', handleOnline);
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    connect();
+    return () => {
+      closedByUnmount = true;
+      reconnectWsRef.current = null;
+      window.removeEventListener('online', handleOnline);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      clearPing();
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      wsRef.current?.close();
+    };
+  }, [showToast]);
+
+  // Auto-join friend room if opened via ?room=CODE invite URL
+  useEffect(() => {
+    if (!wsConnected || authLoading || !pendingRoomCodeRef.current) return;
+    const code = pendingRoomCodeRef.current;
+    pendingRoomCodeRef.current = null;
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      const p = profileRef.current;
+      ws.send(
+        JSON.stringify({
+          type: 'join',
+          mode: 'friend',
+          code,
+          uid: p?.internalUserId || null,
+          name: p?.id || 'ゲスト',
+          rating: p?.rating || 1000,
+        }),
+      );
+      try {
+        window.history.replaceState({}, '', '/');
+      } catch {}
+    }
+  }, [wsConnected, authLoading]);
+
+  // Sync persistent ranked queue or auto-rejoin match opened via Push Notification
+  useEffect(() => {
+    if (!wsConnected || authLoading || !profile?.internalUserId || onlineSessionRef.current) return;
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+
+    if (pendingMatchIdRef.current) {
+      const targetMatchId = pendingMatchIdRef.current;
+      pendingMatchIdRef.current = null;
+      try {
+        ws.send(
+          JSON.stringify({
+            type: 'rejoin-match',
+            matchId: targetMatchId,
+            uid: profile.internalUserId,
+          }),
+        );
+        window.history.replaceState({}, '', '/');
+      } catch {}
+      return;
+    }
+
+    try {
+      ws.send(JSON.stringify({ type: 'sync-ranked-queue', uid: profile.internalUserId }));
+    } catch {}
+  }, [wsConnected, authLoading, profile?.internalUserId]);
+
+  // Listen for Service Worker push notification tap messages
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    const onSwMessage = (event: MessageEvent) => {
+      if (event.data?.type !== 'nap-push-opened') return;
+      const targetUrl = typeof event.data?.url === 'string' ? event.data.url : '';
+      const matchParam = targetUrl.match(/[?&]match=([A-Za-z0-9_-]{4,32})/)?.[1] || null;
+      if (matchParam) {
+        pendingMatchIdRef.current = matchParam;
+      }
+      reconnectWsRef.current?.();
+      const ws = wsRef.current;
+      const uid = profileRef.current?.internalUserId;
+      if (ws && ws.readyState === WebSocket.OPEN && uid) {
+        if (matchParam) {
+          pendingMatchIdRef.current = null;
+          ws.send(JSON.stringify({ type: 'rejoin-match', matchId: matchParam, uid }));
+        } else {
+          ws.send(JSON.stringify({ type: 'sync-ranked-queue', uid }));
+        }
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', onSwMessage);
+    return () => navigator.serviceWorker.removeEventListener('message', onSwMessage);
+  }, []);
+
+  // Bridge GameTable actions & stamps -> WebSocket
+  useEffect(() => {
+    const handler = (e: Event) => {
+      const action = (e as CustomEvent).detail;
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'game', action }));
+      }
+    };
+    const stampHandler = (e: Event) => {
+      const detail = (e as CustomEvent).detail;
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      if (typeof detail === 'string') {
+        ws.send(JSON.stringify({ type: 'game-stamp', text: detail }));
+      } else if (detail && typeof detail === 'object') {
+        ws.send(
+          JSON.stringify({
+            type: 'game-stamp',
+            stampId: typeof detail.stampId === 'string' ? detail.stampId : undefined,
+            text: typeof detail.text === 'string' ? detail.text : undefined,
+          }),
+        );
+      }
+    };
+    window.addEventListener('nap-ws-action', handler);
+    window.addEventListener('nap-ws-stamp-send', stampHandler);
+    return () => {
+      window.removeEventListener('nap-ws-action', handler);
+      window.removeEventListener('nap-ws-stamp-send', stampHandler);
+    };
+  }, []);
+
+  const sendWs = (payload: any): boolean => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      if (payload?.type === 'join' || payload?.type === 'start-now' || payload?.type === 'chat') {
+        pendingWsActionRef.current = payload;
+        showToast('サーバーへ接続中です。接続完了後に自動で実行します...');
+      } else {
+        showToast('サーバーと再接続中です。少しお待ちください。');
+      }
+      reconnectWsRef.current?.();
+      return false;
+    }
+    ws.send(JSON.stringify(payload));
+    return true;
+  };
+
+  const handleToggleMute = () => {
+    const next = !muted;
+    soundFX.setMuted(next);
+    setMuted(next);
+  };
+
+  const handleStartCom = () => {
+    if (queueStatusText || friendLobby) {
+      sendWs({ type: 'cancel-queue', uid: profile?.internalUserId || null });
+      setQueueStatusText(null);
+      setQueueJoinedAt(null);
+      setFriendLobby(null);
+    }
+    setLogs([]);
+    setOnlineSession(null);
+    setGameMode('com');
+    setScreen('game');
+  };
+
+  const handleJoinRanked = () => {
+    if (!profile) {
+      setScreen('profile');
+      return;
+    }
+    sendWs({
+      type: 'join',
+      mode: 'ranked',
+      uid: profile.internalUserId,
+      name: profile.id,
+      rating: profile.rating,
+    });
+  };
+
+  const handleCreateFriend = (code: string) => {
+    const normalized = normalizeRoomCode(code);
+    sendWs({
+      type: 'join',
+      mode: 'friend',
+      code: normalized || undefined,
+      uid: profile?.internalUserId || null,
+      name: profile?.id || 'ゲスト',
+      rating: profile?.rating || 1000,
+    });
+  };
+
+  const handleJoinFriend = (code: string) => {
+    const normalized = normalizeRoomCode(code);
+    if (!normalized) {
+      showToast('参加する部屋の合言葉を入力してください');
+      return;
+    }
+    sendWs({
+      type: 'join',
+      mode: 'friend',
+      code: normalized,
+      uid: profile?.internalUserId || null,
+      name: profile?.id || 'ゲスト',
+      rating: profile?.rating || 1000,
+    });
+  };
+
+  const handleStartFriendNow = () => {
+    sendWs({ type: 'start-now' });
+  };
+
+  const handleCancelQueueOrRoom = () => {
+    sendWs({ type: 'cancel-queue', uid: profile?.internalUserId || null });
+    setQueueStatusText(null);
+    setQueueJoinedAt(null);
+    setFriendLobby(null);
+  };
+
+  const handleEnablePush = async () => {
+    if (!profile) {
+      setScreen('profile');
+      return;
+    }
+    setNotificationBusy(true);
+    try {
+      const res = await subscribeToWebPush(profile.id);
+      if (res.ok && res.settings) {
+        setNotificationSettings(res.settings);
+        showToast('5人集合プッシュ通知をONにしました');
+      } else {
+        showToast(res.reason || 'プッシュ通知の設定に失敗しました');
+      }
+    } catch {
+      showToast('プッシュ通知の登録中にエラーが発生しました');
+    } finally {
+      setNotificationBusy(false);
+    }
+  };
+
+  const handleDisablePush = async () => {
+    setNotificationBusy(true);
+    try {
+      const next = await unsubscribeFromWebPush();
+      if (next) setNotificationSettings(next);
+      showToast('プッシュ通知をOFFにしました');
+    } finally {
+      setNotificationBusy(false);
+    }
+  };
+
+  const handleToggleEmailNotify = async (enabled: boolean) => {
+    if (!profile) return;
+    setNotificationBusy(true);
+    try {
+      const next = await updateEmailNotificationPreference(enabled);
+      if (next) {
+        setNotificationSettings(next);
+        showToast(enabled ? 'レート戦参加メール通知をONにしました' : 'レート戦参加メール通知をOFFにしました');
+      } else {
+        showToast('メール通知設定の更新に失敗しました');
+      }
+    } finally {
+      setNotificationBusy(false);
+    }
+  };
+
+  const handleTestPush = async () => {
+    setNotificationBusy(true);
+    try {
+      const res = await sendTestPushNotification();
+      if (res.ok) {
+        showToast('テスト通知を送信しました');
+      } else {
+        showToast(res.error || 'テスト通知の送信に失敗しました');
+      }
+    } finally {
+      setNotificationBusy(false);
+    }
+  };
+
+  const handleSendChat = (text: string) => {
+    sendWs({
+      type: 'chat',
+      text,
+      name: profile?.id || 'ゲスト',
+    });
+  };
+
+  const handleAddLog = useCallback((round: number, text: string) => {
+    setLogs(prev => [
+      ...prev.slice(-199),
+      { id: `${Date.now()}-${Math.random()}`, round, text, ts: Date.now() },
+    ]);
+  }, []);
+
+  const handleSavePastGame = useCallback((rec: PastGameRecord) => {
+    setPastGames(prev => {
+      const next = mergePastGames([rec], prev, 20);
+      try {
+        localStorage.setItem(PAST_GAMES_KEY, JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+
+    const currentProfile = profileRef.current;
+    if (currentProfile?.internalUserId) {
+      void savePastGameToFirestore(currentProfile.internalUserId, rec).catch(() => {});
+      if (rec.mode === 'com' || rec.mode === 'ranked') {
+        void recordMatchOutcomeToFirestore(currentProfile.internalUserId, currentProfile, {
+          mode: rec.mode,
+          placement: rec.myPlacement,
+          delta: rec.ratingDelta,
+        })
+          .then(updated => {
+            setProfile(updated);
+            const ws = wsRef.current;
+            if (ws && ws.readyState === WebSocket.OPEN) {
+              try {
+                ws.send(
+                  JSON.stringify({
+                    type: 'sync-profile',
+                    uid: updated.internalUserId,
+                    name: updated.id,
+                    rating: updated.rating,
+                  }),
+                );
+              } catch {}
+            }
+          })
+          .catch(() => {});
+      }
+    } else if (rec.mode === 'com') {
+      setGuestComStats(prev => {
+        const next = applyGuestComOutcome(prev, {
+          placement: rec.myPlacement,
+          delta: rec.ratingDelta,
+        });
+        try {
+          localStorage.setItem(GUEST_COM_STATS_KEY, JSON.stringify(next));
+        } catch {}
+        return next;
+      });
+    }
+
+    if (rec.mode === 'com' && rec.id.startsWith('com-abandon-')) {
+      showToast(`COM戦を途中退出しました（COMレート ${rec.ratingDelta}R）`);
+    }
+  }, [showToast]);
+
+  const handleResumeActiveMatch = () => {
+    if (!resumableMatch) return;
+    sendWs({
+      type: 'rejoin-match',
+      matchId: resumableMatch.matchId,
+      reconnectToken: resumableMatch.reconnectToken || null,
+      uid: profile?.internalUserId || null,
+    });
+  };
+
+  const handlePauseFriendGame = () => {
+    if (gameMode === 'online' && onlineSession?.mode === 'friend') {
+      const saved = {
+        matchId: onlineSession.matchId,
+        mode: 'friend' as const,
+        round: Number(onlineSession.state?.round) || 1,
+        reconnectToken: onlineSession.reconnectToken || null,
+      };
+      saveActiveMatch(saved);
+      setResumableMatch(saved);
+      sendWs({ type: 'pause-match' });
+      setOnlineSession(null);
+      showToast('一時離脱しました。復帰するまで卓は待機しています');
+    }
+    setScreen('hub');
+  };
+
+  const handleLeaveGame = () => {
+    if (gameMode === 'online') {
+      saveActiveMatch(null);
+      setResumableMatch(null);
+      sendWs({ type: 'leave-room' });
+      sendWs({ type: 'rematch-leave' });
+      setRematchState(null);
+      setOnlineSession(null);
+    }
+    setScreen('hub');
+  };
+
+  // Instant return to lobby after match completion while keeping same-member rematch group alive
+  const handleReturnLobbyFromResult = () => {
+    if (gameMode === 'online') {
+      saveActiveMatch(null);
+      setResumableMatch(null);
+      sendWs({ type: 'rematch-return-lobby' });
+      setOnlineSession(null);
+    }
+    setScreen('hub');
+  };
+
+  const handleToggleRematchReady = (ready: boolean) => {
+    sendWs({ type: 'rematch-ready', ready });
+  };
+
+  const handleRematchStartNow = () => {
+    sendWs({ type: 'rematch-start-now' });
+  };
+
+  const handleLeaveRematchGroup = () => {
+    sendWs({ type: 'rematch-leave' });
+    setRematchState(null);
+  };
+
+  const handleRequeueRanked = () => {
+    saveActiveMatch(null);
+    setResumableMatch(null);
+    if (gameMode === 'online') {
+      sendWs({ type: 'leave-room' });
+      sendWs({ type: 'rematch-leave' });
+      setRematchState(null);
+      setOnlineSession(null);
+    }
+    setScreen('hub');
+    if (profile) {
+      sendWs({
+        type: 'join',
+        mode: 'ranked',
+        uid: profile.internalUserId,
+        name: profile.id,
+        rating: profile.rating,
+      });
+    } else {
+      setScreen('profile');
+    }
+  };
+
+  return (
+    <div className="min-h-[100dvh] text-[#f3f5ef] relative">
+      {toastMsg && (
+        <div
+          role="status"
+          className="fixed top-4 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-lg border border-[#e1bc70]/50 bg-[#0b231c] text-xs font-semibold text-[#f4d78e] shadow-xl"
+        >
+          {toastMsg}
+        </div>
+      )}
+
+      {screen === 'title' && (
+        <TitleScreen
+          profile={profile}
+          muted={muted}
+          onStart={() => setScreen('hub')}
+          onToggleMute={handleToggleMute}
+          onOpenProfile={() => setScreen('profile')}
+        />
+      )}
+
+      {(screen === 'hub' || screen === 'extra') && (
+        <ModeHub
+          mode={screen}
+          profile={profile}
+          comRating={effectiveComRating}
+          isOnline={isOnline}
+          wsConnected={wsConnected}
+          presenceCount={presenceCount}
+          rankedQueueSize={rankedQueueSize}
+          queueStatusText={queueStatusText}
+          queueJoinedAt={queueJoinedAt}
+          friendLobby={friendLobby}
+          resumableMatch={resumableMatch}
+          rematchState={rematchState}
+          chatMessages={chatMessages}
+          muted={muted}
+          notificationSettings={notificationSettings}
+          notificationBusy={notificationBusy}
+          onEnablePush={handleEnablePush}
+          onToggleMute={handleToggleMute}
+          onOpenRules={() => setRulesOpen(true)}
+          onNavigate={setScreen}
+          onStartCom={handleStartCom}
+          onJoinRanked={handleJoinRanked}
+          onCreateFriend={handleCreateFriend}
+          onJoinFriend={handleJoinFriend}
+          onStartFriendNow={handleStartFriendNow}
+          onResumeActiveMatch={handleResumeActiveMatch}
+          onToggleRematchReady={handleToggleRematchReady}
+          onRematchStartNow={handleRematchStartNow}
+          onLeaveRematchGroup={handleLeaveRematchGroup}
+          onCancelQueueOrRoom={handleCancelQueueOrRoom}
+          onSendChat={handleSendChat}
+        />
+      )}
+
+      {screen === 'game' && (
+        <GameTable
+          mode={gameMode}
+          profile={profile}
+          comRating={effectiveComRating}
+          isOnline={isOnline}
+          wsConnected={wsConnected}
+          onlineSession={onlineSession}
+          rematchState={rematchState}
+          aiWeights={aiWeights}
+          muted={muted}
+          onToggleMute={handleToggleMute}
+          onOpenRules={() => setRulesOpen(true)}
+          onOpenLogs={() => setLogsOpen(true)}
+          onAddLog={handleAddLog}
+          onSavePastGame={handleSavePastGame}
+          onComRoundLearned={handleComRoundLearned}
+          onRequeueRanked={handleRequeueRanked}
+          onReturnLobby={handleReturnLobbyFromResult}
+          onToggleRematchReady={handleToggleRematchReady}
+          onRematchStartNow={handleRematchStartNow}
+          onPauseFriend={handlePauseFriendGame}
+          onLeave={handleLeaveGame}
+        />
+      )}
+
+      {screen === 'quiz' && (
+        <QuizView guestId={profile?.internalUserId || guestId} onBack={() => setScreen('hub')} />
+      )}
+
+      {screen === 'strategy' && (
+        <StrategyLabView
+          onBack={() => setScreen('hub')}
+          onWeightsUpdated={w => {
+            const next = normalizeBotStrategy(w);
+            saveLocalLearnedWeights(next);
+            setAiWeights(next);
+          }}
+        />
+      )}
+
+      {screen === 'training' && (
+        <TrainingView aiWeights={aiWeights} onBack={() => setScreen('hub')} />
+      )}
+
+      {screen === 'nap-lab' && (
+        <NapPlanLabView aiWeights={aiWeights} onBack={() => setScreen('hub')} />
+      )}
+
+      {screen === 'past-games' && (
+        <PastGamesView games={pastGames} onBack={() => setScreen('hub')} />
+      )}
+
+      {screen === 'profile' && (
+        <ProfileView
+          profile={profile}
+          authLoading={authLoading}
+          notificationSettings={notificationSettings}
+          notificationBusy={notificationBusy}
+          onEnablePush={handleEnablePush}
+          onDisablePush={handleDisablePush}
+          onToggleEmailNotify={handleToggleEmailNotify}
+          onTestPush={handleTestPush}
+          onAuthSuccess={prof => {
+            setProfile(prof);
+            setScreen('hub');
+            showToast(`${prof.id} としてログインしました`);
+          }}
+          onProfileUpdate={prof => setProfile(prof)}
+          onLogout={() => {
+            setProfile(null);
+            setNotificationSettings(null);
+            showToast('ログアウトしました');
+          }}
+          onBack={() => setScreen('hub')}
+        />
+      )}
+
+      <RulesModal open={rulesOpen} onClose={() => setRulesOpen(false)} />
+      <GameLogModal open={logsOpen} logs={logs} onClose={() => setLogsOpen(false)} />
+    </div>
+  );
+}
