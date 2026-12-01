@@ -386,6 +386,12 @@ export function evaluateDeputyExpectation(
   const hasSameColorJ = !isNT && !!sameColor && inHand(`${sameColor}J`);
   const hasTrumpA = !isNT && inHand(`${trump}A`);
   const sideAcesHeldCount = SUITS.filter(s => s !== trump && s !== '♠' && inHand(`${s}A`)).length;
+  const missingSideAcesCount = SUITS.filter(s => s !== trump && s !== '♠' && !inHand(`${s}A`) && !isSeenOut(`${s}A`)).length;
+  const missingMajorTrumpCount = isNT
+    ? 0
+    : ((!hasTrumpJ && !isSeenOut(`${trump}J`) ? 1 : 0) +
+       (!hasSameColorJ && !isSeenOut(`${sameColor}J`) ? 1 : 0) +
+       (trump !== '♠' && !hasTrumpA && !isSeenOut(`${trump}A`) ? 1 : 0));
 
   // 1. Per-suit expectation profile (for both called-card evaluation & Deputy's natural 2/high-card expectation)
   const suitExpectations: Record<Suit, number> = { '♣': 0, '♦': 0, '♥': 0, '♠': 0 };
@@ -464,7 +470,7 @@ export function evaluateDeputyExpectation(
       calledCardScore = 3.25 + ((hasShadow || shadowOut) ? 0.30 : 0);
     } else if (!isNT && calledCard.rank === 'J' && cs === trump) {
       calledWinProb = 0.96;
-      calledCardScore = 2.95 + (myTrumps >= 4 ? 0.20 : 0);
+      calledCardScore = 3.15 + (myTrumps >= 4 ? 0.15 : 0) + (!hasSameColorJ && !isSeenOut(`${sameColor}J`) ? 0.15 : 0);
     } else if (!isNT && sameColor && calledCard.rank === 'J' && cs === sameColor) {
       calledWinProb = hasTrumpJ ? 0.92 : 0.79;
       calledCardScore = 2.45 + (hasTrumpJ ? 0.30 : 0) + (myTrumps >= 4 ? 0.10 : 0);
@@ -473,34 +479,40 @@ export function evaluateDeputyExpectation(
       calledCardScore = 2.35 + (holdsTwo ? 0.45 : 0) + (hasTrumpJ ? 0.20 : 0);
     } else if (calledCard.id === '♥Q') {
       if (hasMighty) {
-        // Guarding ♠A against ♥Q snipe only beats missing major trump/Ace honors on high sweep bids (18+)
-        // or when Napoleon already owns both Jacks (in Color) / 2+ side Aces (in NT).
+        // Guarding ♠A against ♥Q snipe wins decisively when Napoleon holds ALL missing major trumps & Side Aces,
+        // or on high sweep bids (18+). When missing Aces or major trumps exist on 13..16, prefer calling those first!
         const ownsCoreColorHonors = !isNT && hasTrumpJ && hasSameColorJ;
         const ownsCoreNTHonors = isNT && sideAcesHeldCount >= 2;
-        if (bidNum >= 18 && (isNT || ownsCoreColorHonors)) {
+        if (missingSideAcesCount === 0 && missingMajorTrumpCount === 0) {
+          calledWinProb = 0.85;
+          calledCardScore = 2.75;
+        } else if (bidNum >= 18 && (isNT || ownsCoreColorHonors)) {
           calledWinProb = 0.88;
           calledCardScore = 3.10;
         } else if (bidNum >= 18) {
-          calledWinProb = 0.80;
-          calledCardScore = 2.65;
-        } else if (bidNum === 17 && (ownsCoreColorHonors || ownsCoreNTHonors)) {
-          calledWinProb = 0.84;
-          calledCardScore = 2.85;
-        } else if (isNT) {
-          calledWinProb = ownsCoreNTHonors ? 0.78 : 0.68;
-          calledCardScore = ownsCoreNTHonors ? 2.50 : 2.05;
-        } else if (ownsCoreColorHonors && hasTrumpA) {
           calledWinProb = 0.78;
-          calledCardScore = 2.45;
+          calledCardScore = 2.55;
+        } else if (bidNum === 17 && (isNT ? sideAcesHeldCount >= 3 : (ownsCoreColorHonors && hasTrumpA))) {
+          calledWinProb = 0.80;
+          calledCardScore = 2.50;
+        } else if (bidNum === 17 && (ownsCoreColorHonors || ownsCoreNTHonors)) {
+          calledWinProb = 0.74;
+          calledCardScore = 2.15;
+        } else if (isNT) {
+          calledWinProb = sideAcesHeldCount >= 3 ? 0.75 : (ownsCoreNTHonors ? 0.66 : 0.56);
+          calledCardScore = sideAcesHeldCount >= 3 ? 2.30 : (ownsCoreNTHonors ? 1.65 : 1.15);
+        } else if (ownsCoreColorHonors && hasTrumpA) {
+          calledWinProb = 0.68;
+          calledCardScore = 1.75;
         } else if (ownsCoreColorHonors) {
-          calledWinProb = 0.72;
-          calledCardScore = 2.20;
-        } else if (hasTrumpJ) {
           calledWinProb = 0.64;
-          calledCardScore = 1.80;
+          calledCardScore = 1.50;
+        } else if (hasTrumpJ) {
+          calledWinProb = 0.56;
+          calledCardScore = 1.20;
         } else {
-          calledWinProb = 0.58;
-          calledCardScore = 1.45;
+          calledWinProb = 0.50;
+          calledCardScore = 0.95;
         }
       } else {
         calledWinProb = 0.35;

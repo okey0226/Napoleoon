@@ -132,6 +132,23 @@ export function validateOnlineDeputyCall(params: {
   return { ok: true, solo: isOwn };
 }
 
+export const FRIEND_ROOM_DISCONNECT_GRACE_MS = 5 * 60 * 1000;
+
+export interface FriendRoomPlayerLike {
+  id: string;
+  authUserId?: string | null;
+  clientId?: string | null;
+  username?: string;
+  rating?: number;
+  disconnectedAt?: number | null;
+}
+
+export interface FriendRoomGraceLike<P extends FriendRoomPlayerLike = FriendRoomPlayerLike> extends FriendRoomLike<P> {
+  host: string;
+  players: P[];
+  updatedAt?: number;
+}
+
 export function removeConnFromRooms<T extends FriendRoomLike>(
   rooms: Map<string, T>,
   connId: string,
@@ -147,9 +164,101 @@ export function removeConnFromRooms<T extends FriendRoomLike>(
       continue;
     }
     if (room.host === connId || !room.players.some(p => p.id === room.host)) {
-      room.host = room.players[0].id;
+      const firstConnected = room.players.find(p => !(p as FriendRoomPlayerLike).disconnectedAt);
+      room.host = (firstConnected || room.players[0]).id;
     }
     affected.push({ code, room, deleted: false });
+  }
+  return affected;
+}
+
+export function markConnDisconnectedInFriendRooms<T extends FriendRoomGraceLike>(
+  rooms: Map<string, T>,
+  connId: string,
+  now: number = Date.now(),
+): FriendRoomRemovalResult<T>[] {
+  const affected: FriendRoomRemovalResult<T>[] = [];
+  for (const [code, room] of rooms.entries()) {
+    const player = room.players.find(p => p.id === connId);
+    if (!player) continue;
+    player.disconnectedAt = now;
+    room.updatedAt = now;
+    affected.push({ code, room, deleted: false });
+  }
+  return affected;
+}
+
+export function reattachFriendRoomMember<T extends FriendRoomGraceLike>(
+  rooms: Map<string, T>,
+  params: {
+    newConnId: string;
+    uid?: string | null;
+    clientId?: string | null;
+    username?: string;
+    rating?: number;
+    code?: string | null;
+  },
+  now: number = Date.now(),
+): { code: string; room: T; host: boolean } | null {
+  const uid = typeof params.uid === 'string' && params.uid ? params.uid : null;
+  const clientId = typeof params.clientId === 'string' && params.clientId ? params.clientId : null;
+  const targetCode = typeof params.code === 'string' && params.code ? params.code : null;
+  if (!uid && !clientId) return null;
+
+  const entries: Array<[string, T]> = targetCode
+    ? (rooms.has(targetCode) ? [[targetCode, rooms.get(targetCode)!]] : [])
+    : Array.from(rooms.entries());
+
+  for (const [code, room] of entries) {
+    const member = room.players.find(
+      p =>
+        (uid && p.authUserId && p.authUserId === uid) ||
+        (clientId && p.clientId && p.clientId === clientId),
+    );
+    if (!member) continue;
+    const oldConnId = member.id;
+    member.id = params.newConnId;
+    member.disconnectedAt = null;
+    if (params.username) member.username = params.username;
+    if (typeof params.rating === 'number' && Number.isFinite(params.rating)) {
+      member.rating = params.rating;
+    }
+    if (uid) member.authUserId = uid;
+    if (clientId) member.clientId = clientId;
+    if (room.host === oldConnId) {
+      room.host = params.newConnId;
+    }
+    room.updatedAt = now;
+    return { code, room, host: room.host === params.newConnId };
+  }
+  return null;
+}
+
+export function pruneExpiredFriendRooms<T extends FriendRoomGraceLike>(
+  rooms: Map<string, T>,
+  now: number = Date.now(),
+  graceMs: number = FRIEND_ROOM_DISCONNECT_GRACE_MS,
+): FriendRoomRemovalResult<T>[] {
+  const affected: FriendRoomRemovalResult<T>[] = [];
+  for (const [code, room] of rooms.entries()) {
+    const beforeLen = room.players.length;
+    const hasExpired = room.players.some(p => typeof p.disconnectedAt === 'number' && p.disconnectedAt > 0 && now - p.disconnectedAt >= graceMs);
+    if (!hasExpired) continue;
+    room.players = room.players.filter(
+      p => !(typeof p.disconnectedAt === 'number' && p.disconnectedAt > 0 && now - p.disconnectedAt >= graceMs),
+    );
+    if (room.players.length === 0) {
+      rooms.delete(code);
+      affected.push({ code, room: null, deleted: true });
+      continue;
+    }
+    if (!room.players.some(p => p.id === room.host)) {
+      const firstConnected = room.players.find(p => !p.disconnectedAt);
+      room.host = (firstConnected || room.players[0]).id;
+    }
+    if (room.players.length !== beforeLen) {
+      affected.push({ code, room, deleted: false });
+    }
   }
   return affected;
 }

@@ -3,7 +3,7 @@
 import { SUITS, RANKS, FACE, sameColorSuitOf, legalCardsFor } from './constants.ts';
 import type { Card, Contract, GameCtx, Suit, TrickEntry } from './constants.ts';
 import { isKnownTeammate } from './situation.ts';
-import { visibleDiscardedKitty } from './ai-precision.ts';
+import { visibleDiscardedKitty, computeBehindHeartQRisk } from './ai-precision.ts';
 
 /**
  * Local cardPower helper for trick analysis:
@@ -47,10 +47,13 @@ function isRoleCardBase(c: Card, contract: Contract | null | undefined): boolean
 
 function isSameTwoGuard(c: Card, ctx: Partial<GameCtx>): boolean {
   if (c.rank !== '2') return false;
-  const aceId = `${c.suit}A`;
-  const playedIds = new Set((ctx.playedCards || []).map(x => x.id));
-  const discardedIds = new Set((ctx.discardedKitty || []).map(x => x.id));
-  return !playedIds.has(aceId) && !discardedIds.has(aceId);
+  if ((ctx.trickNo ?? 0) >= 8) return false;
+  const seenIds = new Set<string>();
+  for (const x of (ctx.playedCards || [])) if (x?.id) seenIds.add(x.id);
+  for (const x of (ctx.discardedKitty || [])) if (x?.id) seenIds.add(x.id);
+  if (!seenIds.has(`${c.suit}A`)) return true;
+  // Keep '2' protected through midgame whenever ANY ambushable face card (10/J/Q/K/A) remains unseen in suit
+  return FACE.some(r => !seenIds.has(`${c.suit}${r}`));
 }
 
 function isProtectedFromDiscard(c: Card, ctx: Partial<GameCtx>): boolean {
@@ -203,8 +206,8 @@ export function pickWeakestNonCovering(ctx: Partial<GameCtx>, maxPower?: number)
   const finalPool = nonFace.length > 0 ? nonFace : pool;
 
   return finalPool.reduce((best, c) => {
-    const p = cardPowerLocal(contract, trickNo, c, trick, false);
-    const bp = cardPowerLocal(contract, trickNo, best, trick, false);
+    const p = cardPowerLocal(contract, trickNo, c, trick, false) + (isSameTwoGuard(c, ctx) ? 50 : 0);
+    const bp = cardPowerLocal(contract, trickNo, best, trick, false) + (isSameTwoGuard(best, ctx) ? 50 : 0);
     return p < bp ? c : best;
   }, finalPool[0]);
 }
@@ -301,8 +304,8 @@ export function analyzeTrickSituation(ctx: Partial<GameCtx>) {
         (isNapSideTA && contract != null && !remainingAfterMe.includes(contract.nap) && winnerPower >= 3011) ||
         (!isNapSideTA && !napMayRuffBehindTA && (
           curWIsMasterTA ||
-          (!napBehindTA && (!depBehindTA || winnerPower >= 3008 || trick.length >= 2)) ||
-          (trick.length >= 2 && winnerPower >= 3009) ||
+          (!napBehindTA && (!depBehindTA || winnerPower >= 3007 || trick.length >= 2)) ||
+          (trick.length >= 2 && (winnerPower >= 3008 || (currentWinner?.seat !== contract!.nap && winnerPower >= 3006 && !depBehindTA))) ||
           (trick.length === 1 && winnerPower >= 3011 && !depBehindTA)
         ))
       );
@@ -392,6 +395,221 @@ function isNapAllTakeRisk(ctx: Partial<GameCtx>): boolean {
   const napPts = (pts[c.nap] || 0) + (!c.solo && c.deputy >= 0 ? (pts[c.deputy] || 0) : 0);
   const allyPts = pts.reduce((s, p, i) => s + (i !== c.nap && (c.solo || i !== c.deputy) ? p : 0), 0) + (ctx.allianceKittyPoints || 0);
   return allyPts === 0 && napPts >= c.num;
+}
+
+export interface DeputyMightyEscapeResult {
+  allowCandidate: boolean;
+  shouldOvertakeNow: boolean;
+  deferToSolver: boolean;
+  mightySafeNow: boolean;
+  otherWinnersCount: number;
+  remTricks: number;
+  reason: string;
+}
+
+const NO_MIGHTY_ESCAPE: DeputyMightyEscapeResult = {
+  allowCandidate: false,
+  shouldOvertakeNow: false,
+  deferToSolver: false,
+  mightySafeNow: false,
+  otherWinnersCount: 0,
+  remTricks: 10,
+  reason: '',
+};
+
+/**
+ * Evaluates whether Deputy (or Napoleon-side teammate) holding ♠A should cash ♠A onto an already-winning
+ * teammate's trick in the endgame (last 2-3 tricks, never trickNo <= 5) to prevent ♠A from being
+ * sniped by an unseen enemy ♥Q (yoromeki) at the end of the hand.
+ */
+export function evaluateDeputyMightyEscapeOnAllyWin(
+  ctx: Partial<GameCtx> & { seenIds?: Set<string> },
+): DeputyMightyEscapeResult {
+  const contract = ctx?.contract;
+  const trick = ctx?.trick || [];
+  const trickNo = ctx?.trickNo ?? 0;
+  if (!contract || contract.solo || trick.length < 1 || trick.length >= 5) {
+    return NO_MIGHTY_ESCAPE;
+  }
+
+  const hand = Array.isArray(ctx?.hand) && ctx.hand.length > 0
+    ? ctx.hand
+    : (Array.isArray(ctx?.legal) ? ctx.legal : []);
+  const legal = Array.isArray(ctx?.legal) && ctx.legal.length > 0
+    ? ctx.legal
+    : legalCardsFor(hand, trick, trickNo);
+
+  // Strict anti-early guard: NEVER overtake winning teammate in trickNo <= 5 or when holding >= 5 cards
+  if (trickNo < 6 || hand.length > 4 || legal.length <= 1) {
+    return NO_MIGHTY_ESCAPE;
+  }
+  if (!legal.some(c => c.id === '♠A')) return NO_MIGHTY_ESCAPE;
+  if (trick.some(t => t.card?.id === '♥Q')) return NO_MIGHTY_ESCAPE;
+
+  const seat = ctx?.seat ?? 0;
+  const isNap = seat === contract.nap;
+  const isDeputy =
+    (contract.revealedCall && seat === contract.deputy) ||
+    (seat === contract.deputy && contract.deputy >= 0) ||
+    (!!contract.call && hand.some(h => h.id === contract.call!.id));
+  if (!isNap && !isDeputy) return NO_MIGHTY_ESCAPE;
+
+  // Check current trick winner (accounting for broken Same-2 when void in led suit)
+  const rawW = getCurrentWinner({ ...ctx, hand, legal });
+  if (!rawW) return NO_MIGHTY_ESCAPE;
+  const ledSuit = trick[0]?.card?.suit;
+  const hasLed = !!ledSuit && legal.some(c => c.suit === ledSuit);
+  const rawPowTwo = cardPowerLocal(contract, trickNo, rawW.card, trick, true);
+  const rawPowNoTwo = cardPowerLocal(contract, trickNo, rawW.card, trick, false);
+  const sameTwoBroken =
+    rawW.card.rank === '2' &&
+    rawW.card.suit === ledSuit &&
+    trickNo > 0 &&
+    rawPowTwo > rawPowNoTwo &&
+    !hasLed;
+  const curW = sameTwoBroken
+    ? trick.reduce(
+        (best, x) =>
+          cardPowerLocal(contract, trickNo, x.card, trick, false) >
+          cardPowerLocal(contract, trickNo, best.card, trick, false)
+            ? x
+            : best,
+        trick[0],
+      )
+    : rawW;
+
+  if (!isKnownTeammate(seat, curW.seat, contract, hand)) return NO_MIGHTY_ESCAPE;
+
+  // All-take 20pt bust protection: never overtake onto a winning trick if 20pt bust is active/imminent
+  const pts = ctx?.points || [0, 0, 0, 0, 0];
+  const depKnown = contract.revealedCall || isNap || isDeputy;
+  const napPts = (pts[contract.nap] || 0) + (depKnown && contract.deputy >= 0 ? (pts[contract.deputy] || 0) : 0);
+  const allyPts =
+    pts.reduce((s, p, i) => s + (i !== contract.nap && (!depKnown || i !== contract.deputy) ? (p || 0) : 0), 0) +
+    (ctx?.allianceKittyPoints || 0);
+  const trickPts = trick.reduce((s, t) => s + (FACE.includes(t.card.rank) ? 1 : 0), 0);
+  if (contract.num < 20 && allyPts === 0 && (napPts >= contract.num || napPts + trickPts + 1 >= 20 || isNapAllTakeRisk(ctx))) {
+    return NO_MIGHTY_ESCAPE;
+  }
+
+  // Build seen set cleanly (respecting hidden kitty privacy via visibleDiscardedKitty)
+  const seenIds = new Set<string>();
+  if (ctx?.seenIds) for (const id of ctx.seenIds) seenIds.add(id);
+  for (const pc of (ctx?.playedCards || []) as Card[]) if (pc?.id) seenIds.add(pc.id);
+  for (const dc of visibleDiscardedKitty(ctx)) if (dc?.id) seenIds.add(dc.id);
+  for (const te of trick) if (te?.card?.id) seenIds.add(te.card.id);
+
+  // If ♥Q is already seen or in our hand, no yoromeki threat remains!
+  if (seenIds.has('♥Q') || hand.some(c => c.id === '♥Q')) {
+    return NO_MIGHTY_ESCAPE;
+  }
+
+  const voids = ctx?.voids || [{}, {}, {}, {}, {}];
+  const isTeammate = (s: number) => isKnownTeammate(seat, s, contract, hand);
+  const anyEnemyCanHoldHeart = [0, 1, 2, 3, 4].some(s => s !== seat && !isTeammate(s) && !voids[s]?.['♥']);
+  if (!anyEnemyCanHoldHeart) {
+    return NO_MIGHTY_ESCAPE;
+  }
+
+  // Ensure ♥Q cannot immediately snipe ♠A from behind in THIS trick
+  const behindRisk = computeBehindHeartQRisk({
+    seat,
+    hand,
+    trick,
+    voids,
+    seenIds,
+    isTeammateSeat: isTeammate,
+  });
+  const mightySafeNow = trick.length >= 4 || behindRisk.mightySafeThisTrick;
+  if (!mightySafeNow) {
+    return NO_MIGHTY_ESCAPE;
+  }
+
+  // Count non-♠A trumps & highest-unseen side masters in hand
+  const isNT = contract.suit === 'NT';
+  const trump = contract.suit;
+  const sameColor = isNT ? '' : sameColorSuitOf(trump);
+  let otherWinnersCount = 0;
+  for (const c of hand) {
+    if (c.id === '♠A' || c.id === '♥Q') continue;
+    const isTrumpCard = !isNT && (c.suit === trump || (c.rank === 'J' && c.suit === sameColor));
+    if (isTrumpCard) {
+      if (c.rank !== '2') otherWinnersCount++;
+      continue;
+    }
+    if (c.rank === '2') continue;
+    const rIdx = RANKS.indexOf(c.rank);
+    let highestUnseen = true;
+    for (let r = rIdx + 1; r < RANKS.length; r++) {
+      const hid = `${c.suit}${RANKS[r]}`;
+      if (!seenIds.has(hid) && !hand.some(h => h.id === hid)) {
+        highestUnseen = false;
+        break;
+      }
+    }
+    if (highestUnseen) otherWinnersCount++;
+  }
+
+  // Seat geometry if Napoleon leads the NEXT trick: will any ♥-eligible enemy sit behind us?
+  const relPosOnNapLead = (seat - contract.nap + 5) % 5;
+  let nextNapLeadPutsEnemiesBehind = false;
+  for (let k = relPosOnNapLead + 1; k < 5; k++) {
+    const s = (contract.nap + k) % 5;
+    if (!isTeammate(s) && !voids[s]?.['♥']) {
+      nextNapLeadPutsEnemiesBehind = true;
+      break;
+    }
+  }
+
+  const remTricks = Math.max(1, Math.min(10 - trickNo, hand.length));
+  const napNeed = Math.max(0, contract.num - napPts);
+  const onlyFaceBesideMighty = legal.every(c => c.id === '♠A' || FACE.includes(c.rank));
+
+  // Case 1: remTricks === 2 (trickNo === 8, penultimate trick) -> last safe chance before Trick 9 ♥Q trap!
+  if (remTricks <= 2) {
+    return {
+      allowCandidate: true,
+      shouldOvertakeNow: true,
+      deferToSolver: false,
+      mightySafeNow: true,
+      otherWinnersCount,
+      remTricks,
+      reason: '終盤残り2トリック：次周で♥Q(よろめき)にマイティ(♠A)を落とされるのを防ぐため味方勝ち周に安全に被せる。',
+    };
+  }
+
+  // Case 2: remTricks === 3 (trickNo === 7) -> case-by-case based on hand winners, next-trick seat safety & points
+  if (remTricks === 3) {
+    const shouldOvertakeNow =
+      (otherWinnersCount === 0 && (nextNapLeadPutsEnemiesBehind || trickPts >= 1 || onlyFaceBesideMighty || napNeed <= trickPts + 2)) ||
+      (otherWinnersCount === 1 && nextNapLeadPutsEnemiesBehind && (trickPts >= 1 || onlyFaceBesideMighty));
+    return {
+      allowCandidate: true,
+      shouldOvertakeNow,
+      deferToSolver: !shouldOvertakeNow,
+      mightySafeNow: true,
+      otherWinnersCount,
+      remTricks,
+      reason: shouldOvertakeNow
+        ? '終盤残り3トリック：次周以降の♥Q危険・手札勝力から味方勝ち周にマイティ(♠A)を安全に先出し。'
+        : '終盤残り3トリック：味方温存とマイティ回避を比較検討。',
+    };
+  }
+
+  // Case 3: remTricks === 4 (trickNo === 6) -> conservative: ONLY expose candidate to exact endgame solver when 0 other winners
+  if (remTricks === 4 && otherWinnersCount === 0 && curW.seat === contract.nap && (trickPts >= 1 || nextNapLeadPutsEnemiesBehind)) {
+    return {
+      allowCandidate: true,
+      shouldOvertakeNow: false,
+      deferToSolver: true,
+      mightySafeNow: true,
+      otherWinnersCount,
+      remTricks,
+      reason: '終盤残り4トリック：他に勝札がないため探索で♥Q回避可否を評価。',
+    };
+  }
+
+  return NO_MIGHTY_ESCAPE;
 }
 
 export function pickBestFeedToAlly(ctx: Partial<GameCtx>, winnerPower: number): Card | null {
@@ -1103,6 +1321,23 @@ export function decidePlayFromTrickAnalysis(ctx: Partial<GameCtx>) {
     const trickPoints = trick.filter(t => FACE.includes(t.card.rank)).length;
 
     if (allyWinning) {
+      const mightyEscape = evaluateDeputyMightyEscapeOnAllyWin(ctx);
+      if (mightyEscape.shouldOvertakeNow && trickNo >= 8) {
+        const mightyCard = legal.find(c => c.id === '♠A');
+        if (mightyCard) {
+          return {
+            card: mightyCard,
+            analysis,
+            strategy: 'mighty_escape_yoromeki',
+            reason: mightyEscape.reason,
+            ev: 2.2,
+            locked: true,
+          };
+        }
+      }
+      if (mightyEscape.allowCandidate) {
+        return null;
+      }
       const feed = pickBestFeedToAlly(ctx, winnerPower);
       if (feed && legal.some(c => c.id === feed.id)) {
         return {
@@ -1289,6 +1524,23 @@ export function decidePlayFromTrickAnalysis(ctx: Partial<GameCtx>) {
 
   // 3. Earlier seats: hard override ONLY when ally winning is mathematically locked
   if (analysis.allyWinning && analysis.locked) {
+    const mightyEscape = evaluateDeputyMightyEscapeOnAllyWin(ctx);
+    if (mightyEscape.shouldOvertakeNow && trickNo >= 8) {
+      const mightyCard = legal.find(c => c.id === '♠A');
+      if (mightyCard) {
+        return {
+          card: mightyCard,
+          analysis,
+          strategy: 'mighty_escape_yoromeki',
+          reason: mightyEscape.reason,
+          ev: 2.2,
+          locked: true,
+        };
+      }
+    }
+    if (mightyEscape.allowCandidate) {
+      return null;
+    }
     const feed = pickBestFeedToAlly(ctx, analysis.currentWinner?.power ?? 0);
     const card: Card | null = feed || analysis.recommendation?.card || null;
     if (card && legal.some(c => c.id === card.id)) {
@@ -1577,7 +1829,7 @@ export function getPrunedLegalForMCTS(ctx: Partial<GameCtx>): Card[] {
         ctx.contract.revealedCall === false &&
         !trick.some(t => t.seat === ctx.contract!.nap) &&
         winPow < 5000 &&
-        (trick.length < 2 || winPow < 3009);
+        (trick.length < 2 || winPow < 3007);
 
       if (!allyWin && !avoidTakeAll && (confirmedEnemyWin || stripLosingFacesForUnverified)) {
         const winners: Card[] = [];
@@ -1616,9 +1868,11 @@ export function getPrunedLegalForMCTS(ctx: Partial<GameCtx>): Card[] {
             : (allyPtsPr < (21 - ctx.contract.num) && allyPtsPr + trickPts + 1 >= (21 - ctx.contract.num));
           const trickLockedForRoleClinch = canClinchRole && (trick.length >= 4 || winPow >= 9000);
           const allowHighBidOverride = highBidNapSide && trick.length < 4 && winPow < 9000;
+          const mightyEscapePrune = trickNo >= 6 ? evaluateDeputyMightyEscapeOnAllyWin({ ...ctx, legal }) : NO_MIGHTY_ESCAPE;
           const kept = legal.filter(c => {
             if (!isRoleCardBase(c, ctx.contract)) return true;
             if (trickLockedForRoleClinch) return true;
+            if (c.id === '♠A' && mightyEscapePrune.allowCandidate) return true;
             const testTrick = [...trick, { seat: seatForPrune, card: c }];
             const myPow = cardPowerLocal(ctx.contract, trickNo, c, testTrick, testTrick.length >= 5);
             if (myPow <= winPow) return false;

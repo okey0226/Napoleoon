@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  FRIEND_ROOM_DISCONNECT_GRACE_MS,
   AUCTION_BID_COOLDOWN_MS,
   buildOnlineAllLastForcedNotice,
   buildRoundRecordKey,
@@ -8,12 +9,16 @@ import {
   extractActionCardId,
   findCompletedMatchSeat,
   isAuctionBidLocked,
+  markConnDisconnectedInFriendRooms,
+  pruneExpiredFriendRooms,
+  reattachFriendRoomMember,
   removeConnFromRooms,
   resolveOnlineAllLastForcedSeat,
   shouldAutoConfirmDisconnectedSeat,
   shouldBotTakeoverOnDisconnect,
   validateOnlineDeputyCall,
   type CompletedMatchEntry,
+  type FriendRoomGraceLike,
   type FriendRoomLike,
 } from './online-room-utils.ts';
 
@@ -212,5 +217,55 @@ test('classifyAuctionBid allows 13-level appeal sub-bids while high.num === 13 a
   assert.equal(classifyAuctionBid(high14Diamond, 0, 14, '♦'), 'invalid');
   assert.equal(classifyAuctionBid(high14Diamond, 0, 14, '♥'), 'overtake');
 });
+
+test('friend room disconnect grace retains host and guest members until TTL expiration', () => {
+  const t0 = 1_000_000;
+  const rooms = new Map<string, FriendRoomGraceLike>([
+    [
+      'あいしてる',
+      {
+        code: 'あいしてる',
+        host: 'conn-host-1',
+        updatedAt: t0,
+        players: [
+          { id: 'conn-host-1', clientId: 'cli-host', username: 'Host', rating: 1000, disconnectedAt: null },
+          { id: 'conn-guest-1', clientId: 'cli-guest', username: 'Guest', rating: 1000, disconnectedAt: null },
+        ],
+      },
+    ],
+  ]);
+
+  // Brief disconnect marks host disconnected without destroying room or stealing host
+  const marked = markConnDisconnectedInFriendRooms(rooms, 'conn-host-1', t0 + 1000);
+  assert.equal(marked.length, 1);
+  assert.equal(marked[0].deleted, false);
+  assert.equal(rooms.get('あいしてる')?.players.length, 2);
+  assert.equal(rooms.get('あいしてる')?.host, 'conn-host-1');
+  assert.equal(rooms.get('あいしてる')?.players[0].disconnectedAt, t0 + 1000);
+
+  // Before TTL expiry, prune keeps disconnected host
+  const notYetExpired = pruneExpiredFriendRooms(rooms, t0 + FRIEND_ROOM_DISCONNECT_GRACE_MS - 1000);
+  assert.equal(notYetExpired.length, 0);
+  assert.equal(rooms.get('あいしてる')?.players.length, 2);
+
+  // Host reconnects with new socket connId and matching clientId -> reclaims host & clears disconnectedAt
+  const reattached = reattachFriendRoomMember(
+    rooms,
+    { newConnId: 'conn-host-2', clientId: 'cli-host', username: 'Host', code: 'あいしてる' },
+    t0 + 10_000,
+  );
+  assert.ok(reattached);
+  assert.equal(reattached.host, true);
+  assert.equal(rooms.get('あいしてる')?.host, 'conn-host-2');
+  assert.equal(rooms.get('あいしてる')?.players[0].disconnectedAt, null);
+
+  // Guest disconnects and expires after TTL -> only expired guest is pruned
+  markConnDisconnectedInFriendRooms(rooms, 'conn-guest-1', t0 + 20_000);
+  const pruned = pruneExpiredFriendRooms(rooms, t0 + 20_000 + FRIEND_ROOM_DISCONNECT_GRACE_MS + 1);
+  assert.equal(pruned.length, 1);
+  assert.equal(pruned[0].deleted, false);
+  assert.deepEqual(rooms.get('あいしてる')?.players.map(p => p.id), ['conn-host-2']);
+});
+
 
 

@@ -155,28 +155,39 @@ export function mergePastGames(cloud: PastGameRecord[], local: PastGameRecord[],
 }
 
 export function normalizeRoomCode(raw: string | null | undefined): string {
-  return String(raw || '')
-    .trim()
-    .toUpperCase()
-    .replace(/[^A-Z0-9]/g, '')
-    .slice(0, 8);
+  const nfkc = String(raw || '').normalize('NFKC').trim();
+  if (!nfkc) return '';
+  let out = '';
+  for (const ch of nfkc) {
+    if (/[a-z]/.test(ch)) {
+      out += ch.toUpperCase();
+    } else if (/[A-Z0-9\u3040-\u309F\u30A0-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\u30FC]/.test(ch)) {
+      out += ch;
+    }
+    if (out.length >= 16) break;
+  }
+  return out;
 }
 
 export function parseRoomCodeFromSearch(search: string): string | null {
   try {
     const params = new URLSearchParams(search);
     const code = normalizeRoomCode(params.get('room'));
-    return code.length >= 2 ? code : null;
+    return code.length >= 1 ? code : null;
   } catch {
     return null;
   }
 }
 
 export function parseRoomCodeFromLocation(pathname: string, search: string): string | null {
-  const pathMatch = String(pathname || '').match(/^\/r\/([a-zA-Z0-9_-]{2,16})\/?$/);
+  const pathMatch = String(pathname || '').match(/^\/r\/([^/?#]+)\/?$/);
   if (pathMatch) {
-    const code = normalizeRoomCode(pathMatch[1]);
-    if (code.length >= 2) return code;
+    let rawSegment = pathMatch[1];
+    try {
+      rawSegment = decodeURIComponent(rawSegment);
+    } catch {}
+    const code = normalizeRoomCode(rawSegment);
+    if (code.length >= 1) return code;
   }
   return parseRoomCodeFromSearch(search);
 }

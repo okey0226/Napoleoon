@@ -9,6 +9,7 @@ import {
   applyGuestComOutcome,
   sanitizePastGameForFirestore,
   mergePastGames,
+  normalizeRoomCode,
   parseRoomCodeFromSearch,
   parseRoomCodeFromLocation,
   buildRoomInviteUrl,
@@ -121,4 +122,14 @@ test('room invite URL builder and location parser round-trip cleanly', () => {
   assert.equal(parseRoomCodeFromLocation('/', '?room=ab12z'), 'AB12Z');
   assert.equal(parseRoomCodeFromSearch('?room=ab12z'), 'AB12Z');
   assert.equal(parseRoomCodeFromLocation('/', '?autostart=1'), null);
+});
+
+test('normalizeRoomCode and invite URLs support Japanese passphrases and NFKC full-width characters', () => {
+  assert.equal(normalizeRoomCode('あいしてる'), 'あいしてる');
+  assert.equal(normalizeRoomCode('愛してる！'), '愛してる');
+  assert.equal(normalizeRoomCode('　ａｂ１２ーカタカナ '), 'AB12ーカタカナ');
+  const jpUrl = buildRoomInviteUrl('https://napoleon-5.web.app', 'あいし');
+  assert.equal(jpUrl, 'https://napoleon-5.web.app/r/%E3%81%82%E3%81%84%E3%81%97');
+  assert.equal(parseRoomCodeFromLocation('/r/%E3%81%82%E3%81%84%E3%81%97', ''), 'あいし');
+  assert.equal(parseRoomCodeFromSearch('?room=%E6%84%9B%E3%81%97%E3%81%A6%E3%82%8B'), '愛してる');
 });

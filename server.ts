@@ -93,7 +93,10 @@ import {
   classifyAuctionBid,
   findCompletedMatchSeat,
   isAuctionBidLocked,
+  markConnDisconnectedInFriendRooms,
   pruneCompletedMatches,
+  pruneExpiredFriendRooms,
+  reattachFriendRoomMember,
   removeConnFromRooms,
   resolveOnlineAllLastForcedSeat,
   shouldAutoConfirmDisconnectedSeat,
@@ -101,6 +104,7 @@ import {
   validateOnlineDeputyCall,
   type CompletedMatchEntry,
 } from './src/game/online-room-utils.ts';
+import { normalizeRoomCode } from './src/utils/profileHelpers.ts';
 import {
   MAX_PUSH_SUBSCRIPTIONS_PER_USER,
   markRankedQueueDisconnected,
@@ -1000,7 +1004,7 @@ app.post('/api/notifications/test-push', async (req, res) => {
 // Online Multiplayer WebSocket Server (/ws) — Strict v1.2 Rules
 // ============================================================
 const server = http.createServer(app);
-const wss = new WebSocketServer({ server, path: '/ws' });
+const wss = new WebSocketServer({ server, path: '/ws', perMessageDeflate: false });
 
 interface WsConn {
   id: string;
@@ -1021,12 +1025,17 @@ const rematchGroups = new Map<string, RematchGroup>();
 const completedMatches = new Map<string, CompletedMatchEntry<any>>();
 const recentChats: Array<{ from: string; text: string; at: number }> = [];
 
+function sanitizeClientId(raw: unknown): string | null {
+  return typeof raw === 'string' && /^[a-zA-Z0-9_-]{4,64}$/.test(raw) ? raw : null;
+}
+
 function notifyAffectedFriendRooms(
   affected: ReturnType<typeof removeConnFromRooms<{ code: string; host: string; players: any[] }>>,
 ) {
   for (const item of affected) {
     if (item.deleted || !item.room) continue;
     for (const x of item.room.players) {
+      if (x.disconnectedAt) continue;
       sendSafe(conns.get(x.id), {
         type: 'friend-lobby',
         code: item.code,
@@ -1227,6 +1236,7 @@ function beginOnlineMatch(kind: 'ranked' | 'friend', roomCode: string, group: an
     return {
       connId: liveConn ? liveConn.id : null,
       originalUserId: g.authUserId || null,
+      originalClientId: g.clientId || null,
       originalName: baseName,
       reconnectToken: crypto.randomBytes(12).toString('hex'),
       player: {
@@ -1250,6 +1260,7 @@ function beginOnlineMatch(kind: 'ranked' | 'friend', roomCode: string, group: an
     seats.push({
       connId: null,
       originalUserId: null,
+      originalClientId: null,
       originalName: `COM ${idx}`,
       reconnectToken: '',
       player: { username: `COM ${idx}`, playerId: `COM ${idx}`, userId: null, rating: 1000 },
@@ -2482,10 +2493,17 @@ function markDisconnectedFromMatch(connId: string) {
   connMatch.delete(connId);
 }
 
-function findRejoinableSeat(params: { matchId?: string | null; reconnectToken?: string | null; uid?: string | null }) {
+function findRejoinableSeat(params: {
+  matchId?: string | null;
+  reconnectToken?: string | null;
+  uid?: string | null;
+  clientId?: string | null;
+}) {
   const targetMatchId = typeof params.matchId === 'string' && params.matchId ? params.matchId : null;
   const token = typeof params.reconnectToken === 'string' && params.reconnectToken ? params.reconnectToken : null;
   const uid = typeof params.uid === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(params.uid) ? params.uid : null;
+  const clientId = sanitizeClientId(params.clientId);
+  if (!token && !uid && !clientId) return null;
 
   const candidates = targetMatchId
     ? (matches.has(targetMatchId) ? [matches.get(targetMatchId)] : [])
@@ -2500,6 +2518,9 @@ function findRejoinableSeat(params: { matchId?: string | null; reconnectToken?: 
         return { match: m, seatIdx, seat: s };
       }
       if (uid && s.originalUserId && s.originalUserId === uid) {
+        return { match: m, seatIdx, seat: s };
+      }
+      if (clientId && s.originalClientId && s.originalClientId === clientId) {
         return { match: m, seatIdx, seat: s };
       }
     }
@@ -2620,34 +2641,109 @@ wss.on('connection', (ws) => {
         broadcastRankedQueueStatus();
         broadcastPresence();
       }
-      const code = String(msg.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8) || makeCode();
+      const clientId = sanitizeClientId(msg.clientId);
+      const code = normalizeRoomCode(msg.code) || makeCode();
       // Detach from any other friend room before creating/joining the target room
       for (const [otherCode, otherRoom] of friendRooms.entries()) {
         if (otherCode === code) continue;
-        if (otherRoom.players.some((p: any) => p.id === conn.id)) {
+        const matchPlayer = otherRoom.players.find(
+          (p: any) =>
+            p.id === conn.id ||
+            (conn.authUserId && p.authUserId && p.authUserId === conn.authUserId) ||
+            (clientId && p.clientId && p.clientId === clientId),
+        );
+        if (matchPlayer) {
           const single = new Map([[otherCode, otherRoom]]);
-          const affected = removeConnFromRooms(single, conn.id);
+          const affected = removeConnFromRooms(single, matchPlayer.id);
           if (affected[0]?.deleted) friendRooms.delete(otherCode);
           notifyAffectedFriendRooms(affected);
         }
       }
       let room = friendRooms.get(code);
       if (!room) {
-        room = { code, host: conn.id, players: [] };
+        room = { code, host: conn.id, players: [], updatedAt: Date.now() };
         friendRooms.set(code, room);
       }
-      if (!room.players.some((x: any) => x.id === conn.id) && room.players.length < 5) {
+      const reattached = reattachFriendRoomMember(
+        new Map([[code, room]]),
+        {
+          newConnId: conn.id,
+          uid: conn.authUserId,
+          clientId,
+          username: conn.username,
+          rating: conn.rating,
+          code,
+        },
+      );
+      if (!reattached && !room.players.some((x: any) => x.id === conn.id) && room.players.length < 5) {
         room.players.push({
           id: conn.id,
           authUserId: conn.authUserId,
+          clientId,
           username: conn.username,
           rating: conn.rating,
+          disconnectedAt: null,
         });
+        room.updatedAt = Date.now();
       }
-      room.players.forEach((x: any) => sendSafe(conns.get(x.id), { type: 'friend-lobby', code, count: room.players.length, host: x.id === room.host }));
+      room.players.forEach((x: any) => {
+        if (!x.disconnectedAt) {
+          sendSafe(conns.get(x.id), { type: 'friend-lobby', code, count: room.players.length, host: x.id === room.host });
+        }
+      });
       if (room.players.length >= 5) {
         friendRooms.delete(code);
         beginOnlineMatch('friend', code, room.players);
+      }
+      return;
+    }
+
+    if (msg.type === 'sync-friend-room') {
+      if (typeof msg.uid === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(msg.uid)) {
+        conn.authUserId = msg.uid;
+      }
+      if (typeof msg.name === 'string' && msg.name.trim()) {
+        conn.username = msg.name.trim().slice(0, 24);
+      }
+      const parsedRating = Number(msg.rating);
+      if (Number.isFinite(parsedRating) && parsedRating >= 100 && parsedRating <= 5000) {
+        conn.rating = Math.round(parsedRating);
+      }
+      const syncUid = conn.authUserId;
+      const syncClientId = sanitizeClientId(msg.clientId);
+      const syncCode = msg.code ? normalizeRoomCode(msg.code) : null;
+      const reattached = reattachFriendRoomMember(friendRooms, {
+        newConnId: conn.id,
+        uid: syncUid,
+        clientId: syncClientId,
+        username: conn.username,
+        rating: conn.rating,
+        code: syncCode,
+      });
+      if (reattached) {
+        for (const x of reattached.room.players) {
+          if (!x.disconnectedAt) {
+            sendSafe(conns.get(x.id), {
+              type: 'friend-lobby',
+              code: reattached.code,
+              count: reattached.room.players.length,
+              host: x.id === reattached.room.host,
+            });
+          }
+        }
+        return;
+      }
+      const activeHit = findRejoinableSeat({ uid: syncUid, clientId: syncClientId });
+      if (activeHit) {
+        sendSafe(conn, {
+          type: 'active-match-available',
+          matchId: activeHit.match.id,
+          mode: activeHit.match.kind,
+          round: activeHit.match.round,
+          reconnectToken: activeHit.seat.reconnectToken,
+        });
+      } else if (syncCode) {
+        sendSafe(conn, { type: 'queue-cancelled' });
       }
       return;
     }
@@ -2668,6 +2764,7 @@ wss.on('connection', (ws) => {
         matchId: msg.matchId,
         reconnectToken: msg.reconnectToken,
         uid: msg.uid,
+        clientId: msg.clientId,
       });
       if (!found) {
         const completedHit = findCompletedMatchSeat(completedMatches, {
@@ -2753,7 +2850,7 @@ wss.on('connection', (ws) => {
     }
 
     if (msg.type === 'check-active-match') {
-      const found = findRejoinableSeat({ uid: msg.uid });
+      const found = findRejoinableSeat({ uid: msg.uid, clientId: msg.clientId });
       if (found) {
         sendSafe(conn, {
           type: 'active-match-available',
@@ -2784,7 +2881,7 @@ wss.on('connection', (ws) => {
         broadcastPresence();
         return;
       }
-      const found = findRejoinableSeat({ uid });
+      const found = findRejoinableSeat({ uid, clientId: msg.clientId });
       if (found) {
         sendSafe(conn, {
           type: 'active-match-available',
@@ -3043,9 +3140,9 @@ wss.on('connection', (ws) => {
   ws.on('close', () => {
     conns.delete(conn.id);
     lastStampByConn.delete(conn.id);
-    // Keep ranked-queued players in queue across mobile background/sleep disconnects (TTL-pruned automatically)
+    // Keep ranked-queued players and friend-lobby players across mobile background/sleep disconnects (TTL-pruned automatically)
     markRankedQueueDisconnected(queues.ranked, conn.id);
-    notifyAffectedFriendRooms(removeConnFromRooms(friendRooms, conn.id));
+    notifyAffectedFriendRooms(markConnDisconnectedInFriendRooms(friendRooms, conn.id));
     markDisconnectedFromMatch(conn.id);
     for (const [groupId, group] of rematchGroups.entries()) {
       if (markRematchMemberDisconnected(group, conn.id)) {
@@ -3152,6 +3249,7 @@ async function start() {
       broadcastPresence();
     }
     pruneExpiredRematchGroups(rematchGroups);
+    notifyAffectedFriendRooms(pruneExpiredFriendRooms(friendRooms));
   }, 60_000);
   queueSweeperTimer.unref();
 

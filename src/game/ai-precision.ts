@@ -682,18 +682,18 @@ export function evaluateColorTrumpVsSideTwo(params: {
       }
     }
 
-    // Pattern 6: Trap-Hold vs Lead (`mySuitLen` is 2-3 low cards + `2`, NO Ace/King, `trueR` is 10-11):
+    // Pattern 6: Trap-Hold vs Lead (Napoleon only: `mySuitLen` is 2-3 low cards + `2`, NO Ace/King, `trueR` is 10-11):
     // Leading `2` exposes Same-2 so enemies dodge with low cards (0-1pt), whereas holding `2` to ambush enemy A/K yields 2-4pts!
-    if (mySuitLen >= 2 && !holdsSameAce && !holdsSameKing && trueR >= 10) {
+    if (!params.isDeputy && mySuitLen >= 2 && !holdsSameAce && !holdsSameKing && trueR >= 10) {
       out[s] = {
         suit: s,
         pattern: 'TRAP_HOLD_OVER_LEAD',
         trueRemainingInSuit: trueR,
         allFollowProb,
         killerThreat,
-        sideTwoLeadAdj: -6,
+        sideTwoLeadAdj: -18,
         sameSuitAceTrick0Adj: 0,
-        trumpLeadAdj: 6,
+        trumpLeadAdj: 8,
       };
       continue;
     }

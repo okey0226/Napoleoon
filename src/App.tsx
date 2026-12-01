@@ -58,22 +58,32 @@ const PAST_GAMES_KEY = 'nap_past_games_v1';
 const GUEST_ID_KEY = 'nap_guest_id';
 const GUEST_COM_STATS_KEY = 'nap_guest_com_stats_v1';
 const ACTIVE_MATCH_KEY = 'nap_active_online_match_v1';
+const CLIENT_ID_KEY = 'nap_client_id_v1';
+const ACTIVE_MATCH_TTL_MS = 6 * 60 * 60 * 1000;
 
 interface SavedActiveMatch {
   matchId: string;
   mode: 'ranked' | 'friend';
   reconnectToken?: string | null;
   uid?: string | null;
+  savedAt?: number;
 }
 
 function loadSavedActiveMatch(): SavedActiveMatch | null {
   try {
-    const raw = sessionStorage.getItem(ACTIVE_MATCH_KEY);
+    const raw = sessionStorage.getItem(ACTIVE_MATCH_KEY) || localStorage.getItem(ACTIVE_MATCH_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed.matchId === 'string' && parsed.matchId) {
+    if (
+      parsed &&
+      typeof parsed.matchId === 'string' &&
+      parsed.matchId &&
+      (!parsed.savedAt || Date.now() - Number(parsed.savedAt) <= ACTIVE_MATCH_TTL_MS)
+    ) {
       return parsed as SavedActiveMatch;
     }
+    sessionStorage.removeItem(ACTIVE_MATCH_KEY);
+    localStorage.removeItem(ACTIVE_MATCH_KEY);
     return null;
   } catch {
     return null;
@@ -82,9 +92,27 @@ function loadSavedActiveMatch(): SavedActiveMatch | null {
 
 function saveActiveMatch(info: SavedActiveMatch | null): void {
   try {
-    if (!info) sessionStorage.removeItem(ACTIVE_MATCH_KEY);
-    else sessionStorage.setItem(ACTIVE_MATCH_KEY, JSON.stringify(info));
+    if (!info) {
+      sessionStorage.removeItem(ACTIVE_MATCH_KEY);
+      localStorage.removeItem(ACTIVE_MATCH_KEY);
+    } else {
+      const payload = JSON.stringify({ ...info, savedAt: Date.now() });
+      sessionStorage.setItem(ACTIVE_MATCH_KEY, payload);
+      localStorage.setItem(ACTIVE_MATCH_KEY, payload);
+    }
   } catch {}
+}
+
+function getOrCreateClientId(): string {
+  try {
+    const existing = localStorage.getItem(CLIENT_ID_KEY);
+    if (existing && /^[a-zA-Z0-9_-]{4,64}$/.test(existing)) return existing;
+    const created = `cli-${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36).slice(-4)}`;
+    localStorage.setItem(CLIENT_ID_KEY, created);
+    return created;
+  } catch {
+    return `cli-${Math.random().toString(36).slice(2, 10)}`;
+  }
 }
 
 function getOrCreateGuestId(): string {
@@ -157,6 +185,9 @@ export default function App() {
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [guestId] = useState<string>(() => getOrCreateGuestId());
+  const [clientId] = useState<string>(() => getOrCreateClientId());
+  const clientIdRef = useRef<string>(clientId);
+  clientIdRef.current = clientId;
   const [guestComStats, setGuestComStats] = useState<GuestComStats>(() => loadGuestComStats());
   const [aiWeights, setAiWeights] = useState<StrategyParams>(() => normalizeBotStrategy(loadLocalLearnedWeights()));
   const [pastGames, setPastGames] = useState<PastGameRecord[]>(() => loadPastGames());
@@ -178,7 +209,7 @@ export default function App() {
 
   // WebSocket & Online Matchmaking State
   const wsRef = useRef<WebSocket | null>(null);
-  const pendingWsActionRef = useRef<any | null>(null);
+  const pendingWsQueueRef = useRef<any[]>([]);
   const reconnectWsRef = useRef<(() => void) | null>(null);
   const [isOnline, setIsOnline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? navigator.onLine !== false : true,
@@ -189,6 +220,8 @@ export default function App() {
   const [queueStatusText, setQueueStatusText] = useState<string | null>(null);
   const [queueJoinedAt, setQueueJoinedAt] = useState<number | null>(null);
   const [friendLobby, setFriendLobby] = useState<{ code: string; count: number; host: boolean } | null>(null);
+  const friendLobbyRef = useRef<{ code: string; count: number; host: boolean } | null>(null);
+  friendLobbyRef.current = friendLobby;
   const [resumableMatch, setResumableMatch] = useState<{ matchId: string; mode: 'ranked' | 'friend'; round: number; reconnectToken?: string | null } | null>(null);
   const [chatMessages, setChatMessages] = useState<Array<{ from: string; text: string; at: number }>>([]);
   const [onlineSession, setOnlineSession] = useState<OnlineGameSession | null>(null);
@@ -197,6 +230,18 @@ export default function App() {
   const [notificationBusy, setNotificationBusy] = useState(false);
   const onlineSessionRef = useRef<OnlineGameSession | null>(null);
   onlineSessionRef.current = onlineSession;
+
+  const enqueuePendingWs = useCallback((payload: any) => {
+    if (!payload || typeof payload !== 'object') return;
+    const q = pendingWsQueueRef.current;
+    const singletonTypes = new Set(['join', 'start-now', 'sync-friend-room', 'sync-ranked-queue', 'cancel-queue']);
+    if (singletonTypes.has(payload.type)) {
+      const idx = q.findIndex(item => item?.type === payload.type);
+      if (idx >= 0) q.splice(idx, 1);
+    }
+    q.push(payload);
+    if (q.length > 16) q.shift();
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -324,12 +369,38 @@ export default function App() {
     let closedByUnmount = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let pingTimer: ReturnType<typeof setInterval> | null = null;
+    let pongTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
     let attempt = 0;
+
+    const clearPongTimeout = () => {
+      if (pongTimeoutTimer) {
+        clearTimeout(pongTimeoutTimer);
+        pongTimeoutTimer = null;
+      }
+    };
 
     const clearPing = () => {
       if (pingTimer) {
         clearInterval(pingTimer);
         pingTimer = null;
+      }
+      clearPongTimeout();
+    };
+
+    const probeSocket = (ws: WebSocket, timeoutMs = 5000) => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      clearPongTimeout();
+      pongTimeoutTimer = setTimeout(() => {
+        pongTimeoutTimer = null;
+        if (wsRef.current === ws && !closedByUnmount) {
+          try { ws.close(); } catch {}
+        }
+      }, timeoutMs);
+      try {
+        ws.send(JSON.stringify({ type: 'ping' }));
+      } catch {
+        clearPongTimeout();
+        try { ws.close(); } catch {}
       }
     };
 
@@ -360,16 +431,14 @@ export default function App() {
         setWsConnected(true);
         clearPing();
         pingTimer = setInterval(() => {
-          if (ws.readyState === WebSocket.OPEN) {
-            try {
-              ws.send(JSON.stringify({ type: 'ping' }));
-            } catch {}
-          }
-        }, 20000);
+          probeSocket(ws, 5000);
+        }, 15000);
 
         // Attempt automatic rejoin if player refreshed or reconnected mid-match
         const currentSession = onlineSessionRef.current;
         const saved = loadSavedActiveMatch();
+        const curProfile = profileRef.current;
+        const uid = curProfile?.internalUserId || saved?.uid || null;
         if (currentSession && currentSession.state?.phase !== 'result') {
           try {
             ws.send(
@@ -377,7 +446,8 @@ export default function App() {
                 type: 'rejoin-match',
                 matchId: currentSession.matchId,
                 reconnectToken: currentSession.reconnectToken || saved?.reconnectToken || null,
-                uid: profileRef.current?.internalUserId || saved?.uid || null,
+                uid,
+                clientId: clientIdRef.current,
               }),
             );
           } catch {}
@@ -388,26 +458,50 @@ export default function App() {
                 type: 'rejoin-match',
                 matchId: saved.matchId,
                 reconnectToken: saved.reconnectToken || null,
-                uid: profileRef.current?.internalUserId || saved.uid || null,
+                uid,
+                clientId: clientIdRef.current,
               }),
             );
           } catch {}
-        } else if (profileRef.current?.internalUserId) {
+        } else {
+          if (curProfile?.internalUserId) {
+            try {
+              ws.send(
+                JSON.stringify({
+                  type: 'sync-ranked-queue',
+                  uid: curProfile.internalUserId,
+                  clientId: clientIdRef.current,
+                }),
+              );
+            } catch {}
+          }
+          const curLobby = friendLobbyRef.current;
           try {
-            ws.send(JSON.stringify({ type: 'sync-ranked-queue', uid: profileRef.current.internalUserId }));
+            ws.send(
+              JSON.stringify({
+                type: 'sync-friend-room',
+                code: curLobby?.code || null,
+                uid: curProfile?.internalUserId || null,
+                clientId: clientIdRef.current,
+                name: curProfile?.id || 'ゲスト',
+                rating: curProfile?.rating || 1000,
+              }),
+            );
           } catch {}
         }
 
-        const pending = pendingWsActionRef.current;
-        if (pending && ws.readyState === WebSocket.OPEN) {
-          pendingWsActionRef.current = null;
-          try {
-            ws.send(JSON.stringify(pending));
-          } catch {}
+        if (pendingWsQueueRef.current.length > 0 && ws.readyState === WebSocket.OPEN) {
+          const queued = pendingWsQueueRef.current.splice(0);
+          for (const item of queued) {
+            try {
+              ws.send(JSON.stringify(item));
+            } catch {}
+          }
         }
       };
 
       ws.onmessage = ev => {
+        clearPongTimeout();
         let msg: any;
         try {
           msg = JSON.parse(String(ev.data));
@@ -542,6 +636,8 @@ export default function App() {
       if (!cur || cur.readyState === WebSocket.CLOSED || cur.readyState === WebSocket.CLOSING) {
         attempt = 0;
         connect();
+      } else if (cur.readyState === WebSocket.OPEN) {
+        probeSocket(cur, 2500);
       }
     };
 
@@ -579,6 +675,7 @@ export default function App() {
           mode: 'friend',
           code,
           uid: p?.internalUserId || null,
+          clientId: clientIdRef.current,
           name: p?.id || 'ゲスト',
           rating: p?.rating || 1000,
         }),
@@ -604,6 +701,7 @@ export default function App() {
             type: 'rejoin-match',
             matchId: targetMatchId,
             uid: profile.internalUserId,
+            clientId: clientIdRef.current,
           }),
         );
         window.history.replaceState({}, '', '/');
@@ -612,7 +710,13 @@ export default function App() {
     }
 
     try {
-      ws.send(JSON.stringify({ type: 'sync-ranked-queue', uid: profile.internalUserId }));
+      ws.send(
+        JSON.stringify({
+          type: 'sync-ranked-queue',
+          uid: profile.internalUserId,
+          clientId: clientIdRef.current,
+        }),
+      );
     } catch {}
   }, [wsConnected, authLoading, profile?.internalUserId]);
 
@@ -649,6 +753,9 @@ export default function App() {
       const ws = wsRef.current;
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: 'game', action }));
+      } else {
+        enqueuePendingWs({ type: 'game', action });
+        reconnectWsRef.current?.();
       }
     };
     const stampHandler = (e: Event) => {
@@ -673,13 +780,19 @@ export default function App() {
       window.removeEventListener('nap-ws-action', handler);
       window.removeEventListener('nap-ws-stamp-send', stampHandler);
     };
-  }, []);
+  }, [enqueuePendingWs]);
 
   const sendWs = (payload: any): boolean => {
     const ws = wsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) {
-      if (payload?.type === 'join' || payload?.type === 'start-now' || payload?.type === 'chat') {
-        pendingWsActionRef.current = payload;
+      if (
+        payload?.type === 'join' ||
+        payload?.type === 'start-now' ||
+        payload?.type === 'chat' ||
+        payload?.type === 'game' ||
+        payload?.type === 'rejoin-match'
+      ) {
+        enqueuePendingWs(payload);
         showToast('サーバーへ接続中です。接続完了後に自動で実行します...');
       } else {
         showToast('サーバーと再接続中です。少しお待ちください。');
@@ -719,6 +832,7 @@ export default function App() {
       type: 'join',
       mode: 'ranked',
       uid: profile.internalUserId,
+      clientId,
       name: profile.id,
       rating: profile.rating,
     });
@@ -731,6 +845,7 @@ export default function App() {
       mode: 'friend',
       code: normalized || undefined,
       uid: profile?.internalUserId || null,
+      clientId,
       name: profile?.id || 'ゲスト',
       rating: profile?.rating || 1000,
     });
@@ -747,6 +862,7 @@ export default function App() {
       mode: 'friend',
       code: normalized,
       uid: profile?.internalUserId || null,
+      clientId,
       name: profile?.id || 'ゲスト',
       rating: profile?.rating || 1000,
     });
@@ -901,6 +1017,7 @@ export default function App() {
       matchId: resumableMatch.matchId,
       reconnectToken: resumableMatch.reconnectToken || null,
       uid: profile?.internalUserId || null,
+      clientId,
     });
   };
 
@@ -972,6 +1089,7 @@ export default function App() {
         type: 'join',
         mode: 'ranked',
         uid: profile.internalUserId,
+        clientId,
         name: profile.id,
         rating: profile.rating,
       });

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Bell,
@@ -20,13 +20,14 @@ import {
   Volume2,
   VolumeX,
   WifiOff,
+  X,
 } from 'lucide-react';
 import type { LeaderboardEntry, ScreenId, UserProfile } from '../types/app.ts';
 import type { RematchPublicView } from '../game/rematch.ts';
 import type { NotificationSettingsState } from '../utils/pushNotifications.ts';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
 import { subscribeLeaderboard } from '../firebase.ts';
-import { buildRoomInviteUrl } from '../utils/profileHelpers.ts';
+import { buildRoomInviteUrl, normalizeRoomCode } from '../utils/profileHelpers.ts';
 import { formatQueueDuration } from '../utils/rankedHelpers.ts';
 import { TURN_FREE_SECONDS, TURN_BANK_SECONDS } from '../game/timers.ts';
 import titleSalonBackdrop from '../assets/images/title_salon_backdrop_1795258754146.jpg';
@@ -102,13 +103,16 @@ export function ModeHub({
   onSendChat,
 }: ModeHubProps) {
   const [friendCode, setFriendCode] = useState('');
+  const isComposingFriendRef = useRef(false);
   const [chatText, setChatText] = useState('');
   const [leaders, setLeaders] = useState<LeaderboardEntry[]>([]);
   const [showAllLeaders, setShowAllLeaders] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [copiedPassphrase, setCopiedPassphrase] = useState(false);
   const [queueElapsedSec, setQueueElapsedSec] = useState(0);
   const [socialTab, setSocialTab] = useState<'ranking' | 'chat'>('ranking');
   const [imgErrors, setImgErrors] = useState<Record<string, boolean>>({});
+  const normalizedFriendPreview = normalizeRoomCode(friendCode);
 
   const markImgErr = (key: string) => {
     setImgErrors(prev => (prev[key] ? prev : { ...prev, [key]: true }));
@@ -522,14 +526,30 @@ export function ModeHub({
                 )
               )}
               {friendLobby && (
-                <button
-                  type="button"
-                  onClick={handleCopyInvite}
-                  className="btn-bankara-brass-dark min-h-[40px] px-3.5 py-2 rounded-md text-xs font-bold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-                >
-                  {copiedCode ? <Check className="relative z-10 w-3.5 h-3.5 text-[#83e3b4]" /> : <Copy className="relative z-10 w-3.5 h-3.5" />}
-                  <span className="relative z-10">{copiedCode ? '招待リンクをコピー済み' : '招待リンクをコピー'}</span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(friendLobby.code);
+                        setCopiedPassphrase(true);
+                        setTimeout(() => setCopiedPassphrase(false), 2000);
+                      } catch {}
+                    }}
+                    className="btn-bankara-iron min-h-[40px] px-3 py-2 rounded-md text-xs font-bold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  >
+                    {copiedPassphrase ? <Check className="relative z-10 w-3.5 h-3.5 text-[#83e3b4]" /> : <Copy className="relative z-10 w-3.5 h-3.5" />}
+                    <span className="relative z-10">{copiedPassphrase ? '合言葉をコピー済み' : '合言葉をコピー'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCopyInvite}
+                    className="btn-bankara-brass-dark min-h-[40px] px-3.5 py-2 rounded-md text-xs font-bold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  >
+                    {copiedCode ? <Check className="relative z-10 w-3.5 h-3.5 text-[#83e3b4]" /> : <Copy className="relative z-10 w-3.5 h-3.5" />}
+                    <span className="relative z-10">{copiedCode ? '招待リンクをコピー済み' : '招待リンクをコピー'}</span>
+                  </button>
+                </>
               )}
               {friendLobby?.host && (
                 <button
@@ -667,32 +687,67 @@ export function ModeHub({
                 </div>
 
                 <div className="relative z-10 mt-4 flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                  <input
-                    type="text"
-                    maxLength={8}
-                    value={friendCode}
-                    onChange={e => setFriendCode(e.target.value.toUpperCase())}
-                    placeholder="合言葉（任意）"
-                    aria-label="合言葉"
-                    className="bankara-input flex-1 min-w-0 min-h-[44px] px-3 py-2 rounded-md text-base sm:text-xs font-mono-num tracking-wider text-[#f5efe2] placeholder-[#7f9389]"
-                  />
+                  <div className="relative flex-1 min-w-0 flex items-center">
+                    <input
+                      type="text"
+                      value={friendCode}
+                      onCompositionStart={() => {
+                        isComposingFriendRef.current = true;
+                      }}
+                      onCompositionEnd={e => {
+                        isComposingFriendRef.current = false;
+                        setFriendCode(e.currentTarget.value);
+                      }}
+                      onChange={e => {
+                        const raw = e.target.value;
+                        if (isComposingFriendRef.current) {
+                          setFriendCode(raw);
+                        } else {
+                          setFriendCode(raw.slice(0, 32));
+                        }
+                      }}
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      autoComplete="off"
+                      spellCheck={false}
+                      enterKeyHint="go"
+                      placeholder="合言葉（日本語・英数字OK）"
+                      aria-label="合言葉"
+                      className="bankara-input w-full min-h-[44px] pl-3 pr-9 py-2 rounded-md text-base sm:text-xs tracking-wide text-[#f5efe2] placeholder-[#7f9389]"
+                    />
+                    {friendCode.length > 0 && (
+                      <button
+                        type="button"
+                        aria-label="合言葉をクリア"
+                        onClick={() => setFriendCode('')}
+                        className="absolute right-1.5 p-1.5 rounded text-[#9bb3a7] hover:text-[#f5efe2] cursor-pointer"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
                   <div className="flex gap-2 shrink-0">
                     <button
                       type="button"
-                      onClick={() => onCreateFriend(friendCode)}
+                      onClick={() => onCreateFriend(normalizedFriendPreview)}
                       className="btn-bankara-brass-dark min-h-[44px] flex-1 sm:flex-initial px-4 py-2 rounded-md text-xs font-extrabold tracking-wide whitespace-nowrap cursor-pointer"
                     >
                       <span className="relative z-10">作成</span>
                     </button>
                     <button
                       type="button"
-                      onClick={() => onJoinFriend(friendCode)}
+                      onClick={() => onJoinFriend(normalizedFriendPreview)}
                       className="btn-bankara-iron min-h-[44px] flex-1 sm:flex-initial px-4 py-2 rounded-md text-xs font-bold tracking-wide whitespace-nowrap cursor-pointer"
                     >
                       <span className="relative z-10">参加</span>
                     </button>
                   </div>
                 </div>
+                {friendCode.length > 0 && normalizedFriendPreview && normalizedFriendPreview !== friendCode && (
+                  <p className="relative z-10 mt-1.5 text-[11px] text-[#c7d7ce]">
+                    使用する合言葉: <strong className="text-[#f4d78e]">{normalizedFriendPreview}</strong>
+                  </p>
+                )}
               </article>
 
               {/* COM Quick Launch Plate (5 cols — Oxidized Steel & Patinated Verdigris Iron) */}
