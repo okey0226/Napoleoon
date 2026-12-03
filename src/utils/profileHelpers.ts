@@ -3,6 +3,8 @@ import type { PastGameRecord, PastGameRoundRecord, UserProfile } from '../types/
 export const MIN_RATING = 100;
 export const MAX_RATING = 5000;
 export const MAX_RATING_STEP = 120;
+export const MAX_PAST_GAMES = 2000;
+export const MAX_DETAILED_PAST_GAMES = 3;
 
 export function sanitizeDisplayName(raw: string | null | undefined, fallback = 'プレイヤー'): string {
   const cleaned = String(raw || '').trim().replace(/\s+/g, ' ').slice(0, 24);
@@ -141,7 +143,49 @@ export function sanitizePastGameForFirestore(uid: string, rec: PastGameRecord) {
   };
 }
 
-export function mergePastGames(cloud: PastGameRecord[], local: PastGameRecord[], maxCount = 20): PastGameRecord[] {
+export function compactPastGameRecord(
+  rec: PastGameRecord,
+  keepFullDetails: boolean,
+): PastGameRecord {
+  if (keepFullDetails || !Array.isArray(rec.rounds) || rec.rounds.length === 0) {
+    return rec;
+  }
+  const compactRounds: PastGameRoundRecord[] = rec.rounds.map(r => {
+    const out: PastGameRoundRecord = {
+      round: r.round,
+      nap: r.nap,
+      deputy: r.deputy,
+      num: r.num,
+      suit: r.suit,
+      solo: r.solo,
+      made: r.made,
+      points: r.points,
+    };
+    if (r.myRole !== undefined) out.myRole = r.myRole;
+    if (r.myWon !== undefined) out.myWon = r.myWon;
+    return out;
+  });
+  return {
+    ...rec,
+    rounds: compactRounds,
+  };
+}
+
+export function stripOldPastGameRounds(
+  games: PastGameRecord[],
+  detailedLimit = MAX_DETAILED_PAST_GAMES,
+): PastGameRecord[] {
+  return games.map((rec, idx) =>
+    idx < detailedLimit || rec.rounds.length === 0 ? rec : { ...rec, rounds: [] },
+  );
+}
+
+export function mergePastGames(
+  cloud: PastGameRecord[],
+  local: PastGameRecord[],
+  maxCount = MAX_PAST_GAMES,
+  detailedLimit = MAX_DETAILED_PAST_GAMES,
+): PastGameRecord[] {
   const byId = new Map<string, PastGameRecord>();
   for (const item of local) {
     if (item?.id) byId.set(item.id, item);
@@ -151,7 +195,8 @@ export function mergePastGames(cloud: PastGameRecord[], local: PastGameRecord[],
   }
   return Array.from(byId.values())
     .sort((a, b) => (b.endedAt || 0) - (a.endedAt || 0))
-    .slice(0, maxCount);
+    .slice(0, maxCount)
+    .map((rec, idx) => compactPastGameRecord(rec, idx < detailedLimit));
 }
 
 export function normalizeRoomCode(raw: string | null | undefined): string {

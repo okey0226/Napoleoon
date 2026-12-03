@@ -365,7 +365,7 @@ export const defaultStrategy = (): StrategyParams => ({
   experienceBlendRatio: 0.4,
 
   enableTacticEngine: true,
-  mctsNodeBudget: 8000,
+  mctsNodeBudget: 60000,
   useDeterministicSeed: 1.0,
 
   // Same-2 tuning
@@ -400,7 +400,7 @@ export const defaultStrategy = (): StrategyParams => ({
   teamCooperationWeight: 1.5, feedBonusWeight: 1.0, overkillPenalty: 2.0,
 
   // Deep precision MCTS & Search settings
-  mctsSimulations: 240,
+  mctsSimulations: 480,
   mctsExploration: 1.35,
   maxThinkTimeMs: 3200,
   handInferenceWeight: 0.6,
@@ -414,8 +414,8 @@ export const defaultStrategy = (): StrategyParams => ({
   deputyOvertrumpWeight: 1.8,
 
   // Deep auction rollout & pacing
-  bidTimeBudgetMs: 900,
-  bidMaxSamples: 120,
+  bidTimeBudgetMs: 1400,
+  bidMaxSamples: 180,
   bidSafetyMargin: 0.4,
   bidSimCount: 40,
   planAccuracyWeight: 2.0, overbidPenalty: 2.0, underbidPenalty: 1.0, planAccuracyBonus: 2.0,
@@ -429,7 +429,7 @@ export const defaultStrategy = (): StrategyParams => ({
   sameColorBidderLimit: 2, ntBidderLimit: 2, s2ThreeRoleExtra: 1,
   goldenFormationBonus: 3.0, deputyOvertrumpPenalty: 4.0, lastSeatDuckBonus: 2.0,
   det_w_bid: 1.2, det_w_void: 3.5, det_w_follow: 0.5, det_w_feed: 1.0,
-  oracleSamples: 200, oracleMctsTimeMs: 250,
+  oracleSamples: 320, oracleMctsTimeMs: 500,
   weightPlayQuality: 5.0, weightFeedSuccess: 3.0, weightSignalSuccess: 2.0,
   weightGoldenFormation: 1.0, weightPlanAccuracy: 3.0, weightBiddingQuality: 2.0,
   weightNapAttempts: 4.0, weightMatchQuality: 2.0, weightRoleWinRate: 2.0,
@@ -449,7 +449,7 @@ export const defaultStrategy = (): StrategyParams => ({
   bayesBidWeight: 1.0, bayesDecay: 0.95, bayesPrior: 0.3,
   teamSignalStrength: 0.6, teamSignalDecay: 0.9, deputyInferWeight: 0.7,
   experienceBlendWeight: 0.4, experienceMinSamples: 3,
-  endgameTrickThreshold: 5, endgameMaxCombinations: 100000,
+  endgameTrickThreshold: 5, endgameMaxCombinations: 250000,
   openingBookTricks: 3, openingBookMinSamples: 20, openingBookWeight: 0.5,
   allTakeRiskWeight: 1.5, allTakeLookaheadTricks: 3,
   sameTwoAggressiveLeadChance: 0.7,

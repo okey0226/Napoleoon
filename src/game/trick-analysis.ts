@@ -3,7 +3,11 @@
 import { SUITS, RANKS, FACE, sameColorSuitOf, legalCardsFor } from './constants.ts';
 import type { Card, Contract, GameCtx, Suit, TrickEntry } from './constants.ts';
 import { isKnownTeammate } from './situation.ts';
-import { visibleDiscardedKitty, computeBehindHeartQRisk } from './ai-precision.ts';
+import {
+  visibleDiscardedKitty,
+  computeBehindHeartQRisk,
+  computeNearCriticalTrailingFaces,
+} from './ai-precision.ts';
 
 /**
  * Local cardPower helper for trick analysis:
@@ -204,10 +208,22 @@ export function pickWeakestNonCovering(ctx: Partial<GameCtx>, maxPower?: number)
 
   const nonFace = pool.filter(c => !FACE.includes(c.rank));
   const finalPool = nonFace.length > 0 ? nonFace : pool;
+  const remForWeak = ctx.hand && ctx.hand.length > 0 ? ctx.hand.length : finalPool.length;
+  const seenWeak = remForWeak >= 2 && (trickNo <= 8) ? collectSeenCardIds(ctx) : null;
+  if (seenWeak && ctx.hand) for (const h of ctx.hand) seenWeak.add(h.id);
+  const masterPenalty = (c: Card): number => {
+    if (!seenWeak || remForWeak < 2 || trickNo > 8) return 0;
+    if (c.rank === 'A') return 400;
+    const rIdx = RANKS.indexOf(c.rank);
+    for (let r = rIdx + 1; r < RANKS.length; r++) {
+      if (!seenWeak.has(`${c.suit}${RANKS[r]}`)) return 0;
+    }
+    return FACE.includes(c.rank) ? 180 : 0;
+  };
 
   return finalPool.reduce((best, c) => {
-    const p = cardPowerLocal(contract, trickNo, c, trick, false) + (isSameTwoGuard(c, ctx) ? 50 : 0);
-    const bp = cardPowerLocal(contract, trickNo, best, trick, false) + (isSameTwoGuard(best, ctx) ? 50 : 0);
+    const p = cardPowerLocal(contract, trickNo, c, trick, false) + (isSameTwoGuard(c, ctx) ? 50 : 0) + masterPenalty(c);
+    const bp = cardPowerLocal(contract, trickNo, best, trick, false) + (isSameTwoGuard(best, ctx) ? 50 : 0) + masterPenalty(best);
     return p < bp ? c : best;
   }, finalPool[0]);
 }
@@ -304,9 +320,9 @@ export function analyzeTrickSituation(ctx: Partial<GameCtx>) {
         (isNapSideTA && contract != null && !remainingAfterMe.includes(contract.nap) && winnerPower >= 3011) ||
         (!isNapSideTA && !napMayRuffBehindTA && (
           curWIsMasterTA ||
-          (!napBehindTA && (!depBehindTA || winnerPower >= 3007 || trick.length >= 2)) ||
-          (trick.length >= 2 && (winnerPower >= 3008 || (currentWinner?.seat !== contract!.nap && winnerPower >= 3006 && !depBehindTA))) ||
-          (trick.length === 1 && winnerPower >= 3011 && !depBehindTA)
+          (!napBehindTA && (!depBehindTA || winnerPower >= 3005 || trick.length >= 2)) ||
+          (trick.length >= 2 && (winnerPower >= 3008 || (currentWinner?.seat !== contract!.nap && winnerPower >= 3005 && !depBehindTA))) ||
+          (trick.length === 1 && winnerPower >= 3010 && !depBehindTA)
         ))
       );
     const feedCandidate = canLikelyFeed ? pickBestFeedToAlly(ctx, winnerPower) : null;
@@ -668,6 +684,10 @@ export function pickBestFeedToAlly(ctx: Partial<GameCtx>, winnerPower: number): 
       ? (napPts < contract.num && napPts + trickPts + 1 >= contract.num && (contract.num === 20 || allyPts >= 1))
       : (allyPts < (21 - contract.num) && allyPts + trickPts + 1 >= (21 - contract.num))
   );
+  const lockedInfoForClinch = clinchesWithFeed ? isCurrentWinnerLocked(ctx) : null;
+  const safeClinchWithFeed = clinchesWithFeed && !!lockedInfoForClinch?.locked;
+  const remCards = hand.length > 0 ? hand.length : legal.length;
+  const hasNextTrick = remCards >= 2 && trickNo <= 8;
 
   const seen = collectSeenCardIds(ctx);
   const seenForMaster = new Set(seen);
@@ -689,34 +709,28 @@ export function pickBestFeedToAlly(ctx: Partial<GameCtx>, winnerPower: number): 
   }
 
   // Feed highest-EV safe face card: NEVER burn a live non-♠A Ace, connected/promoted future master,
-  // or precious trump future winner when !clinchesWithFeed and hand.length >= 2!
+  // or precious trump future winner whenever hand.length >= 2 (Tricks 0..8) UNLESS +1 clinches on a locked win!
   const safeFaces = pool.filter(c => {
     if (!FACE.includes(c.rank) || isSameTwoGuard(c, ctx)) return false;
-    if (c.rank === 'A' && c.id !== '♠A' && trickNo <= 7 && !clinchesWithFeed) return false;
+    if (c.rank === 'A' && c.id !== '♠A' && hasNextTrick && !safeClinchWithFeed) return false;
     return true;
   });
   if (safeFaces.length > 0) {
     const isTrumpSuit = (c: Card) => !!contract && contract.suit !== 'NT' && c.suit === contract.suit;
     const isNapVoid = (c: Card) => !!contract && !isNapSide && !isTrumpSuit(c) && !!ctx.voids?.[contract.nap]?.[c.suit];
     const nonLiveMasters = safeFaces.filter(c => {
-      if (clinchesWithFeed) return true;
-      const promoted = isMasterInSuit(c) && !isNapVoid(c) && trickNo <= 7 && hand.length >= 2;
-      const protectedTrumpWinner = !isNT && isTrumpSuit(c) && hand.length >= 2 && (
+      if (safeClinchWithFeed) return true;
+      const promoted = isMasterInSuit(c) && !isNapVoid(c) && hasNextTrick;
+      const protectedTrumpWinner = !isNT && isTrumpSuit(c) && hasNextTrick && (
         c.rank === 'K' ||
         isMasterInSuit(c) ||
-        (!isNapSide && unseenTrumps >= 1 && trickNo <= 7)
+        (!isNapSide && unseenTrumps >= 1)
       );
       return !promoted && !protectedTrumpWinner;
     });
-    const remainingSeats = getRemainingSeats(ctx);
-    const allEnemiesDone = remainingSeats.length === 0 || remainingSeats.every(s => !!contract && isKnownTeammate(seat, s, contract, hand));
     const facePool = nonLiveMasters.length > 0
       ? nonLiveMasters
-      : (clinchesWithFeed
-        ? safeFaces
-        : (allEnemiesDone && !!contract && contract.suit !== 'NT' && trickNo >= 8
-          ? safeFaces.filter(c => c.rank !== 'A' && !isTrumpSuit(c))
-          : []));
+      : (safeClinchWithFeed ? safeFaces : []);
 
     if (facePool.length > 0) {
       let ntDepNapScores: Record<Suit, number> | null = null;
@@ -932,8 +946,11 @@ export function analyzeNTMightyPlan(ctx: Partial<GameCtx>): NTMightyPlan {
       const suitLen = hand.filter(h => h.suit === c.suit).length;
       const hasTopHonor = handIdsForConcede.has(`${c.suit}A`) || handIdsForConcede.has(`${c.suit}K`) || handIdsForConcede.has(`${c.suit}Q`);
       if (!hasTopHonor && suitLen <= 2) sc -= 8; // shed dead short suits cleanly as elimination signal
-      if (isNapSeat && contract.num >= 17 && !contract.revealedCall && contract.call && c.suit === contract.call.suit) {
-        sc -= 18; // on 17-20 NT, conceding a spot card in the called suit calls out Deputy immediately
+      if (isNapSeat && contract.num >= 17 && !contract.revealedCall && contract.call && contract.call.rank !== '2' && c.suit === contract.call.suit) {
+        sc -= 18; // on 17-20 NT, conceding a spot card in a non-2 called suit calls out Deputy immediately
+      }
+      if (isNapSeat && !contract.solo && !contract.revealedCall && contract.call?.rank === '2' && trickNo === 0 && c.suit === contract.call.suit) {
+        sc += 65; // NEVER lead the called '2' suit on Trick 0 (Same-2 is inactive on round 1!)
       }
       return sc;
     };
@@ -964,11 +981,13 @@ export function analyzeNTMightyPlan(ctx: Partial<GameCtx>): NTMightyPlan {
   const trickPts = trick.filter(t => FACE.includes(t.card.rank)).length;
 
   const nap = contract.nap;
-  const dep = contract.solo ? -1 : (contract.deputy ?? -1);
-  const onNapSide = seat === nap || (!contract.solo && (
-    seat === dep ||
+  const isSelfDeputy = !contract.solo && seat !== nap && (
+    (contract.revealedCall && seat === contract.deputy) ||
+    (contract.deputy >= 0 && seat === contract.deputy) ||
     (!!contract.call && hand.some(h => h.id === contract.call!.id))
-  ));
+  );
+  const dep = contract.solo ? -1 : (contract.deputy >= 0 ? contract.deputy : (isSelfDeputy ? seat : -1));
+  const onNapSide = seat === nap || isSelfDeputy || (!contract.solo && dep >= 0 && seat === dep);
   const pts = ctx.points || [0, 0, 0, 0, 0];
   const napPts = (pts[nap] || 0) + (dep >= 0 ? (pts[dep] || 0) : 0);
   const allyPts = pts.reduce((s, p, i) => s + (i !== nap && i !== dep ? p : 0), 0) + (ctx.allianceKittyPoints || 0);
@@ -1010,7 +1029,7 @@ export function analyzeNTMightyPlan(ctx: Partial<GameCtx>): NTMightyPlan {
   } else if (emergency) {
     phase = 'EMERGENCY';
     shouldHoldMighty = false;
-    shouldReclaimWithMighty = mightyLegal && !hasNonMightyWinner && hqSafe;
+    shouldReclaimWithMighty = mightyLegal && !hasNonMightyWinner && (contractCritical || hqSafe);
   } else if (plannedLosers.length === 0) {
     phase = 'RECLAIM_AND_RUNOUT';
     if (trick.length === 0) {
@@ -1102,11 +1121,16 @@ export function evaluateNapoleonPlayStyleLead(
   const isHighBid = contract.num >= 17;
   const needDeputyReveal = !contract.solo && !contract.revealedCall && !!contract.call;
 
+  const avoidTwoCallTrick0 = needDeputyReveal && contract.call?.rank === '2' && trickNo === 0;
+  const effPoolForStyle = avoidTwoCallTrick0 && leadPool.some(c => c.suit !== contract.call!.suit)
+    ? leadPool.filter(c => c.suit !== contract.call!.suit)
+    : leadPool;
+
   if (isNT) {
     const ntPlan = analyzeNTMightyPlan({ ...ctx, legal });
 
     // 1. AK -> K 1st-round signal lead (longest suit preferred)
-    const akSignalKs = leadPool
+    const akSignalKs = effPoolForStyle
       .filter(c => c.rank === 'K' && handIds.has(`${c.suit}A`) && seenOutsideInSuit(c.suit) === 0)
       .sort((a, b) => suitCount(b.suit) - suitCount(a.suit));
     const allowAKSignalNow =
@@ -1124,11 +1148,11 @@ export function evaluateNapoleonPlayStyleLead(
       };
     }
 
-    // 2. Unrevealed Deputy Call Appeal (safe K+Q -> K pull on all bids; low probe on 17-20)
-    if (needDeputyReveal && contract.call) {
+    // 2. Unrevealed Deputy Call Appeal (safe K+Q -> K pull on all bids; low probe on 17-20 — NEVER probe a '2' call on Trick 0 / blindly!)
+    if (needDeputyReveal && contract.call && contract.call.rank !== '2') {
       const callSuit = contract.call.suit;
       const callIsAce = contract.call.rank === 'A';
-      const kInCall = leadPool.find(c => c.id === `${callSuit}K`);
+      const kInCall = effPoolForStyle.find(c => c.id === `${callSuit}K`);
       const safeForKQCallPull =
         trickNo === 0 || !hasMighty || ntPlan.plannedLoserCount <= 1 || isHighBid;
       if (callIsAce && kInCall && handIds.has(`${callSuit}Q`) && seenOutsideInSuit(callSuit) === 0 && safeForKQCallPull) {
@@ -1139,7 +1163,7 @@ export function evaluateNapoleonPlayStyleLead(
         };
       }
       if (isHighBid) {
-        const spotInCall = leadPool
+        const spotInCall = effPoolForStyle
           .filter(c => c.suit === callSuit && !FACE.includes(c.rank) && c.rank !== '2')
           .sort((a, b) => RANKS.indexOf(a.rank) - RANKS.indexOf(b.rank))[0];
         if (spotInCall && (ntPlan.phase === 'CONCEDE_LOSERS' || !hasMighty || trickNo <= 2)) {
@@ -1216,7 +1240,7 @@ export function evaluateNapoleonPlayStyleLead(
   }
 
   // Color rule B: once enemy trumps are under control (<=1 unseen or trickNo >= 2), draw out unrevealed Deputy
-  if (needDeputyReveal && contract.call && contract.call.suit !== contract.suit) {
+  if (needDeputyReveal && contract.call && contract.call.suit !== contract.suit && contract.call.rank !== '2') {
     const callSuit = contract.call.suit;
     if (unseenTrumps <= 1 || trickNo >= 2) {
       const kInCall = leadPool.find(c => c.id === `${callSuit}K`);
@@ -1435,9 +1459,24 @@ export function decidePlayFromTrickAnalysis(ctx: Partial<GameCtx>) {
       }
 
       // Lock cheapest win on point tricks — except don't blindly burn a top role card (♠A/♥Q/正J/裏J)
-      // on a mere 1-point trick early/mid-game when a safe non-face duck exists (unless 17-20 high bid!).
+      // on a mere 1-point trick early/mid-game when a safe non-face duck exists (unless 17-20 high bid or must-win critical!).
+      const nonWinFaceOrRole5 = nonWinningPlays.length === 0 || nonWinningPlays.every(c => FACE.includes(c.rank) || isRoleCardBase(c, contract));
+      const mustWinCritical5 =
+        onNapSide &&
+        !avoidTakeAll &&
+        computeNearCriticalTrailingFaces({
+          contract,
+          seat,
+          points: ctx.points,
+          allianceKittyPoints: ctx.allianceKittyPoints,
+          trickPts: trickPoints,
+          seatsBehindCount: 0,
+          nonWinMustDonateFace: nonWinFaceOrRole5,
+          trickNo,
+        }).mustWinCritical;
+
       const isExpensiveRoleOnSmallEarlyTrick =
-        !onHighBid && cheapestWinCost >= 800 && trickPoints === 1 && !duckMustDonateFace && trickNo < 6;
+        !onHighBid && !mustWinCritical5 && cheapestWinCost >= 800 && trickPoints === 1 && !duckMustDonateFace && trickNo < 6;
 
       if (
         bestNonRoleFaceWin &&
@@ -1455,7 +1494,7 @@ export function decidePlayFromTrickAnalysis(ctx: Partial<GameCtx>) {
         };
       }
 
-      if (cheapestWin && (trickPoints >= 1 || duckMustDonateFace) && !isExpensiveRoleOnSmallEarlyTrick) {
+      if (cheapestWin && (trickPoints >= 1 || duckMustDonateFace || mustWinCritical5) && !isExpensiveRoleOnSmallEarlyTrick) {
         return {
           card: cheapestWin,
           analysis,
@@ -1467,7 +1506,17 @@ export function decidePlayFromTrickAnalysis(ctx: Partial<GameCtx>) {
       }
 
       // On 0-point trick: if we can score a free +1pt by winning with a non-role face card (e.g. K/Q/J/10 of led suit), take it!
-      if (trickPoints === 0 && bestNonRoleFaceWin && bestNonRoleFaceWin.suit !== contract.suit && !avoidTakeAll) {
+      // Exception: 5th-seat unrevealed Deputy when ledSuit === callCard.suit on a 0-pt trick ("4、5番手は全く絵札でなかったらスルーも")
+      const skipCalledZeroPtFreePoint =
+        !contract.solo &&
+        !contract.revealedCall &&
+        !!contract.call &&
+        seat !== contract.nap &&
+        ledSuit5 === contract.call.suit &&
+        trickPoints === 0 &&
+        !mustWinCritical5 &&
+        nonWinningPlays.some(c => c.id !== contract.call!.id && !FACE.includes(c.rank) && !isRoleCardBase(c, contract));
+      if (trickPoints === 0 && bestNonRoleFaceWin && bestNonRoleFaceWin.suit !== contract.suit && !avoidTakeAll && !(skipCalledZeroPtFreePoint && bestNonRoleFaceWin.id === contract.call?.id)) {
         return {
           card: bestNonRoleFaceWin,
           analysis,
@@ -1477,7 +1526,7 @@ export function decidePlayFromTrickAnalysis(ctx: Partial<GameCtx>) {
           locked: true,
         };
       }
-      if (trickPoints === 0 && cheapestWin && !isRoleCardBase(cheapestWin, contract) && FACE.includes(cheapestWin.rank) && !avoidTakeAll) {
+      if (trickPoints === 0 && cheapestWin && !isRoleCardBase(cheapestWin, contract) && FACE.includes(cheapestWin.rank) && !avoidTakeAll && !(skipCalledZeroPtFreePoint && cheapestWin.id === contract.call?.id)) {
         return {
           card: cheapestWin,
           analysis,
@@ -1522,6 +1571,104 @@ export function decidePlayFromTrickAnalysis(ctx: Partial<GameCtx>) {
     }
   }
 
+  // 2.6 Earlier seats (2nd..4th): Napoleon/Deputy intervention on instant or near-critical defeat tricks!
+  // Includes "わずかに負けうるパターン" where trailing seats behind could drop faces to push Alliance over 20 - bid.
+  if (trick.length >= 1 && trick.length < 4 && contract && !avoidTakeAll) {
+    const onNapSidePre =
+      seat === contract.nap ||
+      (!contract.solo && (
+        (contract.revealedCall && seat === contract.deputy) ||
+        (contract.deputy >= 0 && seat === contract.deputy) ||
+        (!!contract.call && hand.some(h => h.id === contract.call!.id))
+      ));
+    if (onNapSidePre) {
+      const curWinPre = getCurrentWinner(ctx);
+      const allyWinningPre = curWinPre ? isKnownTeammate(seat, curWinPre.seat, contract, hand) : false;
+      if (!allyWinningPre && curWinPre) {
+        const winPowPre = cardPowerLocal(contract, trickNo, curWinPre.card, trick, true);
+        const hqInTrickPre = trick.some(t => t.card?.id === '♥Q');
+        const winningPre = legal.filter(c => {
+          if (hqInTrickPre && c.id === '♠A' && legal.length > 1) return false;
+          const tt = [...trick, { seat, card: c }];
+          return cardPowerLocal(contract, trickNo, c, tt, true) > winPowPre;
+        });
+        if (winningPre.length > 0) {
+          const nonWinPre = legal.filter(c => !winningPre.some(w => w.id === c.id));
+          const nonWinIsFacePre = nonWinPre.length === 0 || nonWinPre.every(c => FACE.includes(c.rank) || isRoleCardBase(c, contract));
+          const trickPtsPre = trick.filter(t => FACE.includes(t.card?.rank)).length;
+          const seatsBehindPre: number[] = [];
+          for (let k = trick.length + 1; k < 5; k++) seatsBehindPre.push((trick[0].seat + k) % 5);
+          const nearCritPre = computeNearCriticalTrailingFaces({
+            contract,
+            seat,
+            points: ctx.points,
+            allianceKittyPoints: ctx.allianceKittyPoints,
+            trickPts: trickPtsPre,
+            seatsBehindCount: seatsBehindPre.length,
+            nonWinMustDonateFace: nonWinIsFacePre,
+            trickNo,
+          });
+          if (nearCritPre.mustWinCritical) {
+            const seenPre = new Set<string>();
+            for (const pc of (ctx.playedCards || []) as Card[]) if (pc?.id) seenPre.add(pc.id);
+            for (const dc of visibleDiscardedKitty(ctx)) if (dc?.id) seenPre.add(dc.id);
+            const hqSafePre = !hqInTrickPre && (seenPre.has('♥Q') || hand.some(h => h.id === '♥Q'));
+            const winPowOf = (c: Card) => cardPowerLocal(contract, trickNo, c, [...trick, { seat, card: c }], true);
+            const winCostPre = (c: Card): number => {
+              if (c.id === '♠A') return hqSafePre ? 840 : 1000;
+              if (c.id === '♥Q') return seenPre.has('♠A') ? 220 : 920;
+              if (contract.suit !== 'NT' && c.rank === 'J' && c.suit === contract.suit) return 850;
+              if (contract.suit !== 'NT' && c.rank === 'J' && sameColorSuitOf(contract.suit) === c.suit) return 800;
+              if (c.rank === '2') return 420;
+              if (contract.suit !== 'NT' && c.suit === contract.suit) return 200 + RANKS.indexOf(c.rank) * 5 - (FACE.includes(c.rank) ? 4 : 0);
+              return 50 + RANKS.indexOf(c.rank) * 3 - (FACE.includes(c.rank) ? 8 : 0);
+            };
+            const cheapestPre = winningPre.slice().sort((a, b) => winCostPre(a) - winCostPre(b))[0];
+            const enemiesBehindNonNapPre = seatsBehindPre.filter(s => !isKnownTeammate(seat, s, contract, hand)).length;
+            const isDepPre = seat !== contract.nap;
+            let chosenCrit = cheapestPre;
+            if (isDepPre && enemiesBehindNonNapPre > 0) {
+              const cheapPow = winPowOf(cheapestPre);
+              const trumpJAccounted = contract.suit !== 'NT' && (hand.some(h => h.rank === 'J' && h.suit === contract.suit) || seenPre.has(`${contract.suit}J`));
+              if (cheapPow < 7000 || (cheapPow < 8000 && !trumpJAccounted)) {
+                const isMasterPre = (c: Card): boolean => {
+                  const ri = RANKS.indexOf(c.rank);
+                  for (let r = ri + 1; r < RANKS.length; r++) {
+                    const id = `${c.suit}${RANKS[r]}`;
+                    if (!seenPre.has(id) && !hand.some(h => h.id === id)) return false;
+                  }
+                  return true;
+                };
+                const solidCandidates = winningPre
+                  .map(c => {
+                    const p = winPowOf(c);
+                    let tier = 0;
+                    if (contract.suit !== 'NT' && c.rank === 'J' && c.suit === contract.suit) tier = 60;
+                    else if (contract.suit !== 'NT' && c.rank === 'J' && c.suit === sameColorSuitOf(contract.suit)) tier = trumpJAccounted ? 55 : 42;
+                    else if (c.id === '♠A') tier = hqSafePre ? 52 : (cheapPow < 5000 ? 35 : 0);
+                    else if (contract.suit !== 'NT' && c.suit === contract.suit && p > cheapPow && isMasterPre(c)) tier = trumpJAccounted ? 46 : 30;
+                    else if (contract.suit === 'NT' && c.suit === trick[0].card.suit && c.id !== '♠A' && isMasterPre(c)) tier = 40;
+                    return { c, tier };
+                  })
+                  .filter(x => x.tier >= 35)
+                  .sort((a, b) => b.tier - a.tier);
+                if (solidCandidates.length > 0) chosenCrit = solidCandidates[0].c;
+              }
+            }
+            return {
+              card: chosenCrit,
+              analysis,
+              strategy: nearCritPre.strictCritical ? 'critical_defeat_stop' : 'near_critical_defeat_stop',
+              reason: `敗戦直結/微差負け防止のため確実に勝てるカード(${chosenCrit.id})で止める。`,
+              ev: trickPtsPre + 1.5,
+              locked: true,
+            };
+          }
+        }
+      }
+    }
+  }
+
   // 3. Earlier seats: hard override ONLY when ally winning is mathematically locked
   if (analysis.allyWinning && analysis.locked) {
     const mightyEscape = evaluateDeputyMightyEscapeOnAllyWin(ctx);
@@ -1559,14 +1706,16 @@ export function decidePlayFromTrickAnalysis(ctx: Partial<GameCtx>) {
 }
 
 /**
- * On 17-20 high bids, an unrevealed Deputy holding the called card in `legal`
- * MUST play it whenever called (called suit led or taking a trick/point trick),
- * except never suiciding ♠A into an already-played ♥Q or killing Nap's ♠A with ♥Q.
+ * Unified Secret Deputy Called-Card Reveal Rule:
+ *  - When ledSuit === callCard.suit on Round 1:
+ *    - 2nd / 3rd seat after leader (`trick.length === 1 || trick.length === 2`): UNCONDITIONALLY reveal any role/face callCard across ALL contracts (13..20) (and any callCard on 17-20), unless throwing a losing face onto an already-higher enemy card or suiciding ♠A into ♥Q / killing teammate ♠A.
+ *    - 4th / 5th seat (`trick.length >= 3`): when `trickPts === 0` (no face cards in trick), non-critical, and a safe non-face spot exists -> return null (allow ducking/passing!).
+ *  - On 17-20 high bids: also handles Round 2+ safe reveals & off-suit high-bid reveals.
  */
 export function shouldDeputyRevealCalledCard17Plus(ctx: Partial<GameCtx>, legal: Card[]): Card | null {
   const contract = ctx?.contract;
   const trick = ctx?.trick || [];
-  if (!contract || contract.num < 17 || contract.solo || contract.revealedCall || !contract.call) return null;
+  if (!contract || contract.solo || contract.revealedCall || !contract.call) return null;
   if (!trick.length || !legal || !legal.length) return null;
   const seat = ctx?.seat ?? 0;
   if (seat === contract.nap) return null;
@@ -1574,6 +1723,12 @@ export function shouldDeputyRevealCalledCard17Plus(ctx: Partial<GameCtx>, legal:
   const callCard = legal.find(c => c.id === contract.call!.id);
   if (!callCard) return null;
   if (legal.length === 1) return callCard;
+  const ledSuit = trick[0]?.card?.suit;
+  const highBid = contract.num >= 17;
+  // On <17 bids, only the Round-1 2nd/3rd-seat called-suit role/face reveal mandate overrides normal stealth.
+  if (!highBid && (ledSuit !== callCard.suit || trick.length > 2 || (!FACE.includes(callCard.rank) && !isRoleCardBase(callCard, contract)))) {
+    return null;
+  }
   if (isNapAllTakeRisk(ctx)) return null;
 
   const hqInTrick = trick.some(t => t.card?.id === '♥Q');
@@ -1586,7 +1741,6 @@ export function shouldDeputyRevealCalledCard17Plus(ctx: Partial<GameCtx>, legal:
   const trickNo = ctx?.trickNo ?? 0;
   const curWin = getCurrentWinner(ctx);
   if (!curWin) return null;
-  const ledSuit = trick[0]?.card?.suit;
   const trickPts = trick.filter(t => FACE.includes(t.card?.rank)).length;
   const isLast = trick.length === 4;
   const napLed = trick[0]?.seat === contract.nap;
@@ -1706,6 +1860,21 @@ export function shouldDeputyRevealCalledCard17Plus(ctx: Partial<GameCtx>, legal:
     !openKittyNapCards.has(callSuitTwoId) &&
     enemyCanFollowLed;
 
+  const playedCardsArr = ctx?.playedCards as Card[] | undefined;
+  const isFirstRoundOfCallSuit = ledSuit === callCard.suit && (() => {
+    if (Array.isArray(playedCardsArr)) {
+      return !playedCardsArr.some(pc => pc?.suit === callCard.suit);
+    }
+    if (trickNo === 0) return true;
+    if (!extraSeen || extraSeen.size === 0) return true;
+    const trickIdSet = new Set(trick.map(t => t.card?.id).filter(Boolean));
+    const discardIdSet = new Set(visibleDiscardedKitty(ctx).map(c => c.id));
+    for (const id of extraSeen) {
+      if (id[0] === callCard.suit && !trickIdSet.has(id) && !discardIdSet.has(id)) return false;
+    }
+    return true;
+  })();
+
   const yoromekiBehindRisk =
     !noEnemyBehind &&
     callCard.id === '♠A' &&
@@ -1713,8 +1882,37 @@ export function shouldDeputyRevealCalledCard17Plus(ctx: Partial<GameCtx>, legal:
     !hand.some(h => h.id === '♥Q') &&
     !openKittyNapCards.has('♥Q');
 
+  const otherNonWinIsFaceRev = legal.filter(c => c.id !== callCard.id).every(c => FACE.includes(c.rank) || isRoleCardBase(c, contract));
+  const mustWinCriticalRev =
+    !allyWinning &&
+    computeNearCriticalTrailingFaces({
+      contract,
+      seat,
+      points: ctx?.points,
+      allianceKittyPoints: ctx?.allianceKittyPoints,
+      trickPts,
+      seatsBehindCount: Math.max(0, 4 - trick.length),
+      nonWinMustDonateFace: otherNonWinIsFaceRev,
+      trickNo,
+    }).mustWinCritical;
+
   if (ledSuit === callCard.suit) {
+    const hasSafeNonFaceSpot = legal.some(c => c.id !== callCard.id && !FACE.includes(c.rank) && !isRoleCardBase(c, contract));
+    // 4th/5th seat: if NO face cards in trick (trickPts === 0) and non-critical, allow ducking ("スルーも")
+    if (trick.length >= 3 && trickPts === 0 && !mustWinCriticalRev && hasSafeNonFaceSpot) {
+      return null;
+    }
+    if (isFirstRoundOfCallSuit && (highBid || (trick.length <= 2 && (FACE.includes(callCard.rank) || isRoleCardBase(callCard, contract))))) {
+      // Unconditionally come out with the called card on 1st round of its suit (all contracts 2nd/3rd seat; 17+ 4th/5th seat when trickPts >= 1),
+      // except do not throw a losing face callCard onto an already-higher enemy card when a spot card exists.
+      if (!canBeat && !allyWinning && FACE.includes(callCard.rank) && legal.some(c => c.id !== callCard.id && !FACE.includes(c.rank))) {
+        return null;
+      }
+      return callCard;
+    }
+    if (!highBid) return null;
     if (canBeat) {
+      if (mustWinCriticalRev && !allyWinning) return callCard;
       if (noEnemyBehind) return callCard;
       // Risk 1: Known void enemy behind with trumps unseen can ruff and steal the turn
       if (enemyVoidLedBehind && callPow < 7000) return null;
@@ -1758,8 +1956,10 @@ export function shouldDeputyRevealCalledCard17Plus(ctx: Partial<GameCtx>, legal:
     return null;
   }
 
+  if (!highBid) return null;
   // Off-suit reveal (void in ledSuit, taking/cutting with called trump / ♠A / ♥Q)
-  if (!allyWinning && canBeat && (trickPts >= 1 || noEnemyBehind)) {
+  if (!allyWinning && canBeat && (mustWinCriticalRev || trickPts >= 1 || noEnemyBehind)) {
+    if (mustWinCriticalRev) return callCard;
     if (!noEnemyBehind && enemyVoidLedBehind && callPow < 7000 && unseenHigherTrumps > 0) return null;
     if (!noEnemyBehind && trickPts === 0 && !napLed && yoromekiBehindRisk) return null;
     return callCard;
@@ -1822,14 +2022,14 @@ export function getPrunedLegalForMCTS(ctx: Partial<GameCtx>): Card[] {
         curWin.seat === ctx.contract.nap ||
         (!ctx.contract.solo && !!ctx.contract.revealedCall && curWin.seat === ctx.contract.deputy);
       // When Deputy is unrevealed and an Alliance player might actually be winning (e.g. Nap already lost, strong card, or 4th/5th seat),
-      // keep non-Ace losing face cards (10/J/Q/K) in legal so MCTS can search Alliance smears pre-reveal!
+      // keep non-Ace losing face cards (10/J/Q) in legal so MCTS can search early Alliance contests & smears pre-reveal!
       const stripLosingFacesForUnverified =
         !allyWin &&
         !confirmedEnemyWin &&
         ctx.contract.revealedCall === false &&
         !trick.some(t => t.seat === ctx.contract!.nap) &&
         winPow < 5000 &&
-        (trick.length < 2 || winPow < 3007);
+        ((trick.length < 2 && winPow < 3008) || (trick.length >= 2 && winPow < 3005));
 
       if (!allyWin && !avoidTakeAll && (confirmedEnemyWin || stripLosingFacesForUnverified)) {
         const winners: Card[] = [];
@@ -1844,8 +2044,18 @@ export function getPrunedLegalForMCTS(ctx: Partial<GameCtx>): Card[] {
             losers.push(c);
           }
         }
-        // Among losing cards played to an enemy winner, NEVER keep face or role cards if a safe non-face non-role loser exists!
-        const safeLosers = losers.filter(c => !FACE.includes(c.rank) && !isRoleCardBase(c, ctx.contract));
+        // Against a confirmed enemy winner, NEVER keep losing face or role cards if a safe non-face non-role loser exists.
+        // Against an unverified player in early/mid tricks, keep non-role 10/J/Q so MCTS can explore active Alliance feeds!
+        const keepUnverifiedCheapFace = (c: Card): boolean =>
+          !confirmedEnemyWin &&
+          trickNo <= 5 &&
+          !onNapSideForPrune &&
+          ['10', 'J', 'Q'].includes(c.rank) &&
+          !isRoleCardBase(c, ctx.contract) &&
+          c.suit !== ctx.contract!.suit;
+        const safeLosers = losers.filter(
+          c => (!FACE.includes(c.rank) && !isRoleCardBase(c, ctx.contract)) || keepUnverifiedCheapFace(c),
+        );
         if (safeLosers.length > 0 && safeLosers.length < losers.length) {
           // Prefer non-2 safe losers if available so we don't needlessly discard a Same-2 guard
           const nonTwoSafe = safeLosers.filter(c => !isSameTwoGuard(c, ctx));
@@ -2156,7 +2366,7 @@ export function analyzeNapStrongSuits(
           scores[lSuit] += !aceOutByOther ? 42 : 24;
         } else {
           // Spot lead (3..9): distinguish A-x-x 2-flush / 17-20 call probe vs dead-suit concede!
-          const isCallProbe = isHighBid && contract.call?.suit === lSuit;
+          const isCallProbe = isHighBid && contract.call?.suit === lSuit && contract.call?.rank !== '2';
           if (isCallProbe) {
             callLeadSignaled = true;
             scores[lSuit] += 10;

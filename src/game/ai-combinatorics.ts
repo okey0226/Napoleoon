@@ -788,7 +788,7 @@ export interface EndgameEnumInput {
 export function enumerateEndgameWorlds(
   belief: EndgameEnumInput,
   maxWorlds = 36,
-  maxNodes = 6500,
+  maxNodes = 15000,
 ): EnumeratedEndgameWorld[] | null {
   const {
     mySeat,

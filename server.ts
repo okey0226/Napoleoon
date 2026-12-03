@@ -54,6 +54,7 @@ import {
 } from './src/game/ai-simulator.ts';
 import type { SimulatorStorageAdapter, StrategyLogRow } from './src/game/ai-simulator.ts';
 import {
+  AI_RULE_VERSION,
   INTERNAL_SELF_LEARN_CONFIG,
   clampLearnedStrategy,
   normalizeBotStrategy,
@@ -209,6 +210,7 @@ interface StoreData {
   aiDiscardMetrics: Array<Record<string, any>>;
   aiTopWeights: StrategyParams;
   aiExperience: {
+    ruleVersion: number;
     stateCache: Record<string, { card_win_rates: string; samples: number; generation: number }>;
     tacticExp: Record<string, { tacticId: string; situationHash: string; wins: number; samples: number }>;
     bidTacticExp: Record<string, { bidTacticId: string; situationHash: string; wins: number; samples: number; sameTwoRisk: number }>;
@@ -227,8 +229,9 @@ function defaultStore(): StoreData {
     aiStrategyLogs: [],
     aiHallOfFame: [],
     aiDiscardMetrics: [],
-    aiTopWeights: defaultStrategy(),
+    aiTopWeights: normalizeBotStrategy(defaultStrategy()),
     aiExperience: {
+      ruleVersion: AI_RULE_VERSION,
       stateCache: {},
       tacticExp: {},
       bidTacticExp: {},
@@ -247,11 +250,17 @@ function loadStore(): StoreData {
       const raw = fs.readFileSync(STORE_PATH, 'utf8');
       const parsed = JSON.parse(raw);
       const base = defaultStore();
+      const expEpochValid = Number(parsed?.aiExperience?.ruleVersion) === AI_RULE_VERSION;
+      const weightsEpochValid = Number(parsed?.aiTopWeights?.ruleVersion) === AI_RULE_VERSION;
       return {
         ...base,
         ...parsed,
-        aiExperience: { ...base.aiExperience, ...(parsed.aiExperience || {}) },
-        aiTopWeights: parsed.aiTopWeights ? normalizeBotStrategy(parsed.aiTopWeights) : defaultStrategy(),
+        aiExperience: expEpochValid
+          ? { ...base.aiExperience, ...parsed.aiExperience, ruleVersion: AI_RULE_VERSION }
+          : base.aiExperience,
+        aiTopWeights: (parsed.aiTopWeights && weightsEpochValid)
+          ? normalizeBotStrategy(parsed.aiTopWeights)
+          : normalizeBotStrategy(defaultStrategy()),
         vapidKeys: parsed.vapidKeys && parsed.vapidKeys.publicKey && parsed.vapidKeys.privateKey ? parsed.vapidKeys : null,
         notificationPlayers: parsed.notificationPlayers && typeof parsed.notificationPlayers === 'object' ? parsed.notificationPlayers : {},
       };
@@ -331,6 +340,7 @@ const simulatorAdapter: SimulatorStorageAdapter = {
     persistStore();
   },
   async saveExperience(items) {
+    store.aiExperience.ruleVersion = AI_RULE_VERSION;
     for (const s of items.stateExp) {
       const prev = store.aiExperience.stateCache[s.hash];
       store.aiExperience.stateCache[s.hash] = {
@@ -786,6 +796,12 @@ app.post('/api/ai/run-selfplay', async (req, res) => {
 
 app.post('/api/ai/learn', (req, res) => {
   try {
+    const bodyVersion = Number(req.body?.ruleVersion);
+    if (bodyVersion !== AI_RULE_VERSION) {
+      res.json({ ok: true, skipped: 'stale_rule_version', ruleVersion: AI_RULE_VERSION });
+      return;
+    }
+    store.aiExperience.ruleVersion = AI_RULE_VERSION;
     const entries = Array.isArray(req.body?.stateExp) ? req.body.stateExp : [];
     for (const s of entries) {
       if (!s?.hash) continue;
@@ -797,7 +813,7 @@ app.post('/api/ai/learn', (req, res) => {
       };
     }
     persistStore();
-    res.json({ ok: true });
+    res.json({ ok: true, ruleVersion: AI_RULE_VERSION });
   } catch (e) {
     res.status(500).json({ error: (e as Error).message });
   }
@@ -1556,10 +1572,24 @@ function scheduleOnlineAuctionBots(m: any, excludeSeat = -1) {
   const lockWait = Math.max(0, (m.auction.bidLockUntil || 0) - now);
   if (!m.auction.botAt) m.auction.botAt = [0, 0, 0, 0, 0];
   if (!m.auction.botSeen) m.auction.botSeen = [-1, -1, -1, -1, -1];
+  const roundRealBids = (m.bidHistory || []).filter((b: any) => b.round === m.round && Number(b.num) >= 13);
+  const lastRoundBid = roundRealBids.length > 0 ? roundRealBids[roundRealBids.length - 1] : null;
+  const activeAppealSeat =
+    lastRoundBid &&
+    (lastRoundBid.intent === 'ROLE_APPEAL' || lastRoundBid.action === 'ROLE_APPEAL') &&
+    m.seats[lastRoundBid.seat]?.bot &&
+    !m.auction.approved?.[lastRoundBid.seat]
+      ? lastRoundBid.seat
+      : -1;
   for (const s of m.auction.active) {
     if (s === excludeSeat || !m.seats[s]?.bot || m.auction.approved?.[s]) continue;
+    if (s === activeAppealSeat) {
+      m.auction.botAt[s] = now + 650 + COM_AUCTION_EXTRA_DELAY_MS;
+      continue;
+    }
     const delay = 700 + COM_AUCTION_EXTRA_DELAY_MS + Math.floor(Math.random() * 1400);
-    m.auction.botAt[s] = now + Math.max(delay, lockWait + 150);
+    const appealYield = activeAppealSeat >= 0 ? Math.max(lockWait + 1100, delay) : delay;
+    m.auction.botAt[s] = now + Math.max(appealYield, lockWait + 150);
   }
 }
 
@@ -1617,27 +1647,46 @@ function onlineDoBid(m: any, seat: number, n: number, s: BidSuit, _solo = false,
   const lastMyBid = myRoundBids.length > 0 ? myRoundBids[myRoundBids.length - 1] : null;
   const bidKind = classifyAuctionBid(m.auction, seat, n, s, lastMyBid);
   if (bidKind === 'invalid') return;
+  const isRoleAppealStep = intent === 'ROLE_APPEAL';
   if (bidKind === 'signal') {
-    if (m.seats[seat]?.bot) return;
-    m.bidHistory.push({ round: m.round, seat, num: n, suit: s, action: 'signal', solo: false, signal: true });
+    m.bidHistory.push({
+      round: m.round,
+      seat,
+      num: n,
+      suit: s,
+      action: isRoleAppealStep ? 'ROLE_APPEAL' : 'signal',
+      ...(intent ? { intent } : {}),
+      solo: false,
+      signal: true,
+    });
     if (m.bidHistory.length > 50) m.bidHistory.shift();
     m.auction.bidLockUntil = now + AUCTION_BID_COOLDOWN_MS;
     m.auction.lastBidSeat = seat;
     m.auction.version++;
-    m.auction.approved[seat] = false;
+    m.auction.approved[seat] = !!m.seats[seat]?.bot && !isRoleAppealStep;
     m.auction.needsHumanConfirm = false;
     m.active = -1;
     m.turnStartAt = 0;
     m.deadline = 0;
     const highOwner = m.auction.high.player >= 0 ? (m.seats[m.auction.high.player]?.player?.username || '') : '';
-    m.notice = `${m.seats[seat].player.username}が ${n}${s} をアピール宣言（現在の立ちは ${highOwner} ${m.auction.high.num}${m.auction.high.suit}）`;
-    scheduleOnlineAuctionBots(m, seat);
+    m.notice = isRoleAppealStep
+      ? `${m.seats[seat].player.username}が ${n}${s} で役札アピール（現在の立ちは ${highOwner} ${m.auction.high.num}${m.auction.high.suit}）`
+      : `${m.seats[seat].player.username}が ${n}${s} をアピール宣言（現在の立ちは ${highOwner} ${m.auction.high.num}${m.auction.high.suit}）`;
+    scheduleOnlineAuctionBots(m, isRoleAppealStep ? -1 : seat);
     publishOnline(m);
     return;
   }
   m.auctionIdleDeadline = 0;
   const prevHighPlayer = m.auction.high.player;
-  m.bidHistory.push({ round: m.round, seat, num: n, suit: s, action: intent || 'bid', solo: false });
+  m.bidHistory.push({
+    round: m.round,
+    seat,
+    num: n,
+    suit: s,
+    action: intent || 'bid',
+    ...(intent ? { intent } : {}),
+    solo: false,
+  });
   if (m.bidHistory.length > 50) m.bidHistory.shift();
   m.auction.high = { num: n, suit: s, player: seat, solo: false };
   m.auction.bidLockUntil = now + AUCTION_BID_COOLDOWN_MS;
@@ -1648,8 +1697,8 @@ function onlineDoBid(m: any, seat: number, n: number, s: BidSuit, _solo = false,
   if (prevHighPlayer >= 0 && prevHighPlayer !== seat) {
     m.auction.approved[prevHighPlayer] = false;
   }
-  // Bots don't self-raise so they immediately approve their own bid; humans stay 検討中
-  m.auction.approved[seat] = !!m.seats[seat]?.bot;
+  // Completed bot bids auto-approve; ROLE_APPEAL stays unapproved until the bot emits its final step
+  m.auction.approved[seat] = !!m.seats[seat]?.bot && !isRoleAppealStep;
   m.auction.needsHumanConfirm = false;
   m.active = -1;
   m.turnStartAt = 0;
@@ -1671,7 +1720,7 @@ function onlineDoBid(m: any, seat: number, n: number, s: BidSuit, _solo = false,
     publishOnline(m);
     return;
   }
-  scheduleOnlineAuctionBots(m, seat);
+  scheduleOnlineAuctionBots(m, isRoleAppealStep ? -1 : seat);
   publishOnline(m);
 }
 
@@ -1964,6 +2013,23 @@ function onlineFinishRound(m: any) {
     rounds: m.matchRatingRounds,
   });
   const trickStats = summarizeRoundTricks(Array.isArray(m.roundTricks) ? m.roundTricks : []);
+  if (!Array.isArray(m.matchRoundSummaries)) m.matchRoundSummaries = [];
+  m.matchRoundSummaries.push({
+    round: m.round,
+    dealSeq: Number(m.dealSeq) || 0,
+    nap,
+    deputy: c.solo ? nap : c.deputy,
+    bid: c.num,
+    suit: c.suit,
+    solo: !!c.solo,
+    made,
+    points,
+    playerPoints: m.seats.map((s: any) => s.points || 0),
+    tricksWonBySeat: trickStats.tricksWonBySeat,
+    totalTricks: trickStats.totalTricks,
+    tricksByWinSuitBySeat: trickStats.tricksByWinSuitBySeat,
+    tricksByLeadSuitBySeat: trickStats.tricksByLeadSuitBySeat,
+  });
   const playedIdSet = new Set((m.playedCards || []).map((pc: any) => pc.id));
   const roundHands = m.kind === 'friend'
     ? m.seats.map((s: any, seat: number) => {
@@ -2015,6 +2081,7 @@ function onlineFinishRound(m: any) {
     ratingChanges: rankingResult,
     ...(roundHands ? { roundHands } : {}),
     ...(roundTrickLogs ? { roundTrickLogs } : {}),
+    ...(lastRound ? { matchRounds: m.matchRoundSummaries } : {}),
   };
   m.phase = lastRound ? 'result' : 'round-result';
   m.deadline = lastRound ? 0 : Date.now() + 6500;
@@ -2091,7 +2158,6 @@ function onlineFinishRound(m: any) {
 function runOnlineBotAuctionSeat(m: any, seat: number) {
   if (m.phase !== 'auction' || !m.auction || m.auction.needsHumanConfirm) return;
   if (!m.seats[seat]?.bot || !m.auction.active.includes(seat) || m.auction.approved[seat]) return;
-  if (m.auction.high.player === seat) return;
   m.auction.botSeen[seat] = m.auction.version;
   const params = normalizeBotStrategy(m.botStrategy);
   const role = determineRole(m.seats[seat].hand, params, m.kitty || []);
@@ -2099,7 +2165,9 @@ function runOnlineBotAuctionSeat(m: any, seat: number) {
   const dec = decideNextBid(m.seats[seat].hand, m.auction.high, role, params, receivedSignals, {
     bidHistory: m.bidHistory, mySeat: seat, openKitty: m.kitty, matchScores: m.matchScores, round: m.round, minBid: m.auction.minBid,
   });
-  if (dec.type === 'BID' && onlineValidBid(m, dec.num, dec.suit as BidSuit)) {
+  const myRoundBids = (m.bidHistory || []).filter((b: any) => b.round === m.round && b.seat === seat && Number(b.num) >= 13);
+  const lastMyBid = myRoundBids.length > 0 ? myRoundBids[myRoundBids.length - 1] : null;
+  if (dec.type === 'BID' && classifyAuctionBid(m.auction, seat, dec.num, dec.suit as BidSuit, lastMyBid) !== 'invalid') {
     onlineDoBid(m, seat, dec.num, dec.suit as BidSuit, false, dec.intent);
   } else if (m.auction.requiredBidSeat === seat && m.auction.high.num < 13) {
     const forcedNum = m.auction.minBid || 13;
@@ -2138,7 +2206,7 @@ function buildOnlinePlayCtx(m: any, seat: number, params: StrategyParams) {
     isRevealed: !!c.revealedCall,
     isNapLeading: m.trick.length > 0 && m.trick[0].seat === c.nap,
     lastSeat: m.trick.length === 4,
-    params: { ...normalizeBotStrategy(params), maxThinkTimeMs: 450 },
+    params: { ...normalizeBotStrategy(params), maxThinkTimeMs: m.kind === 'friend' ? 800 : 650 },
     call: c.call,
     points: m.seats.map((s: any) => s.points),
     allianceKittyPoints: m.allianceKittyPoints,
@@ -2211,7 +2279,10 @@ function runOnlineBotStep(m: any, forceSeat?: number) {
   }
   if (m.phase === 'discard' && (isForced || m.seats[targetSeat]?.bot)) {
     const receivedSignals = extractReceivedSignals(m.bidHistory || [], targetSeat, m.round, params);
-    const drop = chooseDiscard(m.seats[targetSeat].hand, m.contract.suit, { num: m.contract.num, params, receivedSignals, seat: targetSeat, bidHistory: m.bidHistory }).map(c => c.id);
+    const rolloutBudgetMs = (m.kind === 'friend' && !isForced) ? 600 : 350;
+    const drop = chooseDiscard(m.seats[targetSeat].hand, m.contract.suit, {
+      num: m.contract.num, params, receivedSignals, seat: targetSeat, bidHistory: m.bidHistory, rolloutBudgetMs,
+    }).map(c => c.id);
     onlineDiscard(m, targetSeat, drop);
     return;
   }
@@ -2219,9 +2290,12 @@ function runOnlineBotStep(m: any, forceSeat?: number) {
     const hand = m.seats[targetSeat].hand;
     const forceSolo = Boolean(m.contract.solo) || isOnlineSoloForced(m.matchScores, m.mult, m.round, targetSeat);
     const receivedSignals = extractReceivedSignals(m.bidHistory || [], targetSeat, m.round, params);
+    const rolloutBudgetMs = (m.kind === 'friend' && !isForced) ? 600 : 350;
     const call = forceSolo
       ? (chooseSoloCall(hand, m.contract.suit) || hand[hand.length - 1])
-      : chooseDeputyCall(hand, m.discardedKitty, m.contract.suit, 3, m.contract.num, params, null, receivedSignals, { seat: targetSeat, bidHistory: m.bidHistory });
+      : chooseDeputyCall(hand, m.discardedKitty, m.contract.suit, 3, m.contract.num, params, null, receivedSignals, {
+        seat: targetSeat, bidHistory: m.bidHistory, rolloutBudgetMs,
+      });
     onlineCallCard(m, targetSeat, call.suit, call.rank);
     return;
   }
@@ -2234,11 +2308,12 @@ function runOnlineBotStep(m: any, forceSeat?: number) {
     const ctx = buildOnlinePlayCtx(m, targetSeat, params);
     if (!ctx.legal.length) return;
 
+    const isFriendDeep = m.kind === 'friend' && !isForced;
     m.botThinking = true;
     void evaluateOnlinePlayMultiShard(ctx, {
-      shards: 4,
-      perShardMs: isForced ? 250 : 450,
-      maxTotalMs: isForced ? 900 : 1850,
+      shards: isFriendDeep ? 6 : (isForced ? 3 : 4),
+      perShardMs: isForced ? 350 : (isFriendDeep ? 750 : 650),
+      maxTotalMs: isForced ? 1100 : (isFriendDeep ? 4800 : 2600),
       yieldBetweenShards: true,
     })
       .then(chosen => {
@@ -2416,7 +2491,6 @@ setInterval(() => {
         const readyBot = m.auction.active.find((s: number) =>
           m.seats[s]?.bot &&
           !m.auction.approved[s] &&
-          s !== m.auction.high.player &&
           (m.auction.requiredBidSeat === null || m.auction.requiredBidSeat === s) &&
           (m.auction.botSeen?.[s] ?? -1) < m.auction.version &&
           !isAuctionBidLocked(m.auction, s, now) &&

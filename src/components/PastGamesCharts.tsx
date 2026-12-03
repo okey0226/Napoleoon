@@ -153,6 +153,7 @@ export function PerformanceTrendChart({
                 <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.07)" vertical={false} />
                 <XAxis
                   dataKey="label"
+                  minTickGap={28}
                   tick={{ fill: '#b8cbc0', fontSize: 10 }}
                   axisLine={{ stroke: 'rgba(255,255,255,0.12)' }}
                   tickLine={false}
@@ -193,7 +194,7 @@ export function PerformanceTrendChart({
                   stroke="#e1bc70"
                   strokeWidth={2}
                   fill="url(#napRatingTrendFill)"
-                  dot={{ r: 3, fill: '#f4d78e', stroke: '#081a15', strokeWidth: 1.5 }}
+                  dot={data.length <= 60 ? { r: 3, fill: '#f4d78e', stroke: '#081a15', strokeWidth: 1.5 } : false}
                   activeDot={{ r: 5, fill: '#f4d78e' }}
                   isAnimationActive={false}
                 />
@@ -203,6 +204,7 @@ export function PerformanceTrendChart({
                 <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.07)" vertical={false} />
                 <XAxis
                   dataKey="label"
+                  minTickGap={28}
                   tick={{ fill: '#b8cbc0', fontSize: 10 }}
                   axisLine={{ stroke: 'rgba(255,255,255,0.12)' }}
                   tickLine={false}

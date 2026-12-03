@@ -52,9 +52,9 @@ export async function evaluateOnlinePlayMultiShard(
   if (!legal.length) return null;
   if (legal.length === 1) return legal[0];
 
-  const shardCount = Math.max(1, Math.min(4, Math.round(options.shards ?? 4)));
-  const perShardMs = Math.max(120, Math.min(1200, Math.round(options.perShardMs ?? 450)));
-  const maxTotalMs = Math.max(perShardMs, Math.min(3000, Math.round(options.maxTotalMs ?? 1900)));
+  const shardCount = Math.max(1, Math.min(8, Math.round(options.shards ?? 4)));
+  const perShardMs = Math.max(120, Math.min(2000, Math.round(options.perShardMs ?? 550)));
+  const maxTotalMs = Math.max(perShardMs, Math.min(8000, Math.round(options.maxTotalMs ?? 2400)));
   const shouldYield = options.yieldBetweenShards !== false;
 
   const baseParams = normalizeBotStrategy(ctx.params);

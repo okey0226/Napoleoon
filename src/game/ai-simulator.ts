@@ -16,6 +16,7 @@ import {
   PLAYOFF_MAX_ITERATIONS,
 } from './constants.ts';
 import type { BidSuit, Card, Contract, StrategyParams, TrickEntry } from './constants.ts';
+import { classifyAuctionBid } from './online-room-utils.ts';
 import {
   chooseDiscard,
   chooseDeputyCall,
@@ -324,14 +325,23 @@ function simulateAuction(
   let stageCount = 0;
   const minBid = round >= 10 ? finalAuctionRuleLocal(matchScores, 1).minBid : 13;
 
+  const isSeatAppealing = (s: number): boolean => {
+    for (let i = bidHistoryOut.length - 1; i >= 0; i--) {
+      const b = bidHistoryOut[i];
+      if (b.round !== round || b.seat !== s || (b.num || 0) < 13) continue;
+      return b.intent === 'ROLE_APPEAL' || b.action === 'ROLE_APPEAL';
+    }
+    return false;
+  };
+
   while (actionCount < 60) {
     actionCount++;
-    const remainingActive = seatState.filter((s, i) => s === 'active' && i !== high.player).length;
+    const remainingActive = seatState.filter((s, i) => s === 'active' && (i !== high.player || isSeatAppealing(i))).length;
     if (remainingActive === 0) break;
 
     const seat = turnSeat;
     turnSeat = (turnSeat + 1) % 5; // Clockwise
-    if (seatState[seat] !== 'active' || high.player === seat) continue;
+    if (seatState[seat] !== 'active' || (high.player === seat && !isSeatAppealing(seat))) continue;
 
     const p = seatParams[seat];
     const role = roles[seat];
@@ -348,15 +358,43 @@ function simulateAuction(
         minBid,
       });
 
-      if (decision.type === 'BID' && decision.num >= minBid && decision.num <= 20 && (SUITS.includes(decision.suit as any) || decision.suit === 'NT')) {
-        const isValid = (decision.num > high.num) || (decision.num === high.num && SV[decision.suit] > (SV[high.suit] || 0));
-        if (!isValid) {
-          seatState[seat] = 'holding';
-          bidHistoryOut.push({ round, seat, num: 0, suit: 'PASS', action: 'approve' });
+      const myPriorBids = bidHistoryOut.filter(b => b.round === round && b.seat === seat && (b.num || 0) >= 13);
+      const lastMyBid = myPriorBids.length > 0 ? myPriorBids[myPriorBids.length - 1] : null;
+      const bidKind = decision.type === 'BID'
+        ? classifyAuctionBid({ minBid, high }, seat, decision.num, decision.suit as BidSuit, lastMyBid)
+        : 'invalid';
+
+      if (decision.type === 'BID' && bidKind !== 'invalid') {
+        const prevBid = { ...high };
+        const isRoleAppealStep = decision.intent === 'ROLE_APPEAL';
+
+        if (bidKind === 'signal') {
+          bidHistoryOut.push({
+            round,
+            seat,
+            num: decision.num,
+            suit: decision.suit,
+            action: isRoleAppealStep ? 'ROLE_APPEAL' : 'signal',
+            ...(decision.intent ? { intent: decision.intent } : {}),
+            signal: true,
+          });
+          if (prevBid.player >= 0 && prevBid.player !== seat) {
+            const intent = inferIntentFromBid(prevBid, { num: decision.num, suit: decision.suit, player: seat }, p);
+            for (let s = 0; s < 5; s++) {
+              if (s === seat) continue;
+              bidSignals[s].received.push({ from: seat, intent: intent.intent, strength: intent.strength, num: decision.num, suit: decision.suit });
+            }
+          }
+          if (isRoleAppealStep) {
+            turnSeat = seat;
+          } else {
+            for (let s = 0; s < 5; s++) {
+              if (seatState[s] === 'holding' && s !== seat) seatState[s] = 'active';
+            }
+          }
           continue;
         }
 
-        const prevBid = { ...high };
         let bidTacticId = 'BID_' + (decision.intent || 'STEP');
         if (decision.num === minBid && prevBid.num < 13) bidTacticId = 'BID_OPEN_' + minBid;
         else if (decision.num === 20 && decision.suit === 'NT') bidTacticId = 'BID_20NT_ALLIN';
@@ -386,17 +424,30 @@ function simulateAuction(
           sameTwoRisk,
         };
         stageCount++;
-        bidHistoryOut.push({ round, seat, num: decision.num, suit: decision.suit, action: decision.intent || 'bid', bidTacticId, sameTwoRisk });
+        bidHistoryOut.push({
+          round,
+          seat,
+          num: decision.num,
+          suit: decision.suit,
+          action: decision.intent || 'bid',
+          ...(decision.intent ? { intent: decision.intent } : {}),
+          bidTacticId,
+          sameTwoRisk,
+        });
 
-        if (prevBid.player >= 0) {
+        if (prevBid.player >= 0 && prevBid.player !== seat) {
           const intent = inferIntentFromBid(prevBid, { num: high.num, suit: high.suit, player: seat }, p);
           for (let s = 0; s < 5; s++) {
             if (s === seat) continue;
             bidSignals[s].received.push({ from: seat, intent: intent.intent, strength: intent.strength, num: high.num, suit: high.suit });
           }
         }
-        for (let s = 0; s < 5; s++) {
-          if (seatState[s] === 'holding' && s !== seat) seatState[s] = 'active';
+        if (isRoleAppealStep) {
+          turnSeat = seat;
+        } else {
+          for (let s = 0; s < 5; s++) {
+            if (seatState[s] === 'holding' && s !== seat) seatState[s] = 'active';
+          }
         }
       } else {
         seatState[seat] = 'holding';

@@ -160,8 +160,13 @@ function analyzeOffensive(hand: Card[], trump: BidSuit, context: Record<string, 
       if (trumps.some(c => c.rank === 'A')) countedTopTrumps += 0.9;
       if (trumps.some(c => c.rank === 'K') && trumps.some(c => c.rank === 'A')) countedTopTrumps += 0.75;
       const extraTrumpWins = Math.max(0, run.expectedTotalRunoutWins - countedTopTrumps);
-      const clearBonus = run.clearBeforeLastCardProb >= 0.55 ? 0.35 * run.clearBeforeLastCardProb : 0;
-      const totalExtra = extraTrumpWins * 0.52 + clearBonus;
+      const hasEitherJack = Boolean(trumpJ || sameColorJ);
+      const hasTrumpA = trumps.some(c => c.rank === 'A');
+      const jackControlScale = hasEitherJack ? 1.0 : (hasTrumpA ? 0.55 : 0.28);
+      const clearBonus = (hasEitherJack && run.clearBeforeLastCardProb >= 0.55)
+        ? 0.35 * run.clearBeforeLastCardProb * (trumpJ && sameColorJ ? 1.0 : 0.8)
+        : 0;
+      const totalExtra = extraTrumpWins * 0.52 * jackControlScale + clearBonus;
       if (totalExtra >= 0.18) {
         potential.push({
           type: 'trumpRunout',
@@ -284,9 +289,32 @@ function analyzeDefensive(hand: Card[], trump: BidSuit, context: Record<string, 
   if (!isNT && trumpCount > 0) {
     const top = trumps[0];
     const hasJ = trumps.some(c => c.rank === 'J');
+    const sameColor = sameColorSuitOf(trump);
+    const hasSameJ = groups[sameColor].some(c => c.rank === 'J');
     const hasA = trumps.some(c => c.rank === 'A');
+    const sideAceCnt = SUITS.filter(s => s !== trump && groups[s].some(c => c.rank === 'A')).length;
+    if (!hasJ && !hasSameJ) {
+      losses.push({
+        type: 'TRUMP_NO_JACKS',
+        trickBand: [1, 6],
+        probability: 0.72,
+        expectedPointsLost: hasA ? 1.3 : 2.5,
+        severity: 'high',
+      });
+    }
     if (!hasJ && !hasA && RANKS.indexOf(top.rank) < RANKS.indexOf('K')) {
       losses.push({ type: 'TRUMP_BATTLE', trickBand: [3, 7], probability: 0.45, expectedPointsLost: 1.2, severity: 'mid' });
+    }
+    if (!hasMighty && !hasJ && !hasSameJ && !hasA && sideAceCnt === 0) {
+      losses.push({ type: 'NO_BOSS_CONTROL', trickBand: [1, 7], probability: 0.85, expectedPointsLost: 2.2, severity: 'high' });
+    } else if (!hasMighty && sideAceCnt === 0) {
+      losses.push({
+        type: 'NO_SIDE_STOPPERS',
+        trickBand: [1, 6],
+        probability: hasSameJ ? 0.65 : 0.78,
+        expectedPointsLost: hasSameJ ? 1.8 : 2.6,
+        severity: 'high',
+      });
     }
   }
 
@@ -302,6 +330,13 @@ function analyzeDefensive(hand: Card[], trump: BidSuit, context: Record<string, 
   if (isNT) {
     const minLen = Math.min(...SUITS.map(s => groups[s].length));
     if (minLen === 0) losses.push({ type: 'NT_VOID_WEAKNESS', trickBand: [1, 5], probability: 0.75, expectedPointsLost: 2.5, severity: 'high' });
+    if (!hasMighty) {
+      losses.push({ type: 'NT_NO_MIGHTY', trickBand: [1, 7], probability: 0.72, expectedPointsLost: 2.0, severity: 'high' });
+    }
+    const weakSingletonCount = SUITS.filter(s => groups[s].length === 1 && !groups[s].some(c => c.rank === 'A')).length;
+    if (weakSingletonCount >= 1) {
+      losses.push({ type: 'NT_SINGLETON_EXPOSED', trickBand: [2, 7], probability: 0.55, expectedPointsLost: 1.4, severity: 'mid' });
+    }
   }
 
   return {
@@ -387,6 +422,10 @@ export function evaluateDeputyExpectation(
   const hasTrumpA = !isNT && inHand(`${trump}A`);
   const sideAcesHeldCount = SUITS.filter(s => s !== trump && s !== '♠' && inHand(`${s}A`)).length;
   const missingSideAcesCount = SUITS.filter(s => s !== trump && s !== '♠' && !inHand(`${s}A`) && !isSeenOut(`${s}A`)).length;
+  const missingCoreRolesCount =
+    (!hasMighty && !isSeenOut('♠A') ? 1 : 0) +
+    (!isNT && !hasTrumpJ && !isSeenOut(`${trump}J`) ? 1 : 0) +
+    (!isNT && !!sameColor && !hasSameColorJ && !isSeenOut(`${sameColor}J`) ? 1 : 0);
   const missingMajorTrumpCount = isNT
     ? 0
     : ((!hasTrumpJ && !isSeenOut(`${trump}J`) ? 1 : 0) +
@@ -467,20 +506,22 @@ export function evaluateDeputyExpectation(
 
     if (calledCard.id === '♠A') {
       calledWinProb = (hasShadow || shadowOut) ? 0.97 : 0.90;
-      calledCardScore = 3.25 + ((hasShadow || shadowOut) ? 0.30 : 0);
+      calledCardScore = 3.85 + ((hasShadow || shadowOut) ? 0.30 : 0);
     } else if (!isNT && calledCard.rank === 'J' && cs === trump) {
       calledWinProb = 0.96;
-      calledCardScore = 3.15 + (myTrumps >= 4 ? 0.15 : 0) + (!hasSameColorJ && !isSeenOut(`${sameColor}J`) ? 0.15 : 0);
+      calledCardScore = 3.65 + (myTrumps >= 4 ? 0.12 : 0) + (!hasSameColorJ && !isSeenOut(`${sameColor}J`) ? 0.12 : 0);
     } else if (!isNT && sameColor && calledCard.rank === 'J' && cs === sameColor) {
-      calledWinProb = hasTrumpJ ? 0.92 : 0.79;
-      calledCardScore = 2.45 + (hasTrumpJ ? 0.30 : 0) + (myTrumps >= 4 ? 0.10 : 0);
+      const trumpJOut = hasTrumpJ || isSeenOut(`${trump}J`);
+      calledWinProb = trumpJOut ? 0.92 : 0.79;
+      calledCardScore = (trumpJOut ? 3.55 : 2.95) + (myTrumps >= 4 ? 0.08 : 0);
     } else if (!isNT && cs === trump && calledCard.rank === 'A') {
       calledWinProb = holdsTwo || twoOut ? 0.95 : 0.80;
-      calledCardScore = 2.35 + (holdsTwo ? 0.45 : 0) + (hasTrumpJ ? 0.20 : 0);
+      const rawTrumpA = 2.35 + (holdsTwo ? 0.35 : 0) + (hasTrumpJ ? 0.15 : 0);
+      calledCardScore = missingCoreRolesCount > 0 ? Math.min(3.05, rawTrumpA) : rawTrumpA;
     } else if (calledCard.id === '♥Q') {
-      if (hasMighty) {
-        // Guarding ♠A against ♥Q snipe wins decisively when Napoleon holds ALL missing major trumps & Side Aces,
-        // or on high sweep bids (18+). When missing Aces or major trumps exist on 13..16, prefer calling those first!
+      if (hasMighty && missingCoreRolesCount === 0) {
+        // Guarding ♠A against ♥Q snipe wins when Napoleon already holds ALL core role cards (♠A, 正J, 裏J)
+        // and either misses no major honors/Side Aces or is on an 18+ sweep bid.
         const ownsCoreColorHonors = !isNT && hasTrumpJ && hasSameColorJ;
         const ownsCoreNTHonors = isNT && sideAcesHeldCount >= 2;
         if (missingSideAcesCount === 0 && missingMajorTrumpCount === 0) {
@@ -507,16 +548,13 @@ export function evaluateDeputyExpectation(
         } else if (ownsCoreColorHonors) {
           calledWinProb = 0.64;
           calledCardScore = 1.50;
-        } else if (hasTrumpJ) {
-          calledWinProb = 0.56;
-          calledCardScore = 1.20;
         } else {
           calledWinProb = 0.50;
           calledCardScore = 0.95;
         }
       } else {
-        calledWinProb = 0.35;
-        calledCardScore = 0.65;
+        calledWinProb = hasMighty ? 0.45 : 0.35;
+        calledCardScore = hasMighty ? 0.85 : 0.65;
       }
     } else if (calledCard.rank === 'A') {
       // Side Ace expectation: Same-2 guard + K/Q synergy + safe connector length vs void/over-length risk
@@ -532,26 +570,31 @@ export function evaluateDeputyExpectation(
       const pTwoSafe = holdsTwo || twoOut ? 0.96 : 0.80;
       const pRuffSafe = isNT ? 1.0 : (myTrumps >= 5 ? 0.90 : len === 0 ? 0.78 : len === 1 ? 0.90 : 0.84);
       calledWinProb = Math.max(0.35, Math.min(0.96, pTwoSafe * pRuffSafe));
-      calledCardScore = 1.65 + twoImmunity + kqSynergy + lenSynergy;
+      const rawSideAce = 1.65 + twoImmunity + kqSynergy + lenSynergy;
+      calledCardScore = missingCoreRolesCount > 0 ? Math.min(3.05, rawSideAce) : rawSideAce;
     } else if (!isNT && cs === trump && calledCard.rank === '2') {
       const holdsTrumpA = inHand(`${trump}A`);
       calledWinProb = myTrumps >= 4 ? 0.76 : 0.56;
-      calledCardScore = 1.45 + (holdsTrumpA ? 0.45 : 0) + (myTrumps >= 4 ? 0.30 : -0.20);
+      const rawTrumpTwo = 1.35 + (holdsTrumpA ? 0.40 : 0) + (myTrumps >= 4 ? 0.25 : -0.20);
+      calledCardScore = missingCoreRolesCount > 0 ? Math.min(1.65, rawTrumpTwo) : rawTrumpTwo;
     } else if (!isNT && cs === trump && calledCard.rank === 'K') {
       const holdsTrumpA = inHand(`${trump}A`);
       calledWinProb = holdsTrumpA ? 0.82 : 0.55;
-      calledCardScore = 1.35 + (holdsTrumpA ? 0.45 : 0);
+      const rawTrumpK = 1.30 + (holdsTrumpA ? 0.40 : 0);
+      calledCardScore = missingCoreRolesCount > 0 ? Math.min(1.65, rawTrumpK) : rawTrumpK;
     } else if (calledCard.rank === 'K') {
       // Side K: huge expectation when Napoleon holds the suit's Ace (+ Q or 2)
       calledWinProb = holdsAce ? (holdsTwo ? 0.86 : 0.74) : 0.38;
-      calledCardScore = 0.90 + (holdsAce ? 0.85 : 0) + (holdsTwo ? 0.35 : 0) + (holdsQ ? 0.25 : 0);
+      const rawSideK = 0.90 + (holdsAce ? 0.85 : 0) + (holdsTwo ? 0.35 : 0) + (holdsQ ? 0.25 : 0);
+      calledCardScore = missingCoreRolesCount > 0 ? Math.min(1.85, rawSideK) : rawSideK;
     } else if (calledCard.rank === '2') {
       // Side '2': Deputy cashes a full Same-2 round! Needs Nap to hold >=1 connector (never void in NT!)
       const lenFit = len === 0
         ? (isNT ? -0.65 : -0.35)
         : (len <= 2 ? 0.28 : 0.05);
       calledWinProb = len === 0 ? 0.22 : (holdsAce ? 0.72 : 0.58);
-      calledCardScore = 1.05 + (holdsAce && len <= 2 ? 0.55 : 0) + lenFit;
+      const rawSideTwo = 0.95 + (holdsAce && len <= 2 ? 0.55 : 0) + lenFit;
+      calledCardScore = missingCoreRolesCount > 0 ? Math.min(1.60, rawSideTwo) : rawSideTwo;
     } else {
       calledWinProb = 0.35;
       calledCardScore = 0.65;
@@ -749,7 +792,7 @@ function computePMakeFromRollouts(
   playRolloutFn: ((ctx: any) => Card | null) | null,
   sampleCount: number,
 ) {
-  const n = Math.max(4, Math.min(20, sampleCount || 8));
+  const n = Math.max(4, Math.min(24, sampleCount || 8));
   const results: number[] = [];
   const key = `${myHand.map(c => c.id).sort().join('|')}|${trump}|${context.bidNum || 14}`;
   const baseSeed = hashSeed(key);
@@ -817,11 +860,17 @@ function computePMakeFromScenarios(offensive: any, defensive: any, points: any, 
   const pMake: Record<number, number> = {};
   const isNT = trump === 'NT';
 
+  const hasTopTrumpCtrl = !isNT && (
+    offensive?.absolute?.some((w: any) => w.type === 'trumpJ' || w.type === 'trumpA' || w.type === 'mighty' || w.type === 'mighty_defended') ||
+    offensive?.conditional?.some((w: any) => w.type === 'sameColorJ')
+  );
+  const trumpLenWeight = hasTopTrumpCtrl ? 0.36 : 0.16;
+
   const ctrlTricks =
     (offensive?.totalAbsolute || 0) * 1.0 +
     (offensive?.totalConditional || 0) * 0.78 +
     (offensive?.totalPotential || 0) * 0.55 +
-    (!isNT ? Math.max(0, (defensive?.myTrumps || 0) - 2) * 0.45 : 0);
+    (!isNT ? Math.max(0, (defensive?.myTrumps || 0) - 2) * trumpLenWeight : 0);
 
   let structuralPenalty = 0;
   if (!isNT) {
@@ -829,6 +878,10 @@ function computePMakeFromScenarios(offensive: any, defensive: any, points: any, 
     if (tc === 0) structuralPenalty = 5.5;
     else if (tc === 1) structuralPenalty = 3.5;
     else if (tc === 2) structuralPenalty = 1.8;
+    const hasAnyAceOrJack =
+      (offensive?.totalAbsolute || 0) > 0 ||
+      offensive?.conditional?.some((w: any) => w.type === 'sameColorJ' || w.type === 'sideA_safe' || w.type === 'sideA_cut_risk');
+    if (!hasAnyAceOrJack) structuralPenalty += 1.6;
   } else {
     const lengths = SUITS.map(s => (hand || []).filter(c => c.suit === s).length);
     const minLen = Math.min(...lengths);
@@ -838,12 +891,14 @@ function computePMakeFromScenarios(offensive: any, defensive: any, points: any, 
 
   const deputyPts = points?.deputyExpected ?? 2.4;
   const kitaiRes: DeputyExpectationResult | undefined = points?.deputyKitai;
+  const hasRealBossControl = (offensive?.totalAbsolute || 0) >= 1 || (offensive?.totalConditional || 0) >= 0.85;
+  const deputyContributionWeight = hasRealBossControl ? 0.90 : 0.65;
   const myFacePts = (points?.myFaceCount || 0) * 0.3;
   const kittyLostPts = points?.kittyFaces || 0;
   const defLost = defensive?.totalExpectedLostPoints || 0;
 
   // Offset 2.9 balances the richer uncalledNaturalScore (+0.5..+1.3) while amplifying high-Kitai vs zero-Kitai contrast!
-  const rawExpected = 2.9 + ctrlTricks * 1.75 + deputyPts * 0.90 + myFacePts - structuralPenalty - defLost * 0.55;
+  const rawExpected = 2.9 + ctrlTricks * 1.75 + deputyPts * deputyContributionWeight + myFacePts - structuralPenalty - defLost * 0.55;
   const maxPossible = Math.max(0, 20 - kittyLostPts);
   const napExpected = Math.max(2.0, Math.min(maxPossible, rawExpected));
   const kitaiVarianceAdj = kitaiRes && kitaiRes.calledWinProb >= 0.88 ? -0.15 : 0;
@@ -902,6 +957,12 @@ export function analyzeHandForBid(hand: Card[], trump: BidSuit, context: Record<
   let rollout: any = null;
   if (playRolloutFn && context.sampleCount !== 0) {
     try {
+      const defaultSamples =
+        (context.params?.bidMaxSamples >= 150 && context.params?.bidTimeBudgetMs >= 1200)
+          ? 16
+          : context.params?.bidMaxSamples >= 100
+            ? 12
+            : 8;
       rollout = computePMakeFromRollouts(
         evalHand,
         trump,
@@ -913,7 +974,7 @@ export function analyzeHandForBid(hand: Card[], trump: BidSuit, context: Record<
           playedCards: context.playedCards || [],
         },
         playRolloutFn,
-        context.sampleCount || 8,
+        context.sampleCount || defaultSamples,
       );
     } catch {
       rollout = null;
@@ -1309,6 +1370,38 @@ export function computeOptimalBidStrategy(hand: Card[], trump: BidSuit, context:
     0.12 + (effectiveHand.some(c => c.id === '♠A') ? 0.22 : 0) + (effectiveHand.filter(c => c.rank === 'J').length >= 2 ? 0.10 : 0.03),
   );
 
+  // Hostile same-color bidder congestion discount: when rival seat(s) already staked this suit/color,
+  // trumps/Jacks are concentrated against us and late pile-ons lose disproportionately often.
+  const isEmptyBoard = !currentHigh || currentHigh.num < 13;
+  let congestionDiscount = 0;
+  if (!isEmptyBoard && trump !== 'NT') {
+    const roundHistoryAll = (bidHistory || []).filter(b => (b as any).round == null || (b as any).round === round);
+    const sameColorTarget = sameColorSuitOf(trump);
+    const colorSet = new Set<string>([trump, sameColorTarget]);
+    let myFirstColorBidIdx = -1;
+    const rivalColorSeatsAll = new Set<number>();
+    const earlierRivalColorSeats = new Set<number>();
+    roundHistoryAll.forEach((b, idx) => {
+      if ((b.num || 0) < 13 || !b.suit || !colorSet.has(b.suit)) return;
+      if (b.seat === mySeat) {
+        if (myFirstColorBidIdx < 0) myFirstColorBidIdx = idx;
+      } else {
+        rivalColorSeatsAll.add(b.seat);
+        if (myFirstColorBidIdx < 0 || idx < myFirstColorBidIdx) {
+          earlierRivalColorSeats.add(b.seat);
+        }
+      }
+    });
+    if (myFirstColorBidIdx < 0) {
+      if (rivalColorSeatsAll.size >= 2) congestionDiscount = 0.14;
+      else if (rivalColorSeatsAll.size === 1) congestionDiscount = 0.06;
+    } else if (earlierRivalColorSeats.size >= 1) {
+      congestionDiscount = earlierRivalColorSeats.size >= 2 ? 0.12 : 0.05;
+    } else if (rivalColorSeatsAll.size >= 2) {
+      congestionDiscount = 0.05;
+    }
+  }
+
   // Realistic single-seat probability that an unbid opponent will overcall bid `n`
   const unbidOvercallProb = (n: number): number => {
     const base = n <= 13 ? 0.24 : n === 14 ? 0.13 : n === 15 ? 0.06 : n === 16 ? 0.025 : 0.01;
@@ -1317,7 +1410,8 @@ export function computeOptimalBidStrategy(hand: Card[], trump: BidSuit, context:
 
   const bidEVs: any[] = [];
   for (let n = 13; n <= 20; n++) {
-    const p = bidOutcome.pMake[n] || 0;
+    const rawP = bidOutcome.pMake[n] || 0;
+    const p = n >= 19 ? rawP : Math.max(0, rawP - congestionDiscount);
     let pAuctionWin = 1;
     for (const s in oppBids) {
       const opp = oppBids[s];
@@ -1341,7 +1435,7 @@ export function computeOptimalBidStrategy(hand: Card[], trump: BidSuit, context:
     const allianceEV = -unit * (2 * oppPMake - 1);
     const loseEV = pBeDeputyIfLose * deputyEV + (1 - pBeDeputyIfLose) * allianceEV;
     const totalEV = pAuctionWin * napEV + (1 - pAuctionWin) * loseEV;
-    bidEVs.push({ bid: n, pMake: p, pAuctionWin, napEV, loseEV, totalEV });
+    bidEVs.push({ bid: n, pMake: p, rawPMake: rawP, pAuctionWin, napEV, loseEV, totalEV });
   }
 
   let passEV = -0.25;
@@ -1362,26 +1456,31 @@ export function computeOptimalBidStrategy(hand: Card[], trump: BidSuit, context:
   const bestBid = viableBids.length > 0
     ? viableBids.reduce((best, b) => b.totalEV > best.totalEV ? b : best)
     : bidEVs[bidEVs.length - 1];
-  const isEmptyBoard = !currentHigh || currentHigh.num < 13;
-  const bestPMake = bestBid ? (bidOutcome.pMake[bestBid.bid] || 0) : 0;
+  const bestPMake = bestBid ? bestBid.pMake : 0;
   const shouldBid = !!(
     bestBid &&
     (
-      (bestBid.totalEV > passEV + 0.04 && bestPMake >= 0.34) ||
-      (isEmptyBoard && bestPMake >= 0.43 && bestBid.napEV >= -0.15)
+      (bestBid.totalEV > passEV + 0.04 && bestPMake >= 0.36) ||
+      (isEmptyBoard && bestPMake >= 0.44 && bestBid.napEV >= -0.15)
     )
   );
 
-  // Maximum profitable bid ceiling for competitive bidding (step up to this ceiling when contested)
+  // Maximum profitable bid ceiling for competitive bidding (never bypass passEV on negative-napEV coinflips)
   let maxProfitableBid = shouldBid ? (bestBid?.bid ?? 13) : 0;
   for (let n = 13; n <= 20; n++) {
-    const p = bidOutcome.pMake[n] || 0;
-    const minP = n >= 19 ? 0.62 : n === 18 ? 0.56 : n === 17 ? 0.51 : n === 16 ? 0.47 : n === 15 ? 0.46 : 0.44;
+    const rawP = bidOutcome.pMake[n] || 0;
+    const p = n >= 19 ? rawP : Math.max(0, rawP - congestionDiscount);
+    const minP = n >= 19 ? 0.63 : n === 18 ? 0.58 : n === 17 ? 0.54 : n === 16 ? 0.52 : n === 15 ? 0.50 : n === 14 ? 0.49 : 0.45;
     if (p >= minP) {
       maxProfitableBid = Math.max(maxProfitableBid, n);
     }
   }
-  const effectiveShouldBid = shouldBid || maxProfitableBid >= minViable;
+  const evAllowsContestedOvercall = Boolean(
+    bestBid &&
+    bestPMake >= 0.41 &&
+    (bestBid.totalEV > passEV - 0.04 || bestBid.napEV >= 0.30),
+  );
+  const effectiveShouldBid = shouldBid || (maxProfitableBid >= minViable && (isEmptyBoard || evAllowsContestedOvercall));
 
   return {
     analysis,

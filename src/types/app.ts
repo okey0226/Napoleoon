@@ -74,6 +74,7 @@ export interface PastGameRecord {
   myPlacement: number;
   ratingDelta: number;
   rounds: PastGameRoundRecord[];
+  ownerUid?: string;
 }
 
 export interface GameLogItem {

@@ -7,6 +7,7 @@ import { classifySituation, hashSituation } from './situation.ts';
 import type { Situation } from './situation.ts';
 import { shouldAvoidACut, generateSameTwoTactics } from './same-two.ts';
 import { analyzeCombinations } from './combinations.ts';
+import { AI_RULE_VERSION } from './ai-self-learn.ts';
 
 export interface TacticDef {
   id: string;
@@ -729,9 +730,10 @@ function estimateAnalyticEV(tactic: TacticDef, situation: Situation, ctx: Partia
 
 function evaluateExperience(tactic: TacticDef, experience: any, situationHash: string): number {
   if (!experience || !experience.tactics) return 0;
+  if (Number(experience.ruleVersion) !== AI_RULE_VERSION) return 0;
   const key = `${tactic.id}:${situationHash}`;
   const exp = experience.tactics[key];
-  if (!exp || exp.samples < 3) return 0;
+  if (!exp || exp.samples < 5) return 0;
   return (exp.wins / exp.samples - 0.5) * 2.0;
 }
 
@@ -759,13 +761,14 @@ function calculatePrior(
 ): number {
   const W_MATCH = p.W_MATCH ?? 2.0;
   const W_ANALYTIC = p.W_ANALYTIC ?? 3.0;
-  const W_EXPERIENCE = (p.W_EXPERIENCE ?? 1.5) * (p.experienceBlendRatio ?? 0.4);
+  const W_EXPERIENCE = Math.min(0.8, p.W_EXPERIENCE ?? 0.8) * Math.min(0.25, p.experienceBlendRatio ?? 0.25);
   const W_RISK = p.W_RISK ?? 1.5;
   const matchScore = evaluateMatchScore(tactic, situation);
   const analyticEV = estimateAnalyticEV(tactic, situation, ctx, p);
   const expScore = evaluateExperience(tactic, experience, situationHash);
+  const expBoost = Math.max(-0.45, Math.min(0.45, expScore * W_EXPERIENCE));
   const riskScore = evaluateRisk(tactic, situation, ctx, p);
-  return matchScore * W_MATCH + analyticEV * W_ANALYTIC + expScore * W_EXPERIENCE - riskScore * W_RISK;
+  return matchScore * W_MATCH + analyticEV * W_ANALYTIC + expBoost - riskScore * W_RISK;
 }
 
 export function selectTactic(ctx: Partial<GameCtx>, params?: Partial<StrategyParams>, experience?: any) {

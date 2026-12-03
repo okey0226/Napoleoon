@@ -711,22 +711,39 @@ export function GameTable({
       ref.round = comState.round;
     }
 
+    const roundRealBids = comState.bidHistory.filter(b => b.round === comState.round && b.num >= 13);
+    const lastRoundBid = roundRealBids.length > 0 ? roundRealBids[roundRealBids.length - 1] : null;
+    const activeAppealSeat =
+      lastRoundBid &&
+      (lastRoundBid.intent === 'ROLE_APPEAL' || lastRoundBid.action === 'ROLE_APPEAL') &&
+      comState.players[lastRoundBid.seat]?.bot &&
+      !a.approved[lastRoundBid.seat]
+        ? lastRoundBid.seat
+        : -1;
+
     const scheduledVersion = a.version;
     for (let seat = 0; seat < 5; seat++) {
       if (!comState.players[seat]?.bot) continue;
-      if (!a.active[seat] || a.approved[seat] || seat === a.high.player) continue;
+      if (!a.active[seat] || a.approved[seat]) continue;
       if (a.requiredBidSeat !== null && a.requiredBidSeat !== seat) continue;
       if (ref.scheduledSeats.has(seat)) continue;
 
       ref.scheduledSeats.add(seat);
       const role = determineRole(comState.players[seat].hand, aiWeights, comState.kitty);
+      const isSelfAppealContinue = seat === activeAppealSeat;
       // Organic non-clockwise delay (+2s human grace window so player can stand first), respecting 1s rival bid lock
-      const baseDelayMs = computeComAuctionDelayMs(role.role, fastMode, Math.random());
+      const baseDelayMs = isSelfAppealContinue
+        ? (fastMode ? 360 : 750)
+        : computeComAuctionDelayMs(role.role, fastMode, Math.random());
       const lockRemMs =
         a.bidLockUntil && a.lastBidSeat !== undefined && a.lastBidSeat !== seat
           ? Math.max(0, a.bidLockUntil - Date.now() + 80)
           : 0;
-      const delayMs = Math.max(baseDelayMs, lockRemMs);
+      const appealYieldMs =
+        !isSelfAppealContinue && activeAppealSeat >= 0
+          ? Math.max(lockRemMs, fastMode ? 480 : 950)
+          : lockRemMs;
+      const delayMs = Math.max(baseDelayMs, appealYieldMs);
 
       const timer = setTimeout(() => {
         ref.timers.delete(seat);
@@ -734,7 +751,7 @@ export function GameTable({
           if (prev.phase !== 'auction' || !prev.auction) return prev;
           const pa = prev.auction;
           if (pa.version !== scheduledVersion) return prev;
-          if (!prev.players[seat]?.bot || !pa.active[seat] || pa.approved[seat] || pa.high.player === seat) return prev;
+          if (!prev.players[seat]?.bot || !pa.active[seat] || pa.approved[seat]) return prev;
           if (pa.requiredBidSeat !== null && pa.requiredBidSeat !== seat) return prev;
           const now = Date.now();
           if (isAuctionBidLocked(pa, seat, now)) return prev;
@@ -750,7 +767,9 @@ export function GameTable({
             round: prev.round,
             minBid: pa.minBid,
           });
-          if (dec.type === 'BID' && isValidAuctionBid(pa, dec.num, dec.suit as BidSuit)) {
+          const myRoundBids = prev.bidHistory.filter(b => b.round === prev.round && b.seat === seat && b.num >= 13);
+          const lastMyBid = myRoundBids.length > 0 ? myRoundBids[myRoundBids.length - 1] : null;
+          if (dec.type === 'BID' && classifyAuctionBid(pa, seat, dec.num, dec.suit as BidSuit, lastMyBid) !== 'invalid') {
             return applyAuctionAction(prev, seat, { type: 'bid', num: dec.num, suit: dec.suit as BidSuit, intent: dec.intent }, now);
           }
           if (pa.requiredBidSeat === seat && pa.high.num < 13) {
@@ -771,7 +790,7 @@ export function GameTable({
     };
   }, []);
 
-  // Persistent Multi-Core Web Worker Pool (up to 4 parallel workers) for off-main-thread parallel PIMC & 5-Trick Alpha-Beta COM thinking
+  // Persistent Multi-Core Web Worker Pool (up to 6 parallel workers) for off-main-thread parallel PIMC & 5-Trick Alpha-Beta COM thinking
   const aiWorkerPoolRef = useRef<Worker[]>([]);
   const aiReqSeqRef = useRef<number>(0);
   const [thinkingSeat, setThinkingSeat] = useState<number | null>(null);
@@ -835,6 +854,7 @@ export function GameTable({
             receivedSignals,
             seat,
             bidHistory: prev.bidHistory,
+            rolloutBudgetMs: fastMode ? 220 : 600,
           });
           return applyDiscard(prev, seat, drop.map(c => c.id));
         });
@@ -852,7 +872,11 @@ export function GameTable({
           const receivedSignals = extractReceivedSignals(prev.bidHistory || [], seat, prev.round, aiWeights);
           const chosenCall = forceSolo
             ? (chooseSoloCall(hand, prev.contract.suit) || hand[hand.length - 1])
-            : chooseDeputyCall(hand, prev.discardedKitty, prev.contract.suit, 3, prev.contract.num, aiWeights, null, receivedSignals, { seat, bidHistory: prev.bidHistory });
+            : chooseDeputyCall(hand, prev.discardedKitty, prev.contract.suit, 3, prev.contract.num, aiWeights, null, receivedSignals, {
+              seat,
+              bidHistory: prev.bidHistory,
+              rolloutBudgetMs: fastMode ? 220 : 600,
+            });
           return applyDeputyCall(prev, seat, chosenCall);
         });
       }, thinkDelay);
@@ -893,7 +917,7 @@ export function GameTable({
         isRevealed: !!c.revealedCall,
         isNapLeading: comState.trick.length > 0 && comState.trick[0].seat === c.nap,
         lastSeat: comState.trick.length === 4,
-        params: { ...aiWeights, maxThinkTimeMs: fastMode ? 450 : 1200 },
+        params: { ...aiWeights, maxThinkTimeMs: fastMode ? 1400 : 3200 },
         call: c.call,
         points: comState.players.map(p => p.points),
         allianceKittyPoints: comState.allianceKittyPoints,
@@ -963,9 +987,9 @@ export function GameTable({
         };
       }
 
-      // Run 2–4 parallel Web Workers simultaneously (each exploring distinct Bayesian worlds & exact 5-trick Alpha-Beta solves!)
+      // Run 2–6 parallel Web Workers simultaneously (each exploring distinct Bayesian worlds & exact 5-trick Alpha-Beta solves!)
       const desiredWorkers = typeof Worker !== 'undefined'
-        ? Math.min(4, Math.max(2, (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) ? navigator.hardwareConcurrency : 4))
+        ? Math.min(6, Math.max(2, (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) ? navigator.hardwareConcurrency : 4))
         : 0;
       if (desiredWorkers > 0 && aiWorkerPoolRef.current.length < desiredWorkers) {
         while (aiWorkerPoolRef.current.length < desiredWorkers) {
@@ -1048,7 +1072,7 @@ export function GameTable({
         // Safety timeout: merge any completed shards immediately (never waste already-computed worlds!)
         fallbackTimer = setTimeout(() => {
           finalizeFromShards();
-        }, fastMode ? 1900 : 3400);
+        }, fastMode ? 2400 : 4800);
 
         return () => {
           cancelled = true;
@@ -1349,14 +1373,18 @@ export function GameTable({
       }
     } else if (mode === 'online' && onlineSession && (viewState.phase === 'round-result' || viewState.phase === 'result')) {
       const entry = buildRoundEntry(r, mySeat);
-      const allRounds = upsertRound(entry);
+      const localRounds = upsertRound(entry);
       if (viewState.phase === 'result' && !recordedMatchRef.current) {
         recordedMatchRef.current = true;
         const myRC = Array.isArray(r.ratingChanges) ? r.ratingChanges[mySeat] : null;
         const placement = myRC?.placement ?? (Array.isArray(r.placements) ? r.placements[mySeat] : 1) ?? 1;
         const delta = myRC?.delta ?? 0;
+        const serverRounds: PastGameRoundRecord[] = Array.isArray(r.matchRounds)
+          ? r.matchRounds.map((mr: any) => buildRoundEntry(mr, mySeat))
+          : [];
+        const allRounds = serverRounds.length >= localRounds.length ? serverRounds : localRounds;
         onSavePastGame({
-          id: `online-${onlineSession.matchId}-${Date.now()}`,
+          id: `online-${onlineSession.matchId}`,
           endedAt: Date.now(),
           mode: onlineSession.mode,
           scores: Array.isArray(r.matchScores) ? r.matchScores : viewState.players.map(p => p.score),

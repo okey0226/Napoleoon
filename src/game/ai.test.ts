@@ -1,9 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { cardById, defaultStrategy, legalCardsFor } from './constants.ts';
-import type { Card, Contract, TrickEntry } from './constants.ts';
-import { determineRole, decideNextBid, extractReceivedSignals, chooseCardWithMCTS, getMCTSStats } from './ai-tactics.ts';
-import { decidePlayFromTrickAnalysis, getPrunedLegalForMCTS, analyzeNTMightyPlan } from './trick-analysis.ts';
+import type { BidSuit, Card, Contract, TrickEntry } from './constants.ts';
+import { determineRole, decideNextBid, extractReceivedSignals, extractAuctionRoleAppeals, chooseCardWithMCTS, chooseCardToPlay, chooseDeputyCall, getMCTSStats } from './ai-tactics.ts';
+import { evaluateDeputyCallForBid } from './bid-strategy.ts';
+import { decidePlayFromTrickAnalysis, getPrunedLegalForMCTS, analyzeNTMightyPlan, shouldDeputyRevealCalledCard17Plus } from './trick-analysis.ts';
+import { evaluateSecretDeputyRevealCost } from './ai-precision.ts';
+import { createMatchState, dealRound, enterPrepOrAuction, applyAuctionAction } from './engine.ts';
+import { grandmasterChooseCard } from './ai-superhuman.ts';
 
 function c(id: string): Card {
   return cardById(id);
@@ -21,7 +25,7 @@ test('COM bidding: strong Napoleon hand with ♠A + 正J + 裏J is classified as
   assert.equal(role.role, 'NAP');
   assert.equal(role.bestSuit, '♠');
 
-  const dec = decideNextBid(
+  const step1 = decideNextBid(
     strongHand,
     { num: 12, suit: '', player: -1, solo: false },
     role,
@@ -29,10 +33,39 @@ test('COM bidding: strong Napoleon hand with ♠A + 正J + 裏J is classified as
     [],
     { mySeat: 1, openKitty, round: 1, minBid: 13 },
   );
-  assert.equal(dec.type, 'BID');
-  assert.equal(dec.num, 13);
-  assert.equal(dec.suit, '♠');
-  assert.ok((dec.properBid ?? 0) >= 15, `expected properBid >= 15 for strong hand, got ${dec.properBid}`);
+  assert.equal(step1.type, 'BID');
+  assert.equal(step1.num, 13);
+  assert.equal(step1.suit, '♣');
+  assert.equal(step1.intent, 'ROLE_APPEAL');
+
+  const hist1 = [{ round: 1, seat: 1, num: 13, suit: '♣', action: 'ROLE_APPEAL', intent: 'ROLE_APPEAL' }];
+  const step2 = decideNextBid(
+    strongHand,
+    { num: 13, suit: '♣', player: 1, solo: false },
+    role,
+    params,
+    [],
+    { bidHistory: hist1, mySeat: 1, openKitty, round: 1, minBid: 13 },
+  );
+  assert.equal(step2.type, 'BID');
+  assert.equal(step2.num, 13);
+  assert.equal(step2.suit, '♠');
+  assert.equal(step2.intent, 'ROLE_APPEAL');
+
+  const hist2 = [...hist1, { round: 1, seat: 1, num: 13, suit: '♠', action: 'ROLE_APPEAL', intent: 'ROLE_APPEAL' }];
+  const step3 = decideNextBid(
+    strongHand,
+    { num: 13, suit: '♠', player: 1, solo: false },
+    role,
+    params,
+    [],
+    { bidHistory: hist2, mySeat: 1, openKitty, round: 1, minBid: 13 },
+  );
+  assert.equal(step3.type, 'BID');
+  assert.equal(step3.num, 13);
+  assert.equal(step3.suit, 'NT');
+  assert.notEqual(step3.intent, 'ROLE_APPEAL');
+  assert.ok((step3.properBid ?? 0) >= 15, `expected properBid >= 15 for strong hand, got ${step3.properBid}`);
 });
 
 test('COM play: always snipes enemy ♠A with ♥Q, and NEVER kills teammate ♠A with ♥Q when avoidable', () => {
@@ -661,5 +694,645 @@ test('NT Mighty emergency override: fires ♠A even with planned losers if letti
   assert.equal(emergencyPlay?.id, '♠A', 'must break NT Mighty hold and fire ♠A to stop contract-losing trick');
 });
 
+test('Sequential role-card auction appeal: ♠J+♣J -> ♣→♠, ♠J+♠A -> ♠→NT, ♥J+♦J+♠A -> ♦→♥→NT, plus surrounding inference', () => {
+  const params = { ...defaultStrategy(), disableBidRollout: true, bidTimeBudgetMs: 0 } as any;
 
+  const runAppealSequence = (handIds: string[], openKittyIds: string[], seat = 2) => {
+    const hand = handIds.map(c);
+    const kitty = openKittyIds.map(c);
+    const role = determineRole(hand, params, kitty);
+    const history: any[] = [];
+    let high: any = { num: 12, suit: '', player: -1, solo: false };
+    const seq: string[] = [];
+    for (let step = 0; step < 6; step++) {
+      const dec = decideNextBid(hand, high, role, params, [], {
+        bidHistory: history,
+        mySeat: seat,
+        openKitty: kitty,
+        round: 1,
+        minBid: 13,
+      });
+      if (dec.type !== 'BID') break;
+      seq.push(`${dec.num}${dec.suit}`);
+      history.push({ round: 1, seat, num: dec.num, suit: dec.suit, action: dec.intent || 'bid', intent: dec.intent });
+      high = { num: dec.num, suit: dec.suit, player: seat, solo: false };
+      if (dec.intent !== 'ROLE_APPEAL') break;
+    }
+    return { seq, history, high };
+  };
+
+  // 1) ♠J + ♣J (without ♠A) -> 13♣ then 13♠
+  const spClub = runAppealSequence(['♠J', '♣J', '♠K', '♠Q', '♠10', '♠6', '♥A', '♦A', '♣4', '♦3'], ['♠9', '♥K'], 1);
+  assert.deepEqual(spClub.seq, ['13♣', '13♠'], `Expected ♣->♠ appeal sequence, got ${spClub.seq.join(' -> ')}`);
+
+  // 2) ♠J + ♠A -> 13♠ then 13NT
+  const spNt = runAppealSequence(['♠A', '♠J', '♠K', '♠Q', '♥A', '♦A', '♣K', '♣7', '♥4', '♦3'], ['♠9', '♣4'], 2);
+  assert.deepEqual(spNt.seq, ['13♠', '13NT'], `Expected ♠->NT appeal sequence, got ${spNt.seq.join(' -> ')}`);
+
+  // 3) ♥J + ♦J + ♠A -> 13♦ -> 13♥ -> 13NT
+  const htDiaNt = runAppealSequence(['♠A', '♥J', '♦J', '♥A', '♥K', '♦K', '♦10', '♣A', '♣5', '♠6'], ['♥4', '♦3'], 3);
+  assert.deepEqual(htDiaNt.seq, ['13♦', '13♥', '13NT'], `Expected ♦->♥->NT appeal sequence, got ${htDiaNt.seq.join(' -> ')}`);
+
+  // 4) No fake self-partner signals from same-seat appeal chain & accurate role appeal extraction
+  const sigs = extractReceivedSignals(htDiaNt.history, 0, 1, params);
+  assert.equal(sigs.length, 0, 'Same-seat role appeal chain must not emit fake cross-seat S2/S4 signals');
+
+  const appealSummary = extractAuctionRoleAppeals(htDiaNt.history, 0, 1);
+  assert.deepEqual(appealSummary.claimedRoleCards['♦J']?.seat, 3);
+  assert.deepEqual(appealSummary.claimedRoleCards['♥J']?.seat, 3);
+  assert.deepEqual(appealSummary.claimedRoleCards['♠A']?.seat, 3);
+  assert.equal(appealSummary.seatInfos[3]?.completedWithoutNT, false);
+
+  const nonNtAppeal = extractAuctionRoleAppeals(spClub.history, 0, 1);
+  assert.equal(nonNtAppeal.seatInfos[1]?.completedWithoutNT, true, 'Ending at 13♠ without NT implies no ♠A');
+
+  // 5) Surrounding inference: borderline ♥ contender backs off vs seat 3 who appealed ♦J+♥J+♠A
+  const marginalHeartHand = ['♥Q', '♥10', '♥9', '♥7', '♥5', '♣Q', '♣8', '♦8', '♠8', '♠3'].map(c);
+  const marginalRole = determineRole(marginalHeartHand, params, []);
+  const reactDec = decideNextBid(
+    marginalHeartHand,
+    htDiaNt.high,
+    marginalRole,
+    params,
+    sigs,
+    { bidHistory: htDiaNt.history, mySeat: 0, openKitty: [], round: 1, minBid: 13 },
+  );
+  assert.equal(reactDec.type, 'PASS', `Marginal ♥ hand should PASS after seat 3 appealed ♦J+♥J+♠A, got ${reactDec.num}${reactDec.suit}`);
+
+  // 6) Engine applyAuctionAction keeps appealing bot unapproved mid-sequence and approves on completion
+  let st = createMatchState(['H', 'B1', 'B2', 'B3', 'B4'], [false, true, true, true, true]);
+  st = dealRound(st);
+  st = enterPrepOrAuction(st);
+  st = applyAuctionAction(st, 1, { type: 'bid', num: 13, suit: '♦', intent: 'ROLE_APPEAL' });
+  assert.equal(st.auction?.approved[1], false, 'Appealing bot stays unapproved until final appeal step');
+  st = applyAuctionAction(st, 1, { type: 'bid', num: 13, suit: '♥', intent: 'ROLE_APPEAL' });
+  assert.equal(st.auction?.approved[1], false, 'Bot remains unapproved during 2nd ROLE_APPEAL step');
+  st = applyAuctionAction(st, 1, { type: 'bid', num: 13, suit: 'NT', intent: 'OPEN' });
+  assert.equal(st.auction?.approved[1], true, 'Bot is marked approved once final appeal step lands');
+  assert.equal(st.auction?.high.suit, 'NT');
+  assert.equal(st.auction?.high.player, 1);
+});
+
+test('EV future-winner retention on trick 8 (2 cards left): saves live ♦A / promoted ♦K unless +1 immediately clinches on locked ally win', () => {
+  const contract: Contract = {
+    nap: 0,
+    deputy: 2,
+    suit: '♠',
+    num: 14,
+    call: c('♠J'),
+    solo: false,
+    revealedCall: true,
+  };
+  // Trick 8 (9th trick): all remaining cards unseen except trick 8 + hand; Napoleon (seat 0) and Deputy (seat 2) already played!
+  const allCardsUsedByOtherTricks = new Set<string>(['♠A', '♥Q', '♣4', '♣6', '♣8', '♣3', '♠2', '♦2', '♥2', '♣2']);
+  const lockedTrick8: TrickEntry[] = [
+    { seat: 0, card: c('♣4') },
+    { seat: 1, card: c('♣8') },
+    { seat: 2, card: c('♣3') },
+  ];
+  // 1) Holding [♦A, ♥4] at trickNo 8 when Alliance only has 3 pts (allyNeed = 4 -> NOT clinching): MUST keep ♦A for trick 9!
+  const holdAceChoice = grandmasterChooseCard(
+    3,
+    [c('♦A'), c('♥4')],
+    [c('♦A'), c('♥4')],
+    lockedTrick8,
+    8,
+    contract,
+    [10, 2, 0, 1, 0], // allyPts = 3, allyNeed = 4
+    0,
+    [{}, {}, {}, { '♣': true }, {}],
+    null,
+    allCardsUsedByOtherTricks,
+  );
+  assert.equal(holdAceChoice.id, '♥4', `At trick 8 without clinching, must save live ♦A for trick 9 instead of smearing for +1 (got ${holdAceChoice.id})`);
+
+  // 2) Holding [♦A, ♥4] at trickNo 8 when Alliance has 6 pts (allyNeed = 1 -> +1 CLINCHES immediately!): MUST feed ♦A!
+  const clinchAceChoice = grandmasterChooseCard(
+    3,
+    [c('♦A'), c('♥4')],
+    [c('♦A'), c('♥4')],
+    lockedTrick8,
+    8,
+    contract,
+    [8, 3, 0, 3, 0], // allyPts = 6 vs 14 bid -> +1 clinches!
+    0,
+    [{}, {}, {}, { '♣': true }, {}],
+    null,
+    allCardsUsedByOtherTricks,
+  );
+  assert.equal(clinchAceChoice.id, '♦A', `At trick 8 when +1 mathematically clinches on locked ally win, must feed ♦A (got ${clinchAceChoice.id})`);
+
+  // 3) Holding promoted master [♦K, ♥4] (♦A already seen) at trickNo 8 when NOT clinching: MUST keep ♦K for trick 9!
+  const seenWithDiaAce = new Set<string>([...allCardsUsedByOtherTricks, '♦A']);
+  const holdMasterKChoice = grandmasterChooseCard(
+    3,
+    [c('♦K'), c('♥4')],
+    [c('♦K'), c('♥4')],
+    lockedTrick8,
+    8,
+    contract,
+    [10, 2, 0, 1, 0],
+    0,
+    [{}, {}, {}, { '♣': true }, {}],
+    null,
+    seenWithDiaAce,
+  );
+  assert.equal(holdMasterKChoice.id, '♥4', `At trick 8 without clinching, must save promoted ♦K for trick 9 instead of smearing for +1 (got ${holdMasterKChoice.id})`);
+});
+
+test('1-role thin-suit guard: thick ♦ + lone ♥J (only 1 role card) never opens ROLE_APPEAL or bids thin ♥ alone', () => {
+  const params = { ...defaultStrategy(), disableBidRollout: true, bidTimeBudgetMs: 0 } as any;
+  const thickDiaLoneHtJ = ['♦A', '♦K', '♦Q', '♦10', '♦9', '♦4', '♥J', '♥4', '♣7', '♣5'].map(c);
+  const role = determineRole(thickDiaLoneHtJ, params, []);
+
+  const openDec = decideNextBid(
+    thickDiaLoneHtJ,
+    { num: 12, suit: '', player: -1, solo: false },
+    role,
+    params,
+    [],
+    { bidHistory: [], mySeat: 1, openKitty: [], round: 1, minBid: 13 },
+  );
+  assert.notEqual(openDec.intent, 'ROLE_APPEAL', 'Only 1 role card (♥J) must never trigger ROLE_APPEAL');
+  if (openDec.type === 'BID') {
+    assert.notEqual(openDec.suit, '♥', `Must not open thin ♥ with thick ♦ and only 1 role card (got ${openDec.num}${openDec.suit})`);
+  }
+
+  const over13Dia = decideNextBid(
+    thickDiaLoneHtJ,
+    { num: 13, suit: '♦', player: 0, solo: false },
+    role,
+    params,
+    [],
+    { bidHistory: [{ round: 1, seat: 0, num: 13, suit: '♦', action: 'bid' }], mySeat: 1, openKitty: [], round: 1, minBid: 13 },
+  );
+  assert.notEqual(over13Dia.intent, 'ROLE_APPEAL', '1 role card must not launch ROLE_APPEAL over 13♦');
+  if (over13Dia.type === 'BID') {
+    assert.notEqual(over13Dia.suit, '♥', `Must not S2/overcall thin ♥ over 13♦ when lacking ♦J (got ${over13Dia.num}${over13Dia.suit})`);
+  }
+});
+
+test('Deputy call priority: missing core roles (♠A/正J/裏J) strictly outrank ♥Q, 2, K, and Side-A', () => {
+  // Color 17♠ holding ♠A + side K/Q/2 while missing ♠J & ♣J
+  const colorMissingJHand = ['♠A', '♠K', '♠Q', '♠9', '♠6', '♥K', '♥Q', '♥2', '♦K', '♣5'].map(c);
+  const eval17 = evaluateDeputyCallForBid(colorMissingJHand, '♠', { targetBid: 17 });
+  assert.ok(
+    eval17.best?.id === '♠J' || eval17.best?.id === '♣J',
+    `17♠ missing 正J/裏J must call missing core J instead of ♥Q/♥2/K/Side-A (got ${eval17.best?.id})`,
+  );
+  const call17 = chooseDeputyCall(colorMissingJHand, [], '♠', 3, 17, defaultStrategy());
+  assert.ok(
+    call17?.id === '♠J' || call17?.id === '♣J',
+    `chooseDeputyCall 17♠ missing 正J/裏J must pick ♠J/♣J (got ${call17?.id})`,
+  );
+
+  // Color 16♦ holding ♦J + ♥J (missing ONLY ♠A) even with strong ♣K+♣Q+♣2 -> must pick ♠A!
+  const missingMightyOnly = ['♦J', '♥J', '♦A', '♦K', '♦9', '♣K', '♣Q', '♣2', '♠7', '♥4'].map(c);
+  const callMighty = chooseDeputyCall(missingMightyOnly, [], '♦', 3, 16, defaultStrategy());
+  assert.equal(callMighty?.id, '♠A', `Missing only ♠A must call ♠A over ♥Q/2/K/Side-A (got ${callMighty?.id})`);
+});
+
+test('Trick 0 unrevealed 2-call protection: Napoleon avoids leading the called 2 suit on 1周目 in Color & NT', () => {
+  const colorTwoContract: Contract = {
+    nap: 0,
+    deputy: -1,
+    solo: false,
+    suit: '♠',
+    num: 15,
+    call: c('♣2'),
+    revealedCall: false,
+  };
+  const napColorHand = ['♠J', '♠A', '♠K', '♠7', '♣K', '♣5', '♣4', '♦Q', '♦5', '♥6'].map(c);
+  const colorTac = chooseCardToPlay({
+    seat: 0,
+    hand: napColorHand,
+    legal: napColorHand,
+    trick: [],
+    trickNo: 0,
+    contract: colorTwoContract,
+    playedCards: [],
+    discardedKitty: [],
+    voids: [{}, {}, {}, {}, {}],
+    points: [0, 0, 0, 0, 0],
+    allianceKittyPoints: 0,
+  });
+  const colorGM = grandmasterChooseCard(0, napColorHand, napColorHand, [], 0, colorTwoContract, [0, 0, 0, 0, 0], 0, [{}, {}, {}, {}, {}], null, new Set());
+  assert.notEqual(colorTac?.suit, '♣', `Color Nap Trick 0 must not probe unrevealed ♣2 suit (got ${colorTac?.id})`);
+  assert.notEqual(colorGM.suit, '♣', `GM Color Nap Trick 0 must not probe unrevealed ♣2 suit (got ${colorGM.id})`);
+
+  const ntTwoContract: Contract = { ...colorTwoContract, suit: 'NT', call: c('♣2') };
+  const napNtHand = ['♠A', '♣5', '♣4', '♣3', '♦K', '♦A', '♦8', '♥Q', '♥6', '♠7'].map(c);
+  const ntTac = chooseCardToPlay({
+    seat: 0,
+    hand: napNtHand,
+    legal: napNtHand,
+    trick: [],
+    trickNo: 0,
+    contract: ntTwoContract,
+    playedCards: [],
+    discardedKitty: [],
+    voids: [{}, {}, {}, {}, {}],
+    points: [0, 0, 0, 0, 0],
+    allianceKittyPoints: 0,
+  });
+  const ntGM = grandmasterChooseCard(0, napNtHand, napNtHand, [], 0, ntTwoContract, [0, 0, 0, 0, 0], 0, [{}, {}, {}, {}, {}], null, new Set());
+  const ntMcts = chooseCardWithMCTS({
+    seat: 0,
+    hand: napNtHand,
+    legal: napNtHand,
+    trick: [],
+    trickNo: 0,
+    contract: ntTwoContract,
+    playedCards: [],
+    discardedKitty: [],
+    voids: [{}, {}, {}, {}, {}],
+    points: [0, 0, 0, 0, 0],
+    allianceKittyPoints: 0,
+    players: Array(5).fill({ handCount: 10 }),
+    params: { ...defaultStrategy(), maxThinkTimeMs: 120 },
+  });
+  assert.notEqual(ntTac?.suit, '♣', `NT Nap Trick 0 must not concede unrevealed ♣2 suit (got ${ntTac?.id})`);
+  assert.notEqual(ntGM.suit, '♣', `GM NT Nap Trick 0 must not concede unrevealed ♣2 suit (got ${ntGM.id})`);
+  assert.notEqual(ntMcts?.suit, '♣', `MCTS NT Nap Trick 0 must not concede unrevealed ♣2 suit (got ${ntMcts?.id})`);
+});
+
+test('副官→ナポレオン on instant-defeat trick: Deputy steps in with solid role card instead of ducking to Nap behind', () => {
+  // Seat 1 (enemy) leads ♦K, Seat 2 (unrevealed Deputy holding ♠J) acts BEFORE Seat 3 (enemy) & Seat 0 (Nap).
+  // Bid = 15 -> ally max allowed = 5. allyPts = 4, trickPts = 1 (+1 from ♦K), losing pushes allyPts to 5 (Wait: allyPts=5 already? Make allyPts=5 so > 5!)
+  const contract: Contract = {
+    nap: 0,
+    deputy: -1,
+    solo: false,
+    suit: '♠',
+    num: 15,
+    call: c('♠J'),
+    revealedCall: false,
+  };
+  const criticalTrick: TrickEntry[] = [{ seat: 1, card: c('♦K') }]; // trickPts = 1; enemy Seat 1 winning!
+  // 1) evaluateSecretDeputyRevealCost returns < 0 when mustWinCritical is set (even with Nap behind & low trickPts)
+  const revealCost = evaluateSecretDeputyRevealCost({
+    contract,
+    trick: criticalTrick,
+    trickNo: 5,
+    trickPts: 1,
+    curWinPow: 3011,
+    allyWinning: false,
+    seatsBehind: [2, 3, 4, 0].slice(1), // 3, 4, 0
+    voids: [{}, {}, { '♦': true }, {}, {}],
+    unseenTrumps: 4,
+    points: [5, 3, 1, 2, 0], // Nap=5, unrevealed Deputy(seat 2)=1, enemies=5 -> 5 + 1(trickPts) = 6 > 5!
+    allianceKittyPoints: 0,
+    seat: 2,
+  });
+  assert.ok(revealCost < 0, `Instant-defeat trick must override stealth holdback (cost ${revealCost})`);
+
+  // 2) Deputy void in ♦ holding [♠J, ♠7, ♣4, ♥5] with enemy Seat 3 behind upgrades from fragile ♠7 to solid ♠J!
+  const depCriticalHand = ['♠J', '♠7', '♣4', '♥5'].map(c);
+  const gmPick = grandmasterChooseCard(
+    2,
+    depCriticalHand,
+    depCriticalHand,
+    criticalTrick,
+    5,
+    contract,
+    [5, 3, 1, 2, 0], // enemies=5, allyMargin = 5 - 5 = 0 -> trickPts(1) > 0 => instant defeat!
+    0,
+    [{}, {}, { '♦': true }, {}, {}],
+    null,
+    new Set(['♠2', '♦2', '♣2', '♥2']),
+  );
+  assert.equal(gmPick.id, '♠J', `Deputy before enemy+Nap on instant-defeat trick must win solidly with ♠J instead of ducking/fragile ♠7 (got ${gmPick.id})`);
+
+  const tacPick = chooseCardToPlay({
+    seat: 2,
+    hand: depCriticalHand,
+    legal: depCriticalHand,
+    trick: criticalTrick,
+    trickNo: 5,
+    contract,
+    playedCards: ['♠2', '♦2', '♣2', '♥2'].map(c),
+    discardedKitty: [],
+    voids: [{}, {}, { '♦': true }, {}, {}],
+    points: [5, 3, 1, 2, 0],
+    allianceKittyPoints: 0,
+  });
+  assert.equal(tacPick?.id, '♠J', `Tactical Deputy before Nap on instant-defeat trick must play ♠J (got ${tacPick?.id})`);
+});
+
+test('副官→ナポレオン near-critical trailing-face defeat (わずかに負けうるパターン): Deputy steps in reliably even when trickPts alone is below margin', () => {
+  // Bid = 15 (Alliance needs 6 pts; margin = 5). Current allyPts = 3, trickPts = 1 (♦K led by seat 1).
+  // Seat 2 (unrevealed Deputy) acts BEFORE seat 3 (enemy) & seat 0 (Nap) -> if 2 seats behind drop face cards:
+  // 3 + 1 + 2 = 6 > 5 -> barely enough to lose! Deputy MUST step in with solid role card (♠J).
+  const contract: Contract = {
+    nap: 0,
+    deputy: -1,
+    solo: false,
+    suit: '♠',
+    num: 15,
+    call: c('♠J'),
+    revealedCall: false,
+  };
+  const nearTrick: TrickEntry[] = [{ seat: 1, card: c('♦K') }, { seat: 4, card: c('♦6') }]; // 2 trailing seats: seat 3 (enemy) + seat 0 (Nap)
+  const pointsNear = [4, 2, 0, 1, 0]; // allyPts = 2 + 1 = 3, Nap = 4 -> remaining margin = 2
+  const voidsNear: Array<Record<string, boolean>> = [{}, {}, { '♦': true }, {}, {}];
+  const depHand = ['♠J', '♠7', '♣4', '♥5'].map(c);
+
+  const revealCost = evaluateSecretDeputyRevealCost({
+    contract,
+    trick: nearTrick,
+    trickNo: 4,
+    trickPts: 1,
+    curWinPow: 3011,
+    allyWinning: false,
+    seatsBehind: [3, 0],
+    voids: voidsNear,
+    unseenTrumps: 4,
+    points: pointsNear,
+    allianceKittyPoints: 0,
+    seat: 2,
+  });
+  assert.ok(revealCost < 0, `Near-critical trailing-face defeat must override stealth holdback (cost ${revealCost})`);
+
+  const gmPick = grandmasterChooseCard(
+    2,
+    depHand,
+    depHand,
+    nearTrick,
+    4,
+    contract,
+    pointsNear,
+    0,
+    voidsNear,
+    null,
+    new Set(['♠2', '♦2', '♣2', '♥2']),
+  );
+  assert.equal(gmPick.id, '♠J', `GM near-critical Deputy must step in solidly with ♠J (got ${gmPick.id})`);
+
+  const tacPick = chooseCardToPlay({
+    seat: 2,
+    hand: depHand,
+    legal: depHand,
+    trick: nearTrick,
+    trickNo: 4,
+    contract,
+    playedCards: ['♠2', '♦2', '♣2', '♥2'].map(c),
+    discardedKitty: [],
+    voids: voidsNear,
+    points: pointsNear,
+    allianceKittyPoints: 0,
+  });
+  assert.equal(tacPick?.id, '♠J', `Tactical near-critical Deputy must play ♠J (got ${tacPick?.id})`);
+
+  const mctsPick = chooseCardWithMCTS({
+    seat: 2,
+    hand: depHand,
+    legal: depHand,
+    trick: nearTrick,
+    trickNo: 4,
+    contract,
+    playedCards: ['♠2', '♦2', '♣2', '♥2'].map(c),
+    discardedKitty: [],
+    voids: voidsNear,
+    points: pointsNear,
+    allianceKittyPoints: 0,
+    players: Array(5).fill({ handCount: 4 }),
+    params: { ...defaultStrategy(), maxThinkTimeMs: 120 },
+  });
+  assert.equal(mctsPick?.id, '♠J', `MCTS near-critical Deputy must play ♠J (got ${mctsPick?.id})`);
+});
+
+test('High-bid (17+) 1st-round called-suit reveal and mislearning immunity: poisoned/stale experience cannot override hard tactical rules', () => {
+  const high18: Contract = {
+    nap: 0,
+    deputy: 2,
+    solo: false,
+    suit: '♠',
+    num: 18,
+    call: c('♠A'),
+    revealedCall: false,
+  };
+  // Even on Trick 1 0-pt enemy probe with ♥Q unseen behind + heavily poisoned stateCache/tactics experience,
+  // 1st round of called suit (♠) MUST unconditionally play ♠A!
+  const poisonedExperience = {
+    ruleVersion: 1, // stale epoch
+    stateCache: {
+      // Deliberately tries to force ducking '♠5' or '♣4' with 99% win rate
+      fake: { card_win_rates: JSON.stringify({ '♠5': 0.99, '♠A': 0.01 }), samples: 999, generation: 99 },
+    },
+    tactics: new Proxy({}, { get: () => ({ wins: 999, samples: 1000 }) }),
+    plays: new Proxy({}, { get: () => ({ wins: 999, samples: 1000 }) }),
+  };
+  const hand18 = ['♠A', '♠5', '♣8', '♦4', '♥7', '♣4'].map(c);
+  const ctx18 = {
+    seat: 2,
+    hand: hand18,
+    legal: ['♠A', '♠5'].map(c),
+    trick: [{ seat: 1, card: c('♠4') }],
+    trickNo: 1,
+    contract: high18,
+    playedCards: [],
+    discardedKitty: [],
+    voids: [{}, {}, {}, {}, {}],
+    points: [0, 0, 0, 0, 0],
+    allianceKittyPoints: 0,
+    experience: poisonedExperience,
+    players: Array(5).fill({ handCount: 6 }),
+    params: { ...defaultStrategy(), maxThinkTimeMs: 120 },
+  };
+  assert.equal(chooseCardToPlay(ctx18)?.id, '♠A', 'chooseCardToPlay must unconditionally reveal ♠A on 1st round of called suit under 18-bid');
+  assert.equal(chooseCardWithMCTS(ctx18)?.id, '♠A', 'chooseCardWithMCTS must unconditionally reveal ♠A on 1st round of called suit under 18-bid');
+
+  // Even when experience shares a fake hash on Trick 0 with called '2' suit, Nap must NOT waste called suit ♦ on Trick 0!
+  const twoCallContract: Contract = {
+    nap: 0,
+    deputy: -1,
+    solo: false,
+    suit: '♠',
+    num: 15,
+    call: c('♦2'),
+    revealedCall: false,
+  };
+  const trick0Hand = ['♠A', '♠J', '♣J', '♠9', '♦8', '♦3', '♥7', '♥4', '♣6', '♣5'].map(c);
+  const trick0Ctx = {
+    seat: 0,
+    hand: trick0Hand,
+    legal: trick0Hand,
+    trick: [],
+    trickNo: 0,
+    contract: twoCallContract,
+    playedCards: [],
+    discardedKitty: [],
+    voids: [{}, {}, {}, {}, {}],
+    points: [0, 0, 0, 0, 0],
+    allianceKittyPoints: 0,
+    experience: poisonedExperience,
+    players: Array(5).fill({ handCount: 10 }),
+    params: { ...defaultStrategy(), maxThinkTimeMs: 120 },
+  };
+  assert.notEqual(chooseCardToPlay(trick0Ctx)?.suit, '♦', 'Trick 0 Nap with ♦2 call must NOT be misdirected into ♦ lead by experience');
+});
+
+test('Seat-order Deputy called-card reveal: 2nd/3rd seat reveals on 1st round even on <17 bids; 4th/5th seat ducks 0-pt non-critical tricks', () => {
+  const bid14CallSpadeA: Contract = {
+    nap: 0,
+    deputy: 2,
+    solo: false,
+    suit: '♦',
+    num: 14,
+    call: c('♠A'),
+    revealedCall: false,
+  };
+  const handSpade = ['♠A', '♠4', '♥7', '♥5', '♣8', '♣5', '♦6', '♦4'].map(c);
+  const legalSpade = ['♠A', '♠4'].map(c);
+
+  // 2nd seat (trick.length === 1) on 14♦ with 0-pt ♠3 lead: must reveal ♠A unconditionally
+  const seat2Ctx = {
+    seat: 1,
+    hand: handSpade,
+    legal: legalSpade,
+    trick: [{ seat: 0, card: c('♠3') }],
+    trickNo: 1,
+    contract: { ...bid14CallSpadeA, deputy: 1 },
+    playedCards: [],
+    discardedKitty: [],
+    voids: [{}, {}, {}, {}, {}],
+    points: [0, 0, 0, 0, 0],
+    allianceKittyPoints: 0,
+    players: Array(5).fill({ handCount: 8 }),
+    params: { ...defaultStrategy(), maxThinkTimeMs: 120 },
+  };
+  assert.equal(shouldDeputyRevealCalledCard17Plus(seat2Ctx, legalSpade)?.id, '♠A');
+  assert.equal(chooseCardToPlay(seat2Ctx)?.id, '♠A');
+  assert.equal(
+    grandmasterChooseCard(1, handSpade, legalSpade, seat2Ctx.trick, 1, seat2Ctx.contract, [0, 0, 0, 0, 0], 0, [{}, {}, {}, {}, {}], null, new Set()),
+    legalSpade[0],
+  );
+  assert.equal(chooseCardWithMCTS(seat2Ctx)?.id, '♠A');
+
+  // 3rd seat (trick.length === 2) on 14♦ with 0-pt leads (♠3, ♠6): must reveal ♠A unconditionally
+  const seat3Trick: TrickEntry[] = [{ seat: 1, card: c('♠3') }, { seat: 2, card: c('♠6') }];
+  const seat3Ctx = {
+    ...seat2Ctx,
+    seat: 3,
+    trick: seat3Trick,
+    contract: { ...bid14CallSpadeA, deputy: 3 },
+  };
+  assert.equal(shouldDeputyRevealCalledCard17Plus(seat3Ctx, legalSpade)?.id, '♠A');
+  assert.equal(chooseCardToPlay(seat3Ctx)?.id, '♠A');
+  assert.equal(
+    grandmasterChooseCard(3, handSpade, legalSpade, seat3Trick, 1, seat3Ctx.contract, [0, 0, 0, 0, 0], 0, [{}, {}, {}, {}, {}], null, new Set(), undefined, true).id,
+    '♠A',
+  );
+
+  // 4th seat (trick.length === 3) & 5th seat (trick.length === 4) on 0-pt trick: allow ducking ("スルー") even on 18-bid!
+  const bid18CallClubJ: Contract = {
+    nap: 0,
+    deputy: 4,
+    solo: false,
+    suit: '♣',
+    num: 18,
+    call: c('♣J'),
+    revealedCall: false,
+  };
+  const handClubJ = ['♣J', '♣4', '♦7', '♦5', '♥6', '♥3', '♠8', '♠5'].map(c);
+  const legalClub = ['♣J', '♣4'].map(c);
+  const zeroPt4thTrick: TrickEntry[] = [
+    { seat: 1, card: c('♣3') },
+    { seat: 2, card: c('♣6') },
+    { seat: 3, card: c('♣7') },
+  ];
+  const fourthZeroCtx = {
+    seat: 4,
+    hand: handClubJ,
+    legal: legalClub,
+    trick: zeroPt4thTrick,
+    trickNo: 1,
+    contract: bid18CallClubJ,
+    playedCards: [],
+    discardedKitty: [],
+    voids: [{}, {}, {}, {}, {}],
+    points: [0, 0, 0, 0, 0],
+    allianceKittyPoints: 0,
+    players: Array(5).fill({ handCount: 8 }),
+    params: { ...defaultStrategy(), maxThinkTimeMs: 120 },
+  };
+  assert.equal(shouldDeputyRevealCalledCard17Plus(fourthZeroCtx, legalClub), null);
+  assert.ok(
+    evaluateSecretDeputyRevealCost({
+      contract: bid18CallClubJ,
+      trick: zeroPt4thTrick,
+      trickNo: 1,
+      trickPts: 0,
+      curWinPow: 5005,
+      allyWinning: false,
+      seatsBehind: [0],
+      voids: [{}, {}, {}, {}, {}],
+      unseenTrumps: 6,
+      points: [0, 0, 0, 0, 0],
+      seat: 4,
+    }) > 0,
+  );
+  assert.equal(chooseCardToPlay(fourthZeroCtx)?.id, '♣4');
+  assert.equal(
+    grandmasterChooseCard(4, handClubJ, legalClub, zeroPt4thTrick, 1, bid18CallClubJ, [0, 0, 0, 0, 0], 0, [{}, {}, {}, {}, {}], null, new Set()).id,
+    '♣4',
+  );
+
+  // 5th seat (trick.length === 4) on 0-pt trick: last_seat_free_point must NOT force revealing ♣J when ♣4 exists;
+  // whereas when a face card is in the trick (trickPts >= 1), ♣J must take!
+  const zeroPt5thTrick: TrickEntry[] = [
+    { seat: 0, card: c('♣3') },
+    { seat: 1, card: c('♣6') },
+    { seat: 2, card: c('♣7') },
+    { seat: 3, card: c('♣8') },
+  ];
+  const fifthZeroCtx = {
+    ...fourthZeroCtx,
+    trick: zeroPt5thTrick,
+    players: Array(5).fill({ handCount: 8 }),
+  };
+  assert.notEqual(decidePlayFromTrickAnalysis(fifthZeroCtx)?.card?.id, '♣J');
+  assert.equal(chooseCardToPlay(fifthZeroCtx)?.id, '♣4');
+  assert.equal(
+    grandmasterChooseCard(4, handClubJ, legalClub, zeroPt5thTrick, 1, bid18CallClubJ, [0, 0, 0, 0, 0], 0, [{}, {}, {}, {}, {}], null, new Set(), undefined, true).id,
+    '♣4',
+  );
+  const onePt5thTrick: TrickEntry[] = [
+    { seat: 0, card: c('♣K') },
+    { seat: 1, card: c('♣6') },
+    { seat: 2, card: c('♣7') },
+    { seat: 3, card: c('♣8') },
+  ];
+  assert.equal(shouldDeputyRevealCalledCard17Plus({ ...fifthZeroCtx, trick: onePt5thTrick }, legalClub)?.id, '♣J');
+});
+
+test('Early Alliance face-card aggression: active 10/J & guarded-Q leads and 2nd-seat 0-pt contest', () => {
+  const contract: Contract = {
+    nap: 0,
+    deputy: 2,
+    solo: false,
+    suit: '♠',
+    num: 14,
+    call: c('♠A'),
+    revealedCall: true,
+  };
+
+  // Early Color Alliance lead (Trick 2) holding single ♦10 (+ spots ♦5, ♥8, ♥4, ♣6, ♠4): leads ♦10 rather than passive ♥4
+  const allySingleTenHand = ['♦10', '♦5', '♣6', '♥8', '♥4', '♠4'].map(c);
+  assert.equal(
+    grandmasterChooseCard(1, allySingleTenHand, allySingleTenHand, [], 2, contract, [2, 1, 0, 0, 0], 0, [{}, {}, {}, {}, {}], null, new Set(['♦2', '♥2', '♣2'])).id,
+    '♦10',
+  );
+  assert.equal(
+    grandmasterChooseCard(1, allySingleTenHand, allySingleTenHand, [], 2, contract, [2, 1, 0, 0, 0], 0, [{}, {}, {}, {}, {}], null, new Set(['♦2', '♥2', '♣2']), undefined, true).id,
+    '♦10',
+  );
+
+  // Early 2nd-seat Alliance follow (Trick 1, teammate seat 1 led ♥5 = 0 pts) before Nap seat 0, holding [♥10, ♥4]: steps up with ♥10!
+  const stepUpTrick: TrickEntry[] = [{ seat: 1, card: c('♥5') }];
+  const stepUpHand = ['♥10', '♥4', '♦6', '♣7', '♠4', '♦8', '♣3', '♠5'].map(c);
+  const stepUpLegal = ['♥10', '♥4'].map(c);
+  const gmStep = grandmasterChooseCard(2, stepUpHand, stepUpLegal, stepUpTrick, 1, { ...contract, deputy: 3 }, [0, 0, 0, 0, 0], 0, [{}, {}, {}, {}, {}], null, new Set(['♥2']));
+  assert.equal(gmStep.id, '♥10', `2nd-seat Alliance on early 0-pt lead before Nap must step up with ♥10 (got ${gmStep.id})`);
+});
 

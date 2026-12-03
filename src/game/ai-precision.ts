@@ -928,6 +928,73 @@ export function evaluateColorOverruffRisk(params: {
   };
 }
 
+export interface NearCriticalEvaluation {
+  /** True when points already in trick strictly exceed Napoleon's remaining defense margin */
+  strictCritical: boolean;
+  /** True when losing this trick strictly defeats Napoleon OR trailing face drops can push Alliance over budget */
+  mustWinCritical: boolean;
+  allyPts: number;
+  allyMargin: number;
+  trailingRiskFaces: number;
+}
+
+/**
+ * Evaluates whether losing the current trick can defeat Napoleon directly OR barely
+ * via trailing players dropping face cards ("後続が全員絵札を出してちょうど負けるくらい").
+ */
+export function computeNearCriticalTrailingFaces(params: {
+  contract: Contract;
+  seat?: number;
+  points?: number[];
+  allianceKittyPoints?: number;
+  trickPts: number;
+  seatsBehindCount: number;
+  nonWinMustDonateFace?: boolean;
+  trickNo?: number;
+  unseenRemainingFaces?: number;
+}): NearCriticalEvaluation {
+  const {
+    contract,
+    seat = -1,
+    points,
+    allianceKittyPoints = 0,
+    trickPts,
+    seatsBehindCount,
+    nonWinMustDonateFace = false,
+    trickNo = 0,
+    unseenRemainingFaces,
+  } = params;
+
+  let allyPts = allianceKittyPoints;
+  if (Array.isArray(points) && points.length === 5) {
+    const effDep = !contract.solo
+      ? (contract.deputy >= 0 ? contract.deputy : (seat >= 0 && seat !== contract.nap ? seat : -1))
+      : -1;
+    for (let i = 0; i < 5; i++) {
+      if (i === contract.nap) continue;
+      if (effDep >= 0 && i === effDep) continue;
+      allyPts += points[i] || 0;
+    }
+  }
+  const allyMargin = 20 - contract.num - allyPts;
+  const myDuckFace = nonWinMustDonateFace ? 1 : 0;
+  const strictCritical = allyPts + trickPts > 20 - contract.num;
+  const activeThreat = trickPts >= 1 || myDuckFace >= 1 || allyPts >= 1 || contract.num >= 19 || trickNo >= 5;
+  const rawBehind = Math.max(0, seatsBehindCount);
+  const cappedBehind = unseenRemainingFaces !== undefined
+    ? Math.min(rawBehind, Math.max(0, unseenRemainingFaces))
+    : rawBehind;
+  const trailingRiskFaces = activeThreat ? cappedBehind : 0;
+  const mustWinCritical = strictCritical || (allyPts + trickPts + myDuckFace + trailingRiskFaces > 20 - contract.num);
+  return {
+    strictCritical,
+    mustWinCritical,
+    allyPts,
+    allyMargin,
+    trailingRiskFaces,
+  };
+}
+
 /**
  * Napoleon-Aware Secret Deputy Stealth Reveal Decision:
  * Determines the exact cost adjustment for playing the unrevealed call card:
@@ -944,9 +1011,65 @@ export function evaluateSecretDeputyRevealCost(params: {
   seatsBehind: number[];
   voids: Array<Record<string, boolean>>;
   unseenTrumps: number;
+  mustWinCritical?: boolean;
+  points?: number[];
+  allianceKittyPoints?: number;
+  seat?: number;
+  nonWinMustDonateFace?: boolean;
 }): number {
-  const { contract, trick, trickNo, trickPts, curWinPow, allyWinning, seatsBehind, voids, unseenTrumps } = params;
+  const {
+    contract,
+    trick,
+    trickNo,
+    trickPts,
+    curWinPow,
+    allyWinning,
+    seatsBehind,
+    voids,
+    unseenTrumps,
+    mustWinCritical,
+    points,
+    allianceKittyPoints = 0,
+    seat = -1,
+    nonWinMustDonateFace = false,
+  } = params;
   const highBid = contract.num >= 17;
+  const ledSuit = trick[0]?.card?.suit;
+  const callCard = contract.call;
+  const isCallSuitTrick = !!ledSuit && !!callCard && ledSuit === callCard.suit;
+  const isRoleOrFaceCall = !!callCard && (
+    IS_FACE[callCard.rank] ||
+    callCard.id === '♠A' ||
+    callCard.id === '♥Q' ||
+    (contract.suit !== 'NT' && callCard.rank === 'J' && (callCard.suit === contract.suit || isSameColorSuit(callCard.suit, contract.suit)))
+  );
+  const isTwoOrThreeAfterLead = trick.length === 1 || trick.length === 2;
+  const isFourOrFiveOnZeroPts = trick.length >= 3 && trickPts === 0;
+
+  let isCriticalNow = !!mustWinCritical;
+  if (!isCriticalNow) {
+    const nearCrit = computeNearCriticalTrailingFaces({
+      contract,
+      seat,
+      points,
+      allianceKittyPoints,
+      trickPts,
+      seatsBehindCount: seatsBehind.length,
+      nonWinMustDonateFace,
+      trickNo,
+    });
+    if (nearCrit.mustWinCritical) isCriticalNow = true;
+  }
+
+  // 4th/5th seat on called suit with 0 face cards in trick (and non-critical): allow ducking/passing ("全く絵札でなかったらスルーも")
+  if (isCallSuitTrick && isFourOrFiveOnZeroPts && !isCriticalNow) {
+    return 185;
+  }
+
+  // 2nd/3rd seat after lead when called suit is led: reveal called role/face card unconditionally (and any callCard on 17+)
+  if (isCallSuitTrick && isTwoOrThreeAfterLead && (highBid || isRoleOrFaceCall)) {
+    return -180;
+  }
 
   if (allyWinning) {
     if (highBid && seatsBehind.length > 0 && curWinPow < 9000) {
@@ -957,14 +1080,14 @@ export function evaluateSecretDeputyRevealCost(params: {
     return 320; // Never reveal to overtake Napoleon!
   }
 
-  // On 17-20 high bids when enemies are winning, Deputy MUST reveal/step in aggressively!
-  if (highBid) {
-    return -160;
+  // On 17-20 high bids OR any trick whose loss/trailing faces can defeat Napoleon (副官→ナポレオン included!),
+  // Deputy MUST reveal/step in immediately rather than gambling on Napoleon behind holding Mighty!
+  if (highBid || isCriticalNow) {
+    return -180;
   }
 
   const napSeat = contract.nap;
   const napBehind = seatsBehind.includes(napSeat);
-  const ledSuit = trick[0]?.card?.suit;
   const isNT = contract.suit === 'NT';
 
   if (napBehind) {
@@ -1333,8 +1456,129 @@ export function visibleDiscardedKitty(
 
 export interface AuctionConditioningInput {
   napSeat?: number;
-  bidHistory?: Array<{ seat?: number; player?: number; num?: number; suit?: string; action?: string }>;
+  bidHistory?: Array<{ seat?: number; player?: number; num?: number; suit?: string; action?: string; intent?: string; signal?: boolean }>;
   receivedSignals?: BidSignalInfo[];
+}
+
+export interface SeatRoleAppealInfo {
+  seat: number;
+  appealedSuits: BidSuit[];
+  explicitAppealCount: number;
+  impliedRoleIds: string[];
+  impliedSuitRoles: Partial<Record<BidSuit, number>>;
+  completedWithoutNT: boolean;
+  maxNum: number;
+}
+
+export interface AuctionRoleAppealSummary {
+  seatInfos: Record<number, SeatRoleAppealInfo>;
+  claimedRoleCards: Record<string, { seat: number; confidence: number }>;
+  totalOtherAppealedRoles: number;
+}
+
+/**
+ * Extracts per-seat role-card appeals (♣J / ♦J / ♥J / ♠J / ♠A via NT) and non-NT negative inference
+ * from the current round's chronological auction history.
+ */
+export function extractAuctionRoleAppeals(
+  bidHistory: any[],
+  mySeat = -1,
+  round?: number,
+): AuctionRoleAppealSummary {
+  const roundBids = (bidHistory || []).filter((b: any) => {
+    if (!b || (b.num || 0) < 13) return false;
+    if (round !== undefined && b.round !== undefined && b.round !== round) return false;
+    return true;
+  });
+  const approvedSeats = new Set<number>();
+  for (const b of bidHistory || []) {
+    if (!b) continue;
+    if (round !== undefined && b.round !== undefined && b.round !== round) continue;
+    if (b.action === 'approve' || b.suit === 'PASS') {
+      if (typeof b.seat === 'number') approvedSeats.add(b.seat);
+    }
+  }
+
+  const bySeat = new Map<number, any[]>();
+  for (const b of roundBids) {
+    const s = typeof b.seat === 'number' ? b.seat : (typeof b.player === 'number' ? b.player : -1);
+    if (s < 0 || s > 4) continue;
+    if (!bySeat.has(s)) bySeat.set(s, []);
+    bySeat.get(s)!.push(b);
+  }
+
+  const seatInfos: Record<number, SeatRoleAppealInfo> = {};
+  const claimedRoleCards: Record<string, { seat: number; confidence: number }> = {};
+
+  for (const [s, sBids] of bySeat.entries()) {
+    const appealedSuits: BidSuit[] = [];
+    const impliedRoleIds: string[] = [];
+    const impliedSuitRoles: Partial<Record<BidSuit, number>> = {};
+    let explicitAppealCount = 0;
+    let maxNum = 13;
+    for (const b of sBids) {
+      if ((b.num || 0) > maxNum) maxNum = b.num;
+      const bSuit = b.suit as BidSuit;
+      if (!bSuit || (!SUITS.includes(bSuit as Suit) && bSuit !== 'NT')) continue;
+      if (!appealedSuits.includes(bSuit)) appealedSuits.push(bSuit);
+      if (b.intent === 'ROLE_APPEAL' || b.action === 'ROLE_APPEAL' || b.signal) {
+        explicitAppealCount++;
+      }
+    }
+    const lastB = sBids[sBids.length - 1];
+    const lastWasAppeal = !!(lastB && (lastB.intent === 'ROLE_APPEAL' || lastB.action === 'ROLE_APPEAL'));
+    const hasMultiSuitSequence = appealedSuits.length >= 2 || explicitAppealCount >= 1;
+
+    for (const b of sBids) {
+      const bSuit = b.suit as BidSuit;
+      if (!bSuit || (!SUITS.includes(bSuit as Suit) && bSuit !== 'NT')) continue;
+      const roleId = bSuit === 'NT' ? '♠A' : `${bSuit}J`;
+      const isExplicitStep = b.intent === 'ROLE_APPEAL' || b.action === 'ROLE_APPEAL';
+      let conf = 0.42;
+      if (isExplicitStep) {
+        conf = 0.94;
+      } else if (hasMultiSuitSequence) {
+        conf = bSuit === 'NT' ? 0.90 : (b.signal ? 0.88 : 0.80);
+      } else if (b.intent === 'S4' || b.intent === 'POWER_JUMP') {
+        conf = 0.84;
+      } else if (b.intent === 'OPEN' || b.intent === 'STEP' || b.intent === 'S2' || b.intent === 'S1' || b.intent === 'S3') {
+        conf = 0.56;
+      }
+      impliedSuitRoles[bSuit] = Math.max(impliedSuitRoles[bSuit] || 0, conf);
+      if (conf >= 0.70 && !impliedRoleIds.includes(roleId)) {
+        impliedRoleIds.push(roleId);
+      }
+      if (s !== mySeat && conf >= 0.70) {
+        const prev = claimedRoleCards[roleId];
+        if (!prev || conf > prev.confidence) {
+          claimedRoleCards[roleId] = { seat: s, confidence: conf };
+        }
+      }
+    }
+
+    const appealedNT = appealedSuits.includes('NT');
+    const completedWithoutNT =
+      !appealedNT &&
+      !lastWasAppeal &&
+      appealedSuits.length >= 1 &&
+      (explicitAppealCount >= 1 || approvedSeats.has(s) || maxNum <= 14);
+
+    seatInfos[s] = {
+      seat: s,
+      appealedSuits,
+      explicitAppealCount,
+      impliedRoleIds,
+      impliedSuitRoles,
+      completedWithoutNT,
+      maxNum,
+    };
+  }
+
+  let totalOtherAppealedRoles = 0;
+  for (const k of Object.keys(claimedRoleCards)) {
+    if (claimedRoleCards[k].confidence >= 0.70) totalOtherAppealedRoles++;
+  }
+  return { seatInfos, claimedRoleCards, totalOtherAppealedRoles };
 }
 
 /**
@@ -1369,6 +1613,7 @@ export function dealAuctionConditionedFourHands(
     if (s < 0 || s > 4 || s === napSeat) return -1;
     return (s - napSeat + 5) % 5 - 1; // 0..3
   };
+  const roleAppeals = extractAuctionRoleAppeals(conditioning?.bidHistory || [], napSeat);
 
   // Ingest bidHistory if available
   for (const b of conditioning?.bidHistory || []) {
@@ -1379,21 +1624,40 @@ export function dealAuctionConditionedFourHands(
       hasAnySignal = true;
       activeSlots.add(slot);
       const strength = Math.max(1, (b.num || 13) - 12);
+      const isAppealStep = b.intent === 'ROLE_APPEAL' || b.action === 'ROLE_APPEAL' || !!b.signal;
       if (b.suit === 'NT') {
-        initCardBias('♠A')[slot] *= 1.55 + strength * 0.12;
+        initCardBias('♠A')[slot] *= isAppealStep ? 2.45 : (1.55 + strength * 0.12);
         for (const s of SUITS) initCardBias(`${s}A`)[slot] *= 1.35;
       } else if (SUITS.includes(b.suit as Suit)) {
         const bsSuit = b.suit as Suit;
         const sc = sameColorSuitOf(bsSuit) as Suit;
-        suitLog[slot][bsSuit] += 0.55 + strength * 0.18;
-        suitLog[slot][sc] += 0.14;
-        initCardBias(`${bsSuit}J`)[slot] *= 1.85 + strength * 0.15;
-        initCardBias(`${sc}J`)[slot] *= 1.45 + strength * 0.1;
-        initCardBias(`${bsSuit}A`)[slot] *= 1.55;
-        initCardBias('♠A')[slot] *= 1.25;
+        if (isAppealStep) {
+          suitLog[slot][bsSuit] += 0.22;
+          initCardBias(`${bsSuit}J`)[slot] *= 2.85;
+          initCardBias(`${bsSuit}A`)[slot] *= 1.15;
+        } else {
+          suitLog[slot][bsSuit] += 0.55 + strength * 0.18;
+          suitLog[slot][sc] += 0.14;
+          initCardBias(`${bsSuit}J`)[slot] *= 1.85 + strength * 0.15;
+          initCardBias(`${sc}J`)[slot] *= 1.45 + strength * 0.1;
+          initCardBias(`${bsSuit}A`)[slot] *= 1.55;
+          initCardBias('♠A')[slot] *= 1.25;
+        }
       }
     } else if (b.action === 'approve' || b.suit === 'PASS') {
       passiveSlots.add(slot);
+    }
+  }
+
+  for (let slot = 0; slot < 4; slot++) {
+    const realSeat = (napSeat + 1 + slot) % 5;
+    const sInfo = roleAppeals.seatInfos[realSeat];
+    if (!sInfo) continue;
+    for (const rId of sInfo.impliedRoleIds) {
+      initCardBias(rId)[slot] *= rId === '♠A' ? 1.30 : 1.45;
+    }
+    if (sInfo.completedWithoutNT) {
+      initCardBias('♠A')[slot] *= 0.52;
     }
   }
 

@@ -27,12 +27,31 @@ import {
 } from './firebase.ts';
 import {
   applyGuestComOutcome,
-  DEFAULT_GUEST_COM_STATS,
+  MAX_PAST_GAMES,
   mergePastGames,
   normalizeRoomCode,
   parseRoomCodeFromLocation,
   type GuestComStats,
 } from './utils/profileHelpers.ts';
+import {
+  computeUnuploadedPastGames,
+  enqueuePendingOutcome,
+  enqueuePendingPastGame,
+  loadDurableGuestComStats,
+  loadDurablePastGames,
+  loadDurablePendingOutcomes,
+  loadDurablePendingPastGames,
+  loadLocalGuestComStatsSync,
+  loadLocalPastGamesSync,
+  removePendingOutcome,
+  removePendingPastGame,
+  saveDurableGuestComStats,
+  saveDurablePastGames,
+  saveDurablePendingOutcomes,
+  saveDurablePendingPastGames,
+  type PendingOutcomeRecord,
+  type PendingPastGameRecord,
+} from './utils/durableStorage.ts';
 import { apiUrl, wsUrl } from './utils/network.ts';
 import {
   registerPlayerForNotifications,
@@ -54,9 +73,7 @@ import { NapPlanLabView } from './components/NapPlanLabView.tsx';
 import { PastGamesView } from './components/PastGamesView.tsx';
 import { ProfileView } from './components/ProfileView.tsx';
 
-const PAST_GAMES_KEY = 'nap_past_games_v1';
 const GUEST_ID_KEY = 'nap_guest_id';
-const GUEST_COM_STATS_KEY = 'nap_guest_com_stats_v1';
 const ACTIVE_MATCH_KEY = 'nap_active_online_match_v1';
 const CLIENT_ID_KEY = 'nap_client_id_v1';
 const ACTIVE_MATCH_TTL_MS = 6 * 60 * 60 * 1000;
@@ -127,34 +144,7 @@ function getOrCreateGuestId(): string {
   }
 }
 
-function loadPastGames(): PastGameRecord[] {
-  try {
-    const raw = localStorage.getItem(PAST_GAMES_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.slice(0, 20) : [];
-  } catch {
-    return [];
-  }
-}
 
-function loadGuestComStats(): GuestComStats {
-  try {
-    const raw = localStorage.getItem(GUEST_COM_STATS_KEY);
-    if (!raw) return DEFAULT_GUEST_COM_STATS;
-    const parsed = JSON.parse(raw);
-    const comRating = Number(parsed?.comRating);
-    const comGames = Number(parsed?.comGames);
-    const comWins = Number(parsed?.comWins);
-    return {
-      comRating: Number.isFinite(comRating) ? Math.max(100, Math.min(5000, Math.round(comRating * 10) / 10)) : 1000,
-      comGames: Number.isFinite(comGames) ? Math.max(0, Math.trunc(comGames)) : 0,
-      comWins: Number.isFinite(comWins) ? Math.max(0, Math.trunc(comWins)) : 0,
-    };
-  } catch {
-    return DEFAULT_GUEST_COM_STATS;
-  }
-}
 
 function initialScreen(): ScreenId {
   try {
@@ -188,9 +178,14 @@ export default function App() {
   const [clientId] = useState<string>(() => getOrCreateClientId());
   const clientIdRef = useRef<string>(clientId);
   clientIdRef.current = clientId;
-  const [guestComStats, setGuestComStats] = useState<GuestComStats>(() => loadGuestComStats());
+  const [guestComStats, setGuestComStats] = useState<GuestComStats>(() => loadLocalGuestComStatsSync());
   const [aiWeights, setAiWeights] = useState<StrategyParams>(() => normalizeBotStrategy(loadLocalLearnedWeights()));
-  const [pastGames, setPastGames] = useState<PastGameRecord[]>(() => loadPastGames());
+  const [pastGames, setPastGames] = useState<PastGameRecord[]>(() => loadLocalPastGamesSync());
+  const pastGamesRef = useRef<PastGameRecord[]>(pastGames);
+  pastGamesRef.current = pastGames;
+  const pendingPastGamesRef = useRef<PendingPastGameRecord[]>([]);
+  const pendingOutcomesRef = useRef<PendingOutcomeRecord[]>([]);
+  const flushingSyncRef = useRef(false);
   const [logs, setLogs] = useState<GameLogItem[]>([]);
   const [muted, setMuted] = useState<boolean>(() => soundFX.isMuted());
   const [rulesOpen, setRulesOpen] = useState(false);
@@ -258,22 +253,125 @@ export default function App() {
     document.body.dataset.state = screen === 'game' ? 'playing' : 'title';
   }, [screen]);
 
-  // Global navigator.onLine tracking
+  const flushPendingSync = useCallback(async (uid: string, initialProfile?: UserProfile | null) => {
+    if (!uid || flushingSyncRef.current) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    flushingSyncRef.current = true;
+    try {
+      let pendingGames = pendingPastGamesRef.current.length > 0
+        ? pendingPastGamesRef.current
+        : await loadDurablePendingPastGames();
+      for (const item of pendingGames.filter(p => p.uid === uid)) {
+        try {
+          await savePastGameToFirestore(uid, item.rec);
+          pendingGames = removePendingPastGame(pendingGames, uid, item.id);
+          pendingPastGamesRef.current = pendingGames;
+          await saveDurablePendingPastGames(pendingGames);
+        } catch {
+          break;
+        }
+      }
+
+      let pendingOutcomes = pendingOutcomesRef.current.length > 0
+        ? pendingOutcomesRef.current
+        : await loadDurablePendingOutcomes();
+      let workingProfile = initialProfile ?? profileRef.current;
+      for (const item of pendingOutcomes.filter(p => p.uid === uid)) {
+        if (!workingProfile) break;
+        try {
+          const updated = await recordMatchOutcomeToFirestore(uid, workingProfile, {
+            mode: item.mode,
+            placement: item.placement,
+            delta: item.delta,
+          });
+          workingProfile = updated;
+          setProfile(updated);
+          pendingOutcomes = removePendingOutcome(pendingOutcomes, uid, item.matchId);
+          pendingOutcomesRef.current = pendingOutcomes;
+          await saveDurablePendingOutcomes(pendingOutcomes);
+          const ws = wsRef.current;
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            try {
+              ws.send(
+                JSON.stringify({
+                  type: 'sync-profile',
+                  uid: updated.internalUserId,
+                  name: updated.id,
+                  rating: updated.rating,
+                }),
+              );
+            } catch {}
+          }
+        } catch {
+          break;
+        }
+      }
+    } finally {
+      flushingSyncRef.current = false;
+    }
+  }, []);
+
+  // Hydrate durable IndexedDB stats & match history on mount
+  useEffect(() => {
+    let cancelled = false;
+    void Promise.all([
+      loadDurablePastGames(),
+      loadDurableGuestComStats(),
+      loadDurablePendingPastGames(),
+      loadDurablePendingOutcomes(),
+    ]).then(([durableGames, durableStats, pendingGames, pendingOutcomes]) => {
+      if (cancelled) return;
+      pendingPastGamesRef.current = pendingGames;
+      pendingOutcomesRef.current = pendingOutcomes;
+      if (durableGames.length > 0) {
+        setPastGames(prev => {
+          const merged = mergePastGames(durableGames, prev, MAX_PAST_GAMES);
+          pastGamesRef.current = merged;
+          void saveDurablePastGames(merged);
+          return merged;
+        });
+      }
+      setGuestComStats(prev => (durableStats.comGames > prev.comGames ? durableStats : prev));
+      const curProf = profileRef.current;
+      if (curProf?.internalUserId) {
+        void flushPendingSync(curProf.internalUserId, curProf);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [flushPendingSync]);
+
+  // Global navigator.onLine & visibility sync + cloud retry flush
   useEffect(() => {
     const syncOnline = () => {
       const onlineNow = typeof navigator !== 'undefined' ? navigator.onLine !== false : true;
       setIsOnline(onlineNow);
       if (onlineNow) {
         reconnectWsRef.current?.();
+        const curProf = profileRef.current;
+        if (curProf?.internalUserId) {
+          void flushPendingSync(curProf.internalUserId, curProf);
+        }
+      }
+    };
+    const handleVisibilitySync = () => {
+      if (document.visibilityState === 'visible') {
+        const curProf = profileRef.current;
+        if (curProf?.internalUserId) {
+          void flushPendingSync(curProf.internalUserId, curProf);
+        }
       }
     };
     window.addEventListener('online', syncOnline);
     window.addEventListener('offline', syncOnline);
+    document.addEventListener('visibilitychange', handleVisibilitySync);
     return () => {
       window.removeEventListener('online', syncOnline);
       window.removeEventListener('offline', syncOnline);
+      document.removeEventListener('visibilitychange', handleVisibilitySync);
     };
-  }, []);
+  }, [flushPendingSync]);
 
   // Firebase Auth state subscription + cloud profile & past games sync
   useEffect(() => {
@@ -308,16 +406,35 @@ export default function App() {
             if (!cancelled && settings) setNotificationSettings(settings);
           })
           .catch(() => {});
+
+        await flushPendingSync(user.uid, loaded);
+
         try {
-          const cloudGames = await fetchUserPastGames(user.uid);
-          if (!cancelled && cloudGames.length > 0) {
-            setPastGames(prev => {
-              const merged = mergePastGames(cloudGames, prev, 20);
-              try {
-                localStorage.setItem(PAST_GAMES_KEY, JSON.stringify(merged));
-              } catch {}
-              return merged;
-            });
+          const [cloudGames, durableLocal] = await Promise.all([
+            fetchUserPastGames(user.uid),
+            loadDurablePastGames(),
+          ]);
+          if (cancelled) return;
+          const localCombined = mergePastGames(durableLocal, pastGamesRef.current, MAX_PAST_GAMES);
+          const merged = mergePastGames(cloudGames, localCombined, MAX_PAST_GAMES);
+          pastGamesRef.current = merged;
+          setPastGames(merged);
+          await saveDurablePastGames(merged);
+
+          const toBackfill = computeUnuploadedPastGames(merged, cloudGames, user.uid);
+          for (const rec of toBackfill) {
+            try {
+              await savePastGameToFirestore(user.uid, rec);
+            } catch {
+              pendingPastGamesRef.current = enqueuePendingPastGame(pendingPastGamesRef.current, {
+                id: rec.id,
+                uid: user.uid,
+                rec: { ...rec, ownerUid: rec.ownerUid || user.uid },
+                createdAt: Date.now(),
+              });
+              await saveDurablePendingPastGames(pendingPastGamesRef.current);
+              break;
+            }
           }
         } catch {}
       } catch {
@@ -332,7 +449,7 @@ export default function App() {
       cancelled = true;
       unsub();
     };
-  }, [showToast]);
+  }, [flushPendingSync, showToast]);
 
   // Load AI top weights on mount & blend with locally learned COM weights
   useEffect(() => {
@@ -957,58 +1074,94 @@ export default function App() {
   }, []);
 
   const handleSavePastGame = useCallback((rec: PastGameRecord) => {
+    const currentProfile = profileRef.current;
+    const uid = currentProfile?.internalUserId || '';
+    const enrichedRec: PastGameRecord = uid ? { ...rec, ownerUid: rec.ownerUid || uid } : rec;
+
     setPastGames(prev => {
-      const next = mergePastGames([rec], prev, 20);
-      try {
-        localStorage.setItem(PAST_GAMES_KEY, JSON.stringify(next));
-      } catch {}
+      const next = mergePastGames([enrichedRec], prev, MAX_PAST_GAMES);
+      pastGamesRef.current = next;
+      void saveDurablePastGames(next);
       return next;
     });
 
-    const currentProfile = profileRef.current;
-    if (currentProfile?.internalUserId) {
-      void savePastGameToFirestore(currentProfile.internalUserId, rec).catch(() => {});
-      if (rec.mode === 'com' || rec.mode === 'ranked') {
-        void recordMatchOutcomeToFirestore(currentProfile.internalUserId, currentProfile, {
-          mode: rec.mode,
-          placement: rec.myPlacement,
-          delta: rec.ratingDelta,
-        })
-          .then(updated => {
-            setProfile(updated);
-            const ws = wsRef.current;
-            if (ws && ws.readyState === WebSocket.OPEN) {
-              try {
-                ws.send(
-                  JSON.stringify({
-                    type: 'sync-profile',
-                    uid: updated.internalUserId,
-                    name: updated.id,
-                    rating: updated.rating,
-                  }),
-                );
-              } catch {}
-            }
-          })
-          .catch(() => {});
+    if (uid) {
+      pendingPastGamesRef.current = enqueuePendingPastGame(pendingPastGamesRef.current, {
+        id: enrichedRec.id,
+        uid,
+        rec: enrichedRec,
+        createdAt: Date.now(),
+      });
+      void saveDurablePendingPastGames(pendingPastGamesRef.current);
+
+      if (enrichedRec.mode === 'com' || enrichedRec.mode === 'ranked') {
+        pendingOutcomesRef.current = enqueuePendingOutcome(pendingOutcomesRef.current, {
+          matchId: enrichedRec.id,
+          uid,
+          mode: enrichedRec.mode,
+          placement: enrichedRec.myPlacement,
+          delta: enrichedRec.ratingDelta,
+          createdAt: Date.now(),
+        });
+        void saveDurablePendingOutcomes(pendingOutcomesRef.current);
       }
-    } else if (rec.mode === 'com') {
+
+      void flushPendingSync(uid, currentProfile);
+    } else if (enrichedRec.mode === 'com') {
       setGuestComStats(prev => {
         const next = applyGuestComOutcome(prev, {
-          placement: rec.myPlacement,
-          delta: rec.ratingDelta,
+          placement: enrichedRec.myPlacement,
+          delta: enrichedRec.ratingDelta,
         });
-        try {
-          localStorage.setItem(GUEST_COM_STATS_KEY, JSON.stringify(next));
-        } catch {}
+        void saveDurableGuestComStats(next);
         return next;
       });
     }
 
-    if (rec.mode === 'com' && rec.id.startsWith('com-abandon-')) {
-      showToast(`COM戦を途中退出しました（COMレート ${rec.ratingDelta}R）`);
+    if (enrichedRec.mode === 'com' && enrichedRec.id.startsWith('com-abandon-')) {
+      showToast(`COM戦を途中退出しました（COMレート ${enrichedRec.ratingDelta}R）`);
     }
-  }, [showToast]);
+  }, [flushPendingSync, showToast]);
+
+  const handleImportPastGames = useCallback((imported: PastGameRecord[]) => {
+    if (!imported.length) return;
+    const currentProfile = profileRef.current;
+    const uid = currentProfile?.internalUserId || '';
+    const existingIds = new Set(pastGamesRef.current.map(g => g.id));
+    const tagged = uid
+      ? imported.map(g => (g.ownerUid ? g : { ...g, ownerUid: uid }))
+      : imported;
+    const addedCount = tagged.filter(g => !existingIds.has(g.id)).length;
+
+    setPastGames(prev => {
+      const next = mergePastGames(tagged, prev, MAX_PAST_GAMES);
+      pastGamesRef.current = next;
+      void saveDurablePastGames(next);
+      return next;
+    });
+
+    if (uid) {
+      for (const rec of tagged) {
+        if (!existingIds.has(rec.id)) {
+          pendingPastGamesRef.current = enqueuePendingPastGame(pendingPastGamesRef.current, {
+            id: rec.id,
+            uid,
+            rec,
+            createdAt: Date.now(),
+          });
+        }
+      }
+      void saveDurablePendingPastGames(pendingPastGamesRef.current).then(() => {
+        void flushPendingSync(uid, currentProfile);
+      });
+    }
+
+    showToast(
+      addedCount > 0
+        ? `戦績データを ${addedCount} 件読み込みました`
+        : `戦績データを ${tagged.length} 件同期しました`,
+    );
+  }, [flushPendingSync, showToast]);
 
   const handleResumeActiveMatch = () => {
     if (!resumableMatch) return;
@@ -1205,7 +1358,11 @@ export default function App() {
       )}
 
       {screen === 'past-games' && (
-        <PastGamesView games={pastGames} onBack={() => setScreen('hub')} />
+        <PastGamesView
+          games={pastGames}
+          onBack={() => setScreen('hub')}
+          onImportGames={handleImportPastGames}
+        />
       )}
 
       {screen === 'profile' && (

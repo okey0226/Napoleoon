@@ -6,7 +6,7 @@ import type { TrickEntry } from './constants.ts';
 import { normalizeBotStrategy } from './ai-self-learn.ts';
 import { evaluateOnlinePlayMultiShard, isOnlineSoloForced } from './online-bot-ai.ts';
 import type { RoundTrickLog } from './stats.ts';
-import { chooseDeputyCall } from './ai-tactics.ts';
+import { chooseDeputyCall, chooseDiscard } from './ai-tactics.ts';
 import {
   createMatchState,
   applyGreenRedraw,
@@ -39,12 +39,13 @@ test('normalizeBotStrategy restores degraded persisted weights to full search & 
   };
 
   const normalized = normalizeBotStrategy(degraded);
-  assert.ok(normalized.mctsSimulations >= base.mctsSimulations);
-  assert.ok(normalized.maxThinkTimeMs >= base.maxThinkTimeMs);
-  assert.ok(normalized.bidTimeBudgetMs >= base.bidTimeBudgetMs);
-  assert.ok(normalized.bidMaxSamples >= base.bidMaxSamples);
+  assert.ok(normalized.mctsSimulations >= 480);
+  assert.ok((normalized.mctsNodeBudget ?? 0) >= 60000);
+  assert.ok(normalized.maxThinkTimeMs >= 3200);
+  assert.ok(normalized.bidTimeBudgetMs >= 1400);
+  assert.ok(normalized.bidMaxSamples >= 180);
   assert.ok((normalized.endgameTrickThreshold ?? 0) >= 5);
-  assert.ok((normalized.endgameMaxCombinations ?? 0) >= 100000);
+  assert.ok((normalized.endgameMaxCombinations ?? 0) >= 250000);
   assert.equal(normalized.deputyRoleThreshold1, base.deputyRoleThreshold1);
   assert.equal(normalized.napRoleThreshold1, base.napRoleThreshold1);
   assert.ok((normalized.bayesDecay ?? 0) >= 0.95);
@@ -205,3 +206,123 @@ test('chooseDeputyCall avoids ♥Q yoromeki on 13-16 bids when missing 正J/裏J
   assert.ok(call14Dia.id === '♠A' || call14Dia.id === '♦J', `14♦ missing ♠A & ♦J must call ♠A or ♦J (got ${call14Dia.id})`);
 });
 
+test('maxed 6-shard friend-match search and deep discard/call rolloutBudgetMs produce legal high-precision choices', async () => {
+  const hand12 = ['♠A', '♠J', '♣J', '♠K', '♠Q', '♠8', '♠4', '♥A', '♥3', '♦K', '♦4', '♣5'].map(cardById);
+  const drop = chooseDiscard(hand12, '♠', { num: 16, params: defaultStrategy(), rolloutBudgetMs: 360 });
+  assert.equal(drop.length, 2);
+  for (const core of ['♠A', '♠J', '♣J', '♥A']) {
+    assert.ok(!drop.some(c => c.id === core), `Deep discard must never drop ${core}`);
+  }
+  const keep10 = hand12.filter(c => !drop.some(d => d.id === c.id));
+  const call = chooseDeputyCall(keep10, drop, '♠', 3, 16, defaultStrategy(), null, [], { seat: 0, rolloutBudgetMs: 320 });
+  assert.ok(call && !keep10.some(c => c.id === call.id) && !drop.some(d => d.id === call.id));
+
+  // Endgame 6-shard convergence check (Trick 7, 15 cards left -> exact enumerator finishes fast across all 6 shards)
+  const playHand = ['♠J', '♠A', '♥3'].map(cardById);
+  const played = [
+    '♣3','♣4','♣5','♣6','♣7','♣8','♣9','♣10','♣Q','♣K','♣A','♣J',
+    '♦3','♦5','♦6','♦7','♦8','♦9','♦10','♦J','♦Q','♦K','♦A','♦2',
+    '♥4','♥5','♥6','♥7','♥8','♥9','♥10','♥J','♥Q','♠2','♠3','♠4','♠5',
+  ].map(cardById);
+  const chosen = await evaluateOnlinePlayMultiShard(
+    {
+      hand: playHand,
+      legal: playHand,
+      trick: [],
+      trickNo: 7,
+      contract: { nap: 0, suit: '♠', num: 15, call: cardById('♠K'), solo: false, deputy: 2, revealedCall: true },
+      playedCards: played,
+      discardedKitty: ['♣2', '♦4'].map(cardById),
+      voids: [{}, {}, {}, {}, {}],
+      bidHistory: [],
+      seat: 0,
+      deputy: 2,
+      openKitty: [],
+      isMySideNap: true,
+      isCurrentNapWinning: false,
+      isRevealed: true,
+      isNapLeading: true,
+      lastSeat: false,
+      params: defaultStrategy(),
+      call: cardById('♠K'),
+      points: [14, 0, 0, 0, 0],
+      allianceKittyPoints: 0,
+      currentNapPoints: 14,
+      players: [{ handCount: 3 }, { handCount: 3 }, { handCount: 3 }, { handCount: 3 }, { handCount: 3 }],
+      round: 1,
+      matchScores: [0, 0, 0, 0, 0],
+    },
+    { shards: 6, perShardMs: 750, maxTotalMs: 4800, yieldBetweenShards: true },
+  );
+  assert.ok(chosen && playHand.some(c => c.id === chosen.id));
+});
+
+test('online friend-match bot enforces 17+ 1st-round called-suit reveal and near-critical Deputy intervention', async () => {
+  // 1) 18-bid 1st round of called suit (♠A called): Deputy reveals ♠A immediately even with unseen ♥Q
+  const depHand18 = ['♠A', '♠5', '♣8', '♦4', '♥7', '♣4'].map(cardById);
+  const reveal18 = await evaluateOnlinePlayMultiShard(
+    {
+      hand: depHand18,
+      legal: ['♠A', '♠5'].map(cardById),
+      trick: [{ seat: 1, card: cardById('♠4') }],
+      trickNo: 1,
+      contract: { nap: 0, suit: '♠', num: 18, call: cardById('♠A'), solo: false, deputy: -1, revealedCall: false },
+      playedCards: [],
+      discardedKitty: [],
+      voids: [{}, {}, {}, {}, {}],
+      bidHistory: [],
+      seat: 2,
+      deputy: 2,
+      openKitty: [],
+      isMySideNap: true,
+      isCurrentNapWinning: false,
+      isRevealed: false,
+      isNapLeading: false,
+      lastSeat: false,
+      params: defaultStrategy(),
+      call: cardById('♠A'),
+      points: [0, 0, 0, 0, 0],
+      allianceKittyPoints: 0,
+      currentNapPoints: 0,
+      players: Array(5).fill({ handCount: 6 }),
+      round: 1,
+      matchScores: [0, 0, 0, 0, 0],
+    },
+    { shards: 2, perShardMs: 120, maxTotalMs: 400, yieldBetweenShards: true },
+  );
+  assert.equal(reveal18?.id, '♠A', `Online bot must reveal called ♠A on 1st round of ♠ under 18-bid (got ${reveal18?.id})`);
+
+  // 2) Near-critical trailing-face defeat (副官→ナポレオン): Bid 15, allyPts=3, trickPts=1, 2 trailing seats -> ♠J
+  const depNearHand = ['♠J', '♠7', '♣4', '♥5'].map(cardById);
+  const stopNear = await evaluateOnlinePlayMultiShard(
+    {
+      hand: depNearHand,
+      legal: depNearHand,
+      trick: [{ seat: 1, card: cardById('♦K') }, { seat: 4, card: cardById('♦6') }],
+      trickNo: 4,
+      contract: { nap: 0, suit: '♠', num: 15, call: cardById('♠J'), solo: false, deputy: -1, revealedCall: false },
+      playedCards: ['♠2', '♦2', '♣2', '♥2'].map(cardById),
+      discardedKitty: [],
+      voids: [{}, {}, { '♦': true }, {}, {}],
+      bidHistory: [],
+      seat: 2,
+      deputy: 2,
+      openKitty: [],
+      isMySideNap: true,
+      isCurrentNapWinning: false,
+      isRevealed: false,
+      isNapLeading: false,
+      lastSeat: false,
+      params: defaultStrategy(),
+      call: cardById('♠J'),
+      points: [4, 2, 0, 1, 0],
+      allianceKittyPoints: 0,
+      currentNapPoints: 4,
+      players: Array(5).fill({ handCount: 4 }),
+      round: 1,
+      matchScores: [0, 0, 0, 0, 0],
+    },
+    { shards: 2, perShardMs: 120, maxTotalMs: 400, yieldBetweenShards: true },
+  );
+  assert.equal(stopNear?.id, '♠J', `Online bot Deputy on near-critical trick must step in solidly with ♠J (got ${stopNear?.id})`);
+});

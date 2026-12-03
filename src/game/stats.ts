@@ -336,8 +336,8 @@ export function buildMatchTrendData(games: PastGameRecord[]): MatchTrendDatum[] 
   let runningRatingDelta = 0;
   return ordered.map((g, idx) => {
     const m = computeMatchStats(g);
-    const delta = Number(g.ratingDelta) || 0;
-    runningRatingDelta += delta;
+    const delta = Math.round((Number(g.ratingDelta) || 0) * 10) / 10;
+    runningRatingDelta = Math.round((runningRatingDelta + delta) * 10) / 10;
     return {
       index: idx + 1,
       label: `#${idx + 1}`,
@@ -471,7 +471,7 @@ export function computeAggregateStats(games: PastGameRecord[]): AggregateGamesSt
     topTwoRate: toPct(topTwoCount, totalMatches),
     avoidLastCount,
     avoidLastRate: toPct(avoidLastCount, totalMatches),
-    totalRatingDelta,
+    totalRatingDelta: Math.round(totalRatingDelta * 10) / 10,
     avgMatchScore: toFixed1(finalScoreSum, totalMatches),
     totalRounds,
     overallRoundWins,

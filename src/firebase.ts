@@ -31,6 +31,7 @@ import {
   sanitizeDorm,
   sanitizePastGameForFirestore,
   computeNextProfileStats,
+  MAX_PAST_GAMES,
 } from './utils/profileHelpers.ts';
 
 export enum OperationType {
@@ -275,8 +276,25 @@ export async function recordMatchOutcomeToFirestore(
   const lbRef = doc(db, 'leaderboard', uid);
 
   try {
+    if (outcome.mode === 'ranked') {
+      const lbInitSnap = await getDoc(lbRef);
+      if (!lbInitSnap.exists()) {
+        await setDoc(lbRef, {
+          uid,
+          displayName: current.id,
+          photoURL: String(current.photoURL || '').slice(0, 512),
+          dorm: String(current.dorm || '').slice(0, 24),
+          rating: 1000,
+          games: 0,
+          wins: 0,
+          isPublic: true,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
     return await runTransaction(db, async tx => {
       const userSnap = await tx.get(userRef);
+      const lbSnap = outcome.mode === 'ranked' ? await tx.get(lbRef) : null;
       const baseProfile = userSnap.exists()
         ? mapUserDocToProfile(uid, userSnap.data() as Record<string, any>)
         : current;
@@ -290,7 +308,7 @@ export async function recordMatchOutcomeToFirestore(
         comWins: next.comWins,
         updatedAt: serverTimestamp(),
       });
-      if (outcome.mode === 'ranked') {
+      if (outcome.mode === 'ranked' && lbSnap?.exists()) {
         tx.update(lbRef, {
           rating: next.rating,
           games: next.games,
@@ -308,8 +326,13 @@ export async function recordMatchOutcomeToFirestore(
 export async function savePastGameToFirestore(uid: string, rec: PastGameRecord): Promise<void> {
   const payload = sanitizePastGameForFirestore(uid, rec);
   const path = `users/${uid}/pastGames/${payload.id}`;
+  const docRef = doc(db, 'users', uid, 'pastGames', payload.id);
   try {
-    await setDoc(doc(db, 'users', uid, 'pastGames', payload.id), {
+    // /users/{uid}/pastGames has `allow update: if false;` in firestore.rules,
+    // so skip if already persisted instead of failing with PERMISSION_DENIED on retry.
+    const existing = await getDoc(docRef);
+    if (existing.exists()) return;
+    await setDoc(docRef, {
       ...payload,
       createdAt: serverTimestamp(),
     });
@@ -321,7 +344,7 @@ export async function savePastGameToFirestore(uid: string, rec: PastGameRecord):
 export async function fetchUserPastGames(uid: string): Promise<PastGameRecord[]> {
   const path = `users/${uid}/pastGames`;
   try {
-    const q = query(collection(db, 'users', uid, 'pastGames'), where('uid', '==', uid), limit(30));
+    const q = query(collection(db, 'users', uid, 'pastGames'), where('uid', '==', uid), limit(MAX_PAST_GAMES));
     const snap = await getDocs(q);
     const items: PastGameRecord[] = [];
     snap.forEach(d => {
@@ -336,9 +359,10 @@ export async function fetchUserPastGames(uid: string): Promise<PastGameRecord[]>
         myPlacement: Number(data.myPlacement) || 1,
         ratingDelta: Number(data.ratingDelta) || 0,
         rounds: Array.isArray(data.rounds) ? data.rounds : [],
+        ownerUid: uid,
       });
     });
-    return items.sort((a, b) => b.endedAt - a.endedAt).slice(0, 20);
+    return items.sort((a, b) => b.endedAt - a.endedAt);
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }

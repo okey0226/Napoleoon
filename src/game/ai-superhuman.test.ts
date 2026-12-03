@@ -3001,8 +3001,9 @@ test('COM Audit Regression: Kitty secrecy, blunder thresholds, 17+ reveal safety
   }, kq14Hand);
   assert.ok(kq14Pruned.some(c => c.id === '♦K') && !kq14Pruned.some(c => c.id === '♦Q'), `14NT K+Q+7 calling ♦A must keep ♦K and prune ♦Q (got ${kq14Pruned.map(c => c.id)})`);
 
-  // 3) 17+ Deputy called-card reveal safety:
-  //    Non-master ♦K MUST reveal on Napoleon's ♦ lead or with points, but NOT jump blindly into unseen ♦A on 0-pt Alliance lead in 2nd seat!
+  // 3) 17+ Deputy called-card reveal mandate & Round-2+ safety:
+  //    On the 1st round of the called suit, a high-bid (17-20) Deputy MUST reveal unconditionally!
+  //    On Round 2+ of that suit, hold back if risky behind (unseen higher card, enemy void + trumps, or unseen Same-2).
   const kCallContract: Contract = {
     nap: 0,
     deputy: 2,
@@ -3024,16 +3025,23 @@ test('COM Audit Regression: Kitty secrecy, blunder thresholds, 17+ reveal safety
     discardedKitty: [],
     voids: [{}, {}, {}, {}, {}],
   };
-  assert.equal(shouldDeputyRevealCalledCard17Plus(alliance0PtLeadCtx, cards(['♦K', '♦5'])), null, '2nd-seat Deputy holding ♦K+♦5 must NOT jump ♦K into unseen ♦A on 0-pt Alliance lead');
+  assert.equal(shouldDeputyRevealCalledCard17Plus(alliance0PtLeadCtx, cards(['♦K', '♦5']))?.id, '♦K', '1st round of ♦ on 18-bid: Deputy MUST reveal ♦K unconditionally even on Alliance lead');
   const nap0PtLeadUnseenAceCtx = {
     ...alliance0PtLeadCtx,
     trick: [{ seat: 0, card: cardById('♦4') }],
   };
-  assert.equal(shouldDeputyRevealCalledCard17Plus(nap0PtLeadUnseenAceCtx, cards(['♦K', '♦5'])), null, 'On 18-bid 0-pt trick with ♦A unseen and enemies behind, Deputy must PASS ♦K instead of risking turn loss to ♦A');
+  assert.equal(shouldDeputyRevealCalledCard17Plus(nap0PtLeadUnseenAceCtx, cards(['♦K', '♦5']))?.id, '♦K', '1st round of ♦ on 18-bid: Deputy MUST reveal ♦K unconditionally on Nap lead');
   assert.equal(
     grandmasterChooseCard(2, kDepHand, cards(['♦K', '♦5']), nap0PtLeadUnseenAceCtx.trick, 1, kCallContract, [0, 0, 0, 0, 0], 0, [{}, {}, {}, {}, {}], null, new Set()).id,
-    '♦5',
-    'grandmasterChooseCard must also pass ♦K when ♦A is unseen behind on 0-pt trick',
+    '♦K',
+    'grandmasterChooseCard must reveal ♦K unconditionally on 1st round of ♦ under 18-bid',
+  );
+  // On Round 2+ of ♦ (other ♦ already played, ♦A still unseen) -> hold back ♦K against unseen ♦A behind!
+  const round2PlayedDia = cards(['♦6', '♦7', '♦8', '♦9', '♦10']);
+  assert.equal(
+    shouldDeputyRevealCalledCard17Plus({ ...nap0PtLeadUnseenAceCtx, trickNo: 2, playedCards: round2PlayedDia }, cards(['♦K', '♦5'])),
+    null,
+    'Round 2+ of ♦ on 18-bid 0-pt trick with ♦A unseen and enemies behind: Deputy should hold back ♦K',
   );
   assert.equal(
     shouldDeputyRevealCalledCard17Plus({ ...nap0PtLeadUnseenAceCtx, playedCards: [cardById('♦A')] }, cards(['♦K', '♦5']))?.id,
@@ -3045,7 +3053,7 @@ test('COM Audit Regression: Kitty secrecy, blunder thresholds, 17+ reveal safety
     '♦K',
     'When ♦A is confirmed with Napoleon in openKitty, Deputy MUST reveal ♦K immediately',
   );
-  // Enemy already beat Nap with ♦A -> called spot ♦5 must NOT be thrown into a losing enemy trick!
+  // Round 2+ and enemy already beat Nap with ♦A -> called spot ♦5 must NOT be thrown into a losing enemy trick!
   const spotCallContract: Contract = { ...kCallContract, call: cardById('♦5') };
   assert.equal(
     shouldDeputyRevealCalledCard17Plus(
@@ -3054,18 +3062,18 @@ test('COM Audit Regression: Kitty secrecy, blunder thresholds, 17+ reveal safety
         hand: cards(['♦9', '♦5', '♠8', '♥6']),
         legal: cards(['♦9', '♦5']),
         trick: [{ seat: 0, card: cardById('♦6') }, { seat: 1, card: cardById('♦A') }],
-        trickNo: 1,
+        trickNo: 2,
         contract: spotCallContract,
-        playedCards: [],
+        playedCards: cards(['♦2']),
         discardedKitty: [],
         voids: [{}, {}, {}, {}, {}],
       },
       cards(['♦9', '♦5']),
     ),
     null,
-    'When enemy already holds winning ♦A over Nap lead, Deputy holding ♦5+♦9 must NOT reveal ♦5 into losing trick',
+    'On Round 2+ when enemy already holds winning ♦A over Nap lead, Deputy holding ♦5+♦9 must NOT reveal ♦5 into losing trick',
   );
-  // 0-pt enemy probe on Trick 2 with ♦2 unseen & enemies behind -> hold back ♦A; same for confirmed void enemy behind!
+  // 1st round 18NT enemy probe -> MUST reveal ♦A unconditionally!
   const aceCallContract: Contract = { ...kCallContract, suit: 'NT', call: cardById('♦A') };
   const nt0PtProbePlay = chooseCardToPlay({
     seat: 2,
@@ -3081,7 +3089,8 @@ test('COM Audit Regression: Kitty secrecy, blunder thresholds, 17+ reveal safety
     allianceKittyPoints: 0,
     params: { ...defaultStrategy(), enableEndgameSearch: false },
   });
-  assert.equal(nt0PtProbePlay?.id, '♦5', `18NT 0-pt enemy probe with ♦2 unseen behind must hold back ♦A and play ♦5 (got ${nt0PtProbePlay?.id})`);
+  assert.equal(nt0PtProbePlay?.id, '♦A', `18NT 1st round of ♦ MUST reveal ♦A unconditionally (got ${nt0PtProbePlay?.id})`);
+  // Round 2+ of ♦ with confirmed void enemy + trumps remaining -> hold back ♦A
   assert.equal(
     shouldDeputyRevealCalledCard17Plus(
       {
@@ -3098,7 +3107,7 @@ test('COM Audit Regression: Kitty secrecy, blunder thresholds, 17+ reveal safety
       cards(['♦A', '♦5']),
     ),
     null,
-    'On 18♥ Color contract, Deputy holding ♦A+♦5 must pass ♦A when enemy seat 3 behind is known void in ♦ with trumps remaining',
+    'On 18♥ Round 2+ of ♦, Deputy holding ♦A+♦5 must pass ♦A when enemy seat 3 behind is known void in ♦ with trumps remaining',
   );
 
   // 4) Color Napoleon Trick 0 calling ♠J unrevealed with ♠A + ♠9 + ♣J -> chooseCardToPlay picks spot ♠9 (not ♣J or ♠A)
@@ -3844,6 +3853,125 @@ test('6. Late-game Deputy ♠A escape onto winning ally to avoid future ♥Q sni
     allianceKittyPoints: 0,
   });
   assert.equal(allTakeBustEval.allowCandidate, false, 'Must NOT overtake with ♠A when doing so risks 20-pt All-Take bust');
+});
+
+test('7. Color Napoleon Early Lead Discipline: avoids weak side-suit spot leads (♣4/♥4) when safe trumps or strong side honors exist', () => {
+  const contract: Contract = {
+    nap: 0,
+    deputy: 2,
+    solo: false,
+    suit: '♠',
+    num: 14,
+    call: cardById('♥A'),
+    revealedCall: false,
+  };
+
+  // (a) 3 medium trumps [♠K, ♠9, ♠5] (!napTrumpHuntPhase) + ♦A + weak side spot suits [♥7, ♥4, ♣6, ♣3, ♦5, ♠2]
+  //     Must pull trump (♠K/♠9/♠5) or cash ♦A — NEVER open weak ♥4/♣3!
+  const medTrumpHand = cards(['♠K', '♠9', '♠5', '♠2', '♦A', '♦5', '♥7', '♥4', '♣6', '♣3']);
+  const gmMedTrump = grandmasterChooseCard(
+    0, medTrumpHand, medTrumpHand, [], 1, contract, [2, 0, 0, 0, 0], 0, [{}, {}, {}, {}, {}], null, new Set(['♣2', '♦2', '♥2']),
+  );
+  const frMedTrump = grandmasterChooseCard(
+    0, medTrumpHand, medTrumpHand, [], 1, contract, [2, 0, 0, 0, 0], 0, [{}, {}, {}, {}, {}], null, new Set(['♣2', '♦2', '♥2']),
+    undefined, true,
+  );
+  assert.ok(
+    gmMedTrump.suit === '♠' || gmMedTrump.id === '♦A',
+    `grandmaster Color Nap must NOT lead weak side spot with 3 trumps + ♦A (got ${gmMedTrump.id})`,
+  );
+  assert.ok(
+    frMedTrump.suit === '♠' || frMedTrump.id === '♦A',
+    `fastRollout Color Nap must NOT lead weak side spot with 3 trumps + ♦A (got ${frMedTrump.id})`,
+  );
+
+  // (b) Cross-ruff posture (2 trumps [♠8, ♠6] + ♦ void + strong side ♥K-Q-J-5 + weak ♣6-4)
+  //     Must lead strong ♥K (sequence honor), NEVER weak ♣4/♣6!
+  const crossRuffStrongSideHand = cards(['♠8', '♠6', '♥K', '♥Q', '♥J', '♥5', '♣6', '♣4']);
+  const gmCross = grandmasterChooseCard(
+    0, crossRuffStrongSideHand, crossRuffStrongSideHand, [], 2, contract, [2, 1, 0, 0, 0], 0, [{ '♦': true }, {}, {}, {}, {}], null, new Set(['♣2', '♥2', '♦2']),
+  );
+  const frCross = grandmasterChooseCard(
+    0, crossRuffStrongSideHand, crossRuffStrongSideHand, [], 2, contract, [2, 1, 0, 0, 0], 0, [{ '♦': true }, {}, {}, {}, {}], null, new Set(['♣2', '♥2', '♦2']),
+    undefined, true,
+  );
+  const mctsCross = chooseCardWithMCTS({
+    seat: 0,
+    hand: crossRuffStrongSideHand,
+    legal: crossRuffStrongSideHand,
+    trick: [],
+    trickNo: 2,
+    contract,
+    playedCards: cards(['♣2', '♥2', '♦2', '♠3', '♠4', '♦A', '♦K', '♦Q', '♦J', '♦10']),
+    discardedKitty: [],
+    voids: [{ '♦': true }, {}, {}, {}, {}],
+    points: [2, 1, 0, 0, 0],
+    allianceKittyPoints: 0,
+    params: { ...defaultStrategy(), maxThinkTimeMs: 250 },
+  });
+  assert.ok(['♥K', '♥Q', '♥J'].includes(gmCross.id), `grandmaster Color Nap must open ♥K-Q-J rather than weak ♣4/♣6 (got ${gmCross.id})`);
+  assert.ok(['♥K', '♥Q', '♥J'].includes(frCross.id), `fastRollout Color Nap must open ♥K-Q-J rather than weak ♣4/♣6 (got ${frCross.id})`);
+  assert.ok(['♥K', '♥Q', '♥J', '♠8', '♠6'].includes(mctsCross?.id ?? ''), `MCTS Color Nap must NOT open weak ♣4/♣6 (got ${mctsCross?.id})`);
+});
+
+test('8. Active Alliance 10/J/Q Lead & Early Contest/Feed: beats passive opposite-color spots and activates on Tricks 0..4', () => {
+  const contract: Contract = {
+    nap: 0,
+    deputy: 2,
+    solo: false,
+    suit: '♠',
+    num: 14,
+    call: cardById('♠A'),
+    revealedCall: true,
+  };
+
+  // (a) Color Alliance lead on Trick 2 holding touching ♦Q-♦J + ♣10 vs opposite-color ♥4 doubleton + ♠4 trump:
+  //     Must actively lead ♦Q/♦J/♣10 rather than passive ♥4!
+  const allyLeadHand = cards(['♦Q', '♦J', '♦5', '♣10', '♣6', '♥8', '♥4', '♠4']);
+  const gmAllyLead = grandmasterChooseCard(
+    1, allyLeadHand, allyLeadHand, [], 2, contract, [2, 1, 0, 0, 0], 0, [{}, {}, {}, {}, {}], null, new Set(['♦2', '♣2', '♥2']),
+  );
+  const frAllyLead = grandmasterChooseCard(
+    1, allyLeadHand, allyLeadHand, [], 2, contract, [2, 1, 0, 0, 0], 0, [{}, {}, {}, {}, {}], null, new Set(['♦2', '♣2', '♥2']),
+    undefined, true,
+  );
+  const mctsAllyLead = chooseCardWithMCTS({
+    seat: 1,
+    hand: allyLeadHand,
+    legal: allyLeadHand,
+    trick: [],
+    trickNo: 2,
+    contract,
+    playedCards: cards(['♦2', '♣2', '♥2', '♠2', '♦A', '♦K', '♣A', '♣K', '♥A', '♥K']),
+    discardedKitty: [],
+    voids: [{}, {}, {}, {}, {}],
+    points: [2, 1, 0, 0, 0],
+    allianceKittyPoints: 0,
+    params: { ...defaultStrategy(), maxThinkTimeMs: 250 },
+  });
+  assert.ok(['♦Q', '♦J', '♣10'].includes(gmAllyLead.id), `grandmaster Alliance must lead 10/J/Q over passive ♥4 (got ${gmAllyLead.id})`);
+  assert.ok(['♦Q', '♦J', '♣10'].includes(frAllyLead.id), `fastRollout Alliance must lead 10/J/Q over passive ♥4 (got ${frAllyLead.id})`);
+  assert.ok(['♦Q', '♦J', '♣10'].includes(mctsAllyLead?.id ?? ''), `MCTS Alliance must lead 10/J/Q over passive ♥4 (got ${mctsAllyLead?.id})`);
+
+  // (b) Color Alliance holding non-touching multi-suit pressure faces (♦Q, ♣10) + spots [♦5, ♥8, ♥4, ♣6, ♠4] on Trick 2:
+  //     Still leads ♦Q or ♣10 instead of ♥4!
+  const multiFaceHand = cards(['♦Q', '♦5', '♣10', '♣6', '♥8', '♥4', '♠4']);
+  const gmMulti = grandmasterChooseCard(
+    1, multiFaceHand, multiFaceHand, [], 2, contract, [2, 1, 0, 0, 0], 0, [{}, {}, {}, {}, {}], null, new Set(['♦2', '♣2', '♥2']),
+  );
+  assert.ok(['♦Q', '♣10'].includes(gmMulti.id), `Alliance with >=2 non-master 10/J/Q must lead face pressure ♦Q/♣10 over ♥4 (got ${gmMulti.id})`);
+
+  // (c) Trick 0 early Alliance follow before Napoleon (seat 1 led ♦6, seat 2 ♦3, seat 3 holds ♦10/♦4 before Nap seat 0):
+  //     Even on Trick 0, steps up with ♦10 to put a point on the table and force Napoleon!
+  const trick0BeforeNap: TrickEntry[] = [
+    { seat: 1, card: cardById('♦6') },
+    { seat: 2, card: cardById('♦3') },
+  ];
+  const trick0Hand = cards(['♦J', '♦10', '♦4', '♣5', '♥6', '♥4', '♠4', '♣7', '♥8', '♠5']);
+  const trick0StepUp = grandmasterChooseCard(
+    3, trick0Hand, cards(['♦J', '♦10', '♦4']), trick0BeforeNap, 0, contract, [0, 0, 0, 0, 0], 0, [{}, {}, {}, {}, {}], null, new Set(),
+  );
+  assert.ok(trick0StepUp.id === '♦10' || trick0StepUp.id === '♦J', `Trick 0 Alliance before Nap must contest with ♦10/♦J (got ${trick0StepUp.id})`);
 });
 
 

@@ -1,6 +1,8 @@
-import { useMemo, useState } from 'react';
-import { ArrowLeft, ChevronDown, ChevronUp, Download, History, Sparkles } from 'lucide-react';
+import { useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { ArrowLeft, ChevronDown, ChevronUp, Download, History, Sparkles, Upload } from 'lucide-react';
 import type { PastGameRecord, RoleKey } from '../types/app.ts';
+import { parseImportedPastGamesJson } from '../utils/durableStorage.ts';
+import { MAX_DETAILED_PAST_GAMES, MAX_PAST_GAMES } from '../utils/profileHelpers.ts';
 import {
   MODE_LABELS,
   ROLE_LABELS,
@@ -26,6 +28,7 @@ import salonBackdrop from '../assets/images/title_salon_backdrop_1795258754146.j
 interface PastGamesViewProps {
   games: PastGameRecord[];
   onBack: () => void;
+  onImportGames?: (games: PastGameRecord[]) => void;
 }
 
 type ModeFilter = 'all' | 'ranked' | 'friend' | 'com';
@@ -49,11 +52,13 @@ function formatRate(rate: number | null): string {
 
 function formatSigned(val: number | null, suffix = ''): string {
   if (val === null) return '—';
-  const sign = val > 0 ? '+' : '';
-  return `${sign}${val}${suffix}`;
+  const rounded = Math.round(val * 10) / 10;
+  const display = Object.is(rounded, -0) ? 0 : rounded;
+  const sign = display > 0 ? '+' : '';
+  return `${sign}${display}${suffix}`;
 }
 
-export function PastGamesView({ games, onBack }: PastGamesViewProps) {
+export function PastGamesView({ games, onBack, onImportGames }: PastGamesViewProps) {
   const [modeFilter, setModeFilter] = useState<ModeFilter>('all');
   const [trendMetric, setTrendMetric] = useState<TrendMetricMode>('rating');
   const [bgFailed, setBgFailed] = useState(false);
@@ -63,6 +68,8 @@ export function PastGamesView({ games, onBack }: PastGamesViewProps) {
   const [analyses, setAnalyses] = useState<Record<string, GameAnalysisReport>>(() => loadCachedAnalyses());
   const [analyzingIds, setAnalyzingIds] = useState<Record<string, boolean>>({});
   const [analysisErrors, setAnalysisErrors] = useState<Record<string, string | null>>({});
+  const [importError, setImportError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const modeCounts = useMemo(() => {
     const counts: Record<ModeFilter, number> = { all: games.length, ranked: 0, friend: 0, com: 0 };
@@ -81,8 +88,11 @@ export function PastGamesView({ games, onBack }: PastGamesViewProps) {
 
   const aggregate = useMemo(() => computeAggregateStats(filteredGames), [filteredGames]);
   const trendData = useMemo(() => buildMatchTrendData(filteredGames), [filteredGames]);
-  const matchStatsList = useMemo(
-    () => filteredGames.map(game => ({ game, stats: computeMatchStats(game) })),
+  const detailedMatchList = useMemo(
+    () =>
+      filteredGames
+        .slice(0, MAX_DETAILED_PAST_GAMES)
+        .map(game => ({ game, stats: computeMatchStats(game) })),
     [filteredGames],
   );
 
@@ -133,6 +143,24 @@ export function PastGamesView({ games, onBack }: PastGamesViewProps) {
     URL.revokeObjectURL(url);
   };
 
+  const handleImportFileChange = async (ev: ChangeEvent<HTMLInputElement>) => {
+    const file = ev.target.files?.[0];
+    ev.target.value = '';
+    if (!file || !onImportGames) return;
+    setImportError(null);
+    try {
+      const text = await file.text();
+      const parsed = parseImportedPastGamesJson(text);
+      if (parsed.error || parsed.games.length === 0) {
+        setImportError(parsed.error || '読み込める対局履歴が見つかりませんでした。');
+        return;
+      }
+      onImportGames(parsed.games);
+    } catch {
+      setImportError('JSONファイルの読み込みに失敗しました。');
+    }
+  };
+
   const nap = aggregate.napoleonAnalysis;
 
   return (
@@ -169,20 +197,50 @@ export function PastGamesView({ games, onBack }: PastGamesViewProps) {
             ロビーへ戻る
           </button>
 
-          {games.length > 0 && (
-            <button
-              type="button"
-              onClick={handleExport}
-              className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#e1bc70]/30 bg-[#0d2720]/90 hover:border-[#e1bc70]/60 text-xs font-bold text-[#f4d78e] whitespace-nowrap transition-colors"
-            >
-              <Download className="w-3.5 h-3.5" />
-              JSON書き出し
-            </button>
-          )}
+          <div className="flex items-center gap-2">
+            {onImportGames && (
+              <>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".json,application/json"
+                  onChange={handleImportFileChange}
+                  aria-label="JSONバックアップを読み込む"
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-white/20 bg-[#0d2720]/90 hover:border-[#e1bc70]/50 text-xs font-bold text-[#d2e0d9] hover:text-[#f4d78e] whitespace-nowrap transition-colors"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  JSON読み込み
+                </button>
+              </>
+            )}
+            {games.length > 0 && (
+              <button
+                type="button"
+                onClick={handleExport}
+                className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#e1bc70]/30 bg-[#0d2720]/90 hover:border-[#e1bc70]/60 text-xs font-bold text-[#f4d78e] whitespace-nowrap transition-colors"
+              >
+                <Download className="w-3.5 h-3.5" />
+                JSON書き出し
+              </button>
+            )}
+          </div>
         </div>
       </header>
 
       <main className="px-4 sm:px-8 py-7 max-w-5xl mx-auto">
+        {importError && (
+          <div
+            role="alert"
+            className="mb-4 px-4 py-2.5 rounded-xl border border-[#ff8b7b]/40 bg-[#3a1612]/90 text-xs font-semibold text-[#ffb4a8]"
+          >
+            {importError}
+          </div>
+        )}
         <div className="flex flex-wrap items-end justify-between gap-4 mb-6">
           <h1 className="font-display text-3xl sm:text-4xl font-bold text-white">
             戦績・対局履歴
@@ -397,11 +455,19 @@ export function PastGamesView({ games, onBack }: PastGamesViewProps) {
               </div>
             </section>
 
-            {/* Individual Match History */}
+            {/* Individual Match History (Latest 3 Matches Detailed) */}
             <div className="space-y-3">
-              <h2 className="text-sm font-bold text-[#d5e3dc]">対局ログ（{matchStatsList.length}件）</h2>
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <h2 className="text-sm font-bold text-[#d5e3dc]">
+                  直近の対局詳細（最新{detailedMatchList.length}件
+                  {filteredGames.length > detailedMatchList.length ? ` / 通算${filteredGames.length}件中` : ''}）
+                </h2>
+                <span className="text-[11px] text-[#8fa59a]">
+                  各局詳細は直近{MAX_DETAILED_PAST_GAMES}戦分 · 順位分布や平均順位は最大{MAX_PAST_GAMES.toLocaleString()}件を評価
+                </span>
+              </div>
 
-              {matchStatsList.map(({ game: g, stats }) => {
+              {detailedMatchList.map(({ game: g, stats }) => {
                 const isExpanded = !!expandedIds[g.id];
                 const playedRoles = ROLE_ORDER.filter(rk => stats.roles[rk].games > 0);
                 const report = analyses[g.id] ?? null;
@@ -419,7 +485,7 @@ export function PastGamesView({ games, onBack }: PastGamesViewProps) {
                             g.ratingDelta >= 0 ? 'text-[#83e3b4]' : 'text-[#ff9e82]'
                           }`}
                         >
-                          {g.ratingDelta >= 0 ? `+${g.ratingDelta}` : g.ratingDelta} R
+                          {formatSigned(g.ratingDelta, ' R')}
                         </span>
                         <span aria-hidden="true" className="text-[#5e776a]">·</span>
                         <span className="font-mono-num text-xs text-[#9eb2a7]">

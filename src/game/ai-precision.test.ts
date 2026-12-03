@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import type { Card, Contract, Suit, TrickEntry } from './constants.ts';
+import type { BidSuit, Card, Contract, Suit, TrickEntry } from './constants.ts';
 import {
   computeAllFourFollowProb,
   isMasterVulnerableToSameTwo,
@@ -22,9 +22,10 @@ import {
   grandmasterChooseCard,
   verifyBidWithGrandmasterRollout,
 } from './ai-superhuman.ts';
-import { defaultStrategy, FACE } from './constants.ts';
-import { analyzeHandForBid } from './bid-strategy.ts';
-import { computeProperBid, decideNextBid, determineRole, chooseCardToPlay, chooseDiscard } from './ai-tactics.ts';
+import { defaultStrategy, FACE, SUITS, RANKS } from './constants.ts';
+import { analyzeHandForBid, computeOptimalBidStrategy } from './bid-strategy.ts';
+import { computeProperBid, decideNextBid, determineRole, chooseCardToPlay, chooseDiscard, canSendS1, canSendS3 } from './ai-tactics.ts';
+import { createMatchState, dealRound, enterPrepOrAuction, applyAuctionAction } from './engine.ts';
 
 function c(id: string): Card {
   return { suit: id[0] as Suit, rank: id.slice(1) as any, id };
@@ -685,6 +686,203 @@ test('9e. Keiteki 18/19 sweep-kitty alignment: 1-face kitty sweep bids 19 & disc
   assert.equal(disc18Faces, 2, `On an 18 sweep contract with 2 off-suit faces, should discard both faces cleanly, got ${disc18.map(x => x.id).join(',')}`);
 });
 
+// ============================================================================
+// 10. Auction Accuracy, Same-Color Pile-On Prevention & Signal Discipline
+// ============================================================================
 
+test('10a. Red openKitty does not inflate weak hands into NAP or allow 3+ seats to pile onto ♥/♦', () => {
+  const params = { ...defaultStrategy(), disableBidRollout: true, bidTimeBudgetMs: 0 } as any;
+  const redKitty = ['♥K', '♥Q'].map(c);
 
+  const weakHand = ['♥9', '♥6', '♦7', '♦4', '♣K', '♣8', '♣3', '♠9', '♠6', '♠2'].map(c);
+  const weakRole = determineRole(weakHand, params, redKitty);
+  assert.notEqual(weakRole.role, 'NAP', `Weak red hand boosted only by openKitty must not become NAP (got ${weakRole.role}, nScore=${weakRole.nScore.toFixed(1)})`);
 
+  // Already 2 seats staked red (Seat 0: 13♦, Seat 1: 13♥ S2) -> weak/mediocre red seats 2, 3, 4 must PASS
+  const thirdRedMediocre = ['♥J', '♥8', '♥4', '♦9', '♦5', '♣Q', '♣7', '♣2', '♠10', '♠4'].map(c);
+  const thirdRole = determineRole(thirdRedMediocre, params, redKitty);
+  const history = [
+    { seat: 0, round: 1, num: 13, suit: '♦' },
+    { seat: 1, round: 1, num: 13, suit: '♥' },
+  ];
+  const dec: any = decideNextBid(
+    thirdRedMediocre,
+    { num: 13, suit: '♥', player: 1 },
+    thirdRole,
+    params,
+    [],
+    { bidHistory: history, mySeat: 2, openKitty: redKitty, round: 1, minBid: 13 },
+  );
+  assert.equal(dec.type, 'PASS', `Third weak/mediocre seat must NOT pile onto ♥/♦ after 2 red bidders, got ${dec.num}${dec.suit} (${dec.intent}: ${dec.reason})`);
+});
+
+test('10b. Opener protects partner S2 at 13 without weak 13NT hijack, and opposite-color rival never sends S4 to competitor', () => {
+  const params = { ...defaultStrategy(), disableBidRollout: true, bidTimeBudgetMs: 0 } as any;
+
+  // Case A: Seat 0 opened 13♣, partner Seat 1 replied 13♠ (S2). Seat 0 with marginal 13 hand must not hijack with weak 13NT or over-push to 14♣.
+  const openerHand = ['♣A', '♣K', '♣9', '♣5', '♣3', '♠9', '♠4', '♦Q', '♥8', '♥4'].map(c);
+  const openerRole = determineRole(openerHand, params, []);
+  const decA: any = decideNextBid(
+    openerHand,
+    { num: 13, suit: '♠', player: 1 },
+    openerRole,
+    params,
+    [],
+    {
+      bidHistory: [
+        { seat: 0, round: 1, num: 13, suit: '♣' },
+        { seat: 1, round: 1, num: 13, suit: '♠' },
+      ],
+      mySeat: 0,
+      openKitty: [],
+      round: 1,
+      minBid: 13,
+    },
+  );
+  if (decA.type === 'BID') {
+    assert.notEqual(decA.suit, 'NT', `Opener must not hijack partner 13♠ (S2) with weak 13NT`);
+    assert.ok(!(decA.num === 14 && (decA.properBid ?? 0) < 14), `Must not push partner 13♠ to 14 on sub-14 hand`);
+  }
+
+  // Case B: Seat 4 opened 13♥, rival Seat 0 overcalled 13♠. Seat 4 holds ♠A but cannot beat 13♠ with ♥ -> must PASS, never send S4 13NT to support Seat 0's 13♠.
+  const rivalOpenerHand = ['♠A', '♠6', '♥K', '♥Q', '♥8', '♥4', '♣K', '♣7', '♦9', '♦3'].map(c);
+  const rivalRole = determineRole(rivalOpenerHand, params, []);
+  const decB: any = decideNextBid(
+    rivalOpenerHand,
+    { num: 13, suit: '♠', player: 0 },
+    rivalRole,
+    params,
+    [],
+    {
+      bidHistory: [
+        { seat: 4, round: 1, num: 13, suit: '♥' },
+        { seat: 0, round: 1, num: 13, suit: '♠' },
+      ],
+      mySeat: 4,
+      openKitty: [],
+      round: 1,
+      minBid: 13,
+    },
+  );
+  assert.notEqual(decB.intent, 'S4', `Prior ♥ opener must NOT emit S4 support signal for competing ♠ bidder`);
+  assert.equal(decB.type, 'PASS', `Prior ♥ opener without 14♥ overcall strength should PASS vs competing 13♠, got ${decB.num}${decB.suit} (${decB.intent})`);
+});
+
+test('10c. Signal & defense anti-inflation: S3/S1/S4 reject thin hands, and trump-without-stoppers / NT-without-Mighty are penalized', () => {
+  const params = { ...defaultStrategy(), disableBidRollout: true, bidTimeBudgetMs: 0 } as any;
+
+  // Bare off-suit red Aces without ♣/♠J must fail canSendS3 for highSuit='♠'
+  const offSuitAceHand = ['♥A', '♦A', '♥K', '♥7', '♦8', '♦5', '♠8', '♠4', '♥4', '♦3'].map(c);
+  assert.equal(canSendS3(offSuitAceHand, params, '♠'), false, 'Off-suit red Aces with 0 clubs/Jacks must not trigger S3 for ♠');
+
+  // Bare ♦J + three 2s/low cards without Aces/K/Q must not S1 14♥ over 13♥
+  const bareJackS1Hand = ['♦J', '♥6', '♥4', '♥2', '♣7', '♣2', '♦9', '♦5', '♠8', '♠3'].map(c);
+  assert.equal(canSendS1(bareJackS1Hand, '♥', params), true);
+  const bareRole = determineRole(bareJackS1Hand, params, []);
+  const s1Dec: any = decideNextBid(
+    bareJackS1Hand,
+    { num: 13, suit: '♥', player: 0 },
+    bareRole,
+    params,
+    [],
+    { bidHistory: [{ seat: 0, round: 1, num: 13, suit: '♥' }], mySeat: 2, openKitty: [], round: 1, minBid: 13 },
+  );
+  assert.equal(s1Dec.type, 'PASS', `Bare ♦J without Aces/K/Q must PASS over 13♥ instead of pushing S1 to 14♥, got ${s1Dec.num}${s1Dec.suit}`);
+
+  // Bare ♠A with zero side Aces must not send S4 13NT over 13♥
+  const bareMightyHand = ['♠A', '♠5', '♠3', '♣K', '♣8', '♣4', '♦9', '♦6', '♥7', '♥2'].map(c);
+  const mightyRole = determineRole(bareMightyHand, params, []);
+  const s4Dec: any = decideNextBid(
+    bareMightyHand,
+    { num: 13, suit: '♥', player: 0 },
+    mightyRole,
+    params,
+    [],
+    { bidHistory: [{ seat: 0, round: 1, num: 13, suit: '♥' }], mySeat: 1, openKitty: [], round: 1, minBid: 13 },
+  );
+  assert.notEqual(s4Dec.intent, 'S4', `Bare ♠A without side Aces must not send S4 13NT`);
+
+  // Defense checks: NO_SIDE_STOPPERS in Color and NT_NO_MIGHTY in NT keep weak stoppers from overbidding
+  const noStopperSpade = ['♠K', '♠10', '♠6', '♠5', '♥K', '♥Q', '♣J', '♣4', '♦8', '♦3'].map(c);
+  const colorAnal = analyzeHandForBid(noStopperSpade, '♠', { params, sampleCount: 0 });
+  assert.ok(colorAnal.defensive.losses.some((l: any) => l.type === 'NO_SIDE_STOPPERS'), 'Color hand missing ♠A & all side Aces must flag NO_SIDE_STOPPERS');
+
+  const noMightyNT = ['♥A', '♥K', '♣A', '♣Q', '♦K', '♦Q', '♦9', '♠K', '♠J', '♠4'].map(c);
+  const ntAnal = analyzeHandForBid(noMightyNT, 'NT', { params, sampleCount: 0 });
+  assert.ok(ntAnal.defensive.losses.some((l: any) => l.type === 'NT_NO_MIGHTY'), 'NT hand missing ♠A must flag NT_NO_MIGHTY');
+  const ntStrat = computeOptimalBidStrategy(noMightyNT, 'NT', { params, mySeat: 0 });
+  assert.ok((ntStrat.maxProfitableBid ?? 0) <= 14, `NT without ♠A should not rate >=15 profitable, got ${ntStrat.maxProfitableBid}`);
+});
+
+test('10d. 45-deal live 52-card engine auction stress invariant: zero 4-5 seat same-color pile-ons and healthy bidder density', () => {
+  const fastParams = { ...defaultStrategy(), disableBidRollout: true, bidTimeBudgetMs: 0 } as any;
+  const makeShuffled52 = (seed: number) => {
+    const rng = makeRng(seed);
+    const deck: Card[] = [];
+    for (const s of SUITS) for (const r of RANKS) deck.push({ suit: s, rank: r, id: `${s}${r}` });
+    for (let i = deck.length - 1; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      [deck[i], deck[j]] = [deck[j], deck[i]];
+    }
+    return deck;
+  };
+
+  let stood = 0;
+  let totalBidders = 0;
+  let fiveTotal = 0;
+  let fiveSame = 0;
+  let fourSame = 0;
+  for (let d = 0; d < 45; d++) {
+    let st = createMatchState(['C0', 'C1', 'C2', 'C3', 'C4'], [true, true, true, true, true]);
+    st = dealRound(st, makeShuffled52(5151 + d * 7919));
+    st = enterPrepOrAuction(st);
+    let seatCursor = d % 5;
+    let safety = 0;
+    while (st.phase === 'auction' && safety++ < 60) {
+      let anyBid = false;
+      for (let k = 0; k < 5 && st.phase === 'auction'; k++) {
+        const seat = (seatCursor + k) % 5;
+        if (st.auction!.approved[seat]) continue;
+        const h = st.players[seat].hand;
+        const role = determineRole(h, fastParams, st.openKitty);
+        const dec = decideNextBid(h, st.auction!.high, role, fastParams, [], {
+          bidHistory: st.bidHistory,
+          mySeat: seat,
+          openKitty: st.openKitty,
+          matchScores: st.matchScores,
+          round: st.round,
+          minBid: st.auction!.minBid,
+        });
+        if (dec.type === 'BID') {
+          st = applyAuctionAction(st, seat, { type: 'bid', num: dec.num, suit: dec.suit as BidSuit, intent: dec.intent });
+          seatCursor = (seat + 1) % 5;
+          anyBid = true;
+          break;
+        }
+        st = applyAuctionAction(st, seat, { type: 'approve' });
+      }
+      if (!anyBid && st.phase === 'auction') {
+        for (let s = 0; s < 5 && st.phase === 'auction'; s++) {
+          if (!st.auction!.approved[s]) st = applyAuctionAction(st, s, { type: 'approve' });
+        }
+      }
+    }
+    if (!st.contract) continue;
+    stood++;
+    const realBids = st.bidHistory.filter((b: any) => (b.num || 0) >= 13);
+    const uniqueSeats = new Set(realBids.map((b: any) => b.seat));
+    totalBidders += uniqueSeats.size;
+    if (uniqueSeats.size >= 5) fiveTotal++;
+    for (const [s1, s2] of [['♠', '♣'], ['♥', '♦']] as const) {
+      const sameColorSeats = new Set(realBids.filter((b: any) => b.suit === s1 || b.suit === s2).map((b: any) => b.seat)).size;
+      if (sameColorSeats >= 5) fiveSame++;
+      else if (sameColorSeats >= 4) fourSame++;
+    }
+  }
+  const avgBidders = totalBidders / Math.max(1, stood);
+  assert.equal(fiveSame, 0, `Expected 0 deals where all 5 seats bid same color, got ${fiveSame}`);
+  assert.equal(fourSame, 0, `Expected 0 deals where 4+ seats bid same color, got ${fourSame}`);
+  assert.equal(fiveTotal, 0, `Expected 0 deals where all 5 seats bid, got ${fiveTotal}`);
+  assert.ok(stood >= 40, `Expected >=40/45 deals to find a Napoleon, got ${stood}`);
+  assert.ok(avgBidders < 2.8, `Expected avg unique bidders < 2.8, got ${avgBidders.toFixed(2)}`);
+});

@@ -9,6 +9,7 @@ import {
   applyGuestComOutcome,
   sanitizePastGameForFirestore,
   mergePastGames,
+  stripOldPastGameRounds,
   normalizeRoomCode,
   parseRoomCodeFromSearch,
   parseRoomCodeFromLocation,
@@ -106,13 +107,50 @@ test('sanitizePastGameForFirestore produces schema-compliant payload matching fi
   assert.equal('myPoints' in clean.rounds[0], false);
 });
 
-test('mergePastGames deduplicates by id and sorts newest first', () => {
-  const r1: PastGameRecord = { id: 'g1', endedAt: 100, mode: 'com', scores: [0, 0, 0, 0, 0], playerNames: ['A', 'B', 'C', 'D', 'E'], mySeat: 0, myPlacement: 1, ratingDelta: 10, rounds: [] };
+test('mergePastGames deduplicates by id, preserves up to 2000 macro games, and keeps full detail on latest 3', () => {
+  const r1: PastGameRecord = { id: 'g1', endedAt: 100, mode: 'com', scores: [0, 0, 0, 0, 0], playerNames: ['A', 'B', 'C', 'D', 'E'], mySeat: 0, myPlacement: 1, ratingDelta: 10, rounds: [], ownerUid: 'u1' };
   const r2: PastGameRecord = { ...r1, id: 'g2', endedAt: 300 };
   const r1Cloud: PastGameRecord = { ...r1, ratingDelta: 25 };
   const merged = mergePastGames([r1Cloud, r2], [r1]);
   assert.deepEqual(merged.map(x => x.id), ['g2', 'g1']);
   assert.equal(merged[1].ratingDelta, 25);
+
+  const manyLocal: PastGameRecord[] = Array.from({ length: 2050 }, (_, i) => ({
+    ...r1,
+    id: `local-${i}`,
+    endedAt: 1000 + i,
+    myPlacement: (i % 5) + 1,
+    rounds: [
+      {
+        round: 1,
+        nap: 0,
+        deputy: 1,
+        num: 14,
+        suit: '♠',
+        solo: false,
+        made: true,
+        points: 15,
+        myRole: 'napoleon',
+        myWon: true,
+        myTricksWon: 6,
+        totalTricks: 10,
+      },
+    ],
+  }));
+  const mergedMany = mergePastGames([], manyLocal);
+  assert.equal(mergedMany.length, 2000);
+  assert.equal(mergedMany[0].id, 'local-2049');
+  assert.equal(mergedMany[0].rounds[0].myTricksWon, 6);
+  assert.equal(mergedMany[3].rounds[0].myTricksWon, undefined);
+  assert.equal(mergedMany[3].rounds[0].myRole, 'napoleon');
+
+  const stripped = stripOldPastGameRounds(mergedMany, 3);
+  assert.equal(stripped.length, 2000);
+  assert.equal(stripped[2].rounds.length, 1);
+  assert.equal(stripped[3].rounds.length, 0);
+
+  const sanitized = sanitizePastGameForFirestore('u1', r1);
+  assert.equal('ownerUid' in sanitized, false);
 });
 
 test('room invite URL builder and location parser round-trip cleanly', () => {

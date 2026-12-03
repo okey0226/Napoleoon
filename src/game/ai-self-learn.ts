@@ -3,6 +3,8 @@
 import { defaultStrategy } from './constants.ts';
 import type { BidSuit, StrategyParams } from './constants.ts';
 
+export const AI_RULE_VERSION = 12;
+
 export const INTERNAL_SELF_LEARN_CONFIG = {
   enabled: true,
   serverIntervalMs: 90_000,
@@ -42,6 +44,11 @@ const WEIGHT_BOUNDS: Record<string, [number, number]> = {
   W_POINTS: [0.5, 2.2],
   W_TRICKS: [0.1, 0.9],
   W_ALLTAKE: [14.0, 34.0],
+  W_MATCH: [1.5, 3.0],
+  W_ANALYTIC: [2.5, 5.0],
+  W_EXPERIENCE: [0.0, 0.8],
+  W_RISK: [1.2, 2.8],
+  experienceBlendRatio: [0.0, 0.25],
   bidThreshold: [1.35, 3.0],
   bidSafetyMargin: [0.15, 0.95],
   riskTolerance: [0.22, 0.85],
@@ -50,6 +57,9 @@ const WEIGHT_BOUNDS: Record<string, [number, number]> = {
   trumpBonus: [0.35, 1.15],
   mightyBonus: [1.4, 3.2],
   safeAceWeight: [0.4, 1.2],
+  roleCardPreservation: [0.65, 1.0],
+  sameTwoThreatWeight: [0.9, 2.0],
+  sameTwoRiskWeight: [0.8, 1.8],
   deputyFeedBias: [0.25, 1.05],
   teamCooperationWeight: [1.0, 2.4],
   allyFaceCardBonus: [0.55, 1.4],
@@ -91,19 +101,31 @@ export function clampLearnedStrategy(candidate?: Partial<StrategyParams> | null)
 /**
  * Ensures any persisted/learned weights preserve modern engine search precision,
  * Bayesian parameters, and role classification thresholds (so legacy store weights
- * cannot downgrade COM/Friend bots).
+ * cannot downgrade COM/Friend bots or override hard tactical mandates).
  */
 export function normalizeBotStrategy(candidate?: Partial<StrategyParams> | null): StrategyParams {
   const base = defaultStrategy();
   const clamped = clampLearnedStrategy(candidate);
   return {
     ...clamped,
+    enableTrickAnalysis: true,
+    enableTacticEngine: true,
+    enableEndgameSearch: true,
+    ruleVersion: AI_RULE_VERSION,
     mctsSimulations: Math.max(base.mctsSimulations, Number(clamped.mctsSimulations) || 0),
+    mctsNodeBudget: Math.max(Number(base.mctsNodeBudget ?? 60000), Number(clamped.mctsNodeBudget) || 0),
     maxThinkTimeMs: Math.max(base.maxThinkTimeMs, Number(clamped.maxThinkTimeMs) || 0),
     bidTimeBudgetMs: Math.max(base.bidTimeBudgetMs, Number(clamped.bidTimeBudgetMs) || 0),
     bidMaxSamples: Math.max(base.bidMaxSamples, Number(clamped.bidMaxSamples) || 0),
     endgameTrickThreshold: Math.max(base.endgameTrickThreshold ?? 5, Number(clamped.endgameTrickThreshold) || 0),
-    endgameMaxCombinations: Math.max(base.endgameMaxCombinations ?? 100000, Number(clamped.endgameMaxCombinations) || 0),
+    endgameMaxCombinations: Math.max(base.endgameMaxCombinations ?? 250000, Number(clamped.endgameMaxCombinations) || 0),
+    W_ANALYTIC: Math.max(Number(base.W_ANALYTIC ?? 3.0), Number(clamped.W_ANALYTIC) || 0),
+    W_RISK: Math.max(Number(base.W_RISK ?? 1.5), Number(clamped.W_RISK) || 0),
+    W_EXPERIENCE: Math.min(0.8, Math.max(0, Number(clamped.W_EXPERIENCE) || 0)),
+    experienceBlendRatio: Math.min(0.25, Math.max(0, Number(clamped.experienceBlendRatio) || 0)),
+    roleCardPreservation: Math.max(Number(base.roleCardPreservation ?? 0.8), Number(clamped.roleCardPreservation) || 0),
+    sameTwoThreatWeight: Math.max(Number(base.sameTwoThreatWeight ?? 1.2), Number(clamped.sameTwoThreatWeight) || 0),
+    sameTwoRiskWeight: Math.max(Number(base.sameTwoRiskWeight ?? 1.1), Number(clamped.sameTwoRiskWeight) || 0),
     deputyRoleThreshold1: base.deputyRoleThreshold1,
     deputyRoleThreshold2: base.deputyRoleThreshold2,
     deputyRoleThreshold3: base.deputyRoleThreshold3,
@@ -293,6 +315,10 @@ export function loadLocalLearnedWeights(): Partial<StrategyParams> | null {
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object') return null;
+    if (Number((parsed as Record<string, unknown>).ruleVersion) !== AI_RULE_VERSION) {
+      window.localStorage.removeItem(INTERNAL_SELF_LEARN_CONFIG.localStorageKey);
+      return null;
+    }
     return parsed as Partial<StrategyParams>;
   } catch {
     return null;
@@ -303,8 +329,8 @@ export function loadLocalLearnedWeights(): Partial<StrategyParams> | null {
 export function saveLocalLearnedWeights(weights: StrategyParams): void {
   if (typeof window === 'undefined' || !window.localStorage) return;
   try {
-    const safe = clampLearnedStrategy(weights);
-    const compact: Record<string, number> = {};
+    const safe = normalizeBotStrategy(weights);
+    const compact: Record<string, number> = { ruleVersion: AI_RULE_VERSION };
     for (const key of Object.keys(WEIGHT_BOUNDS)) {
       compact[key] = Number((safe as Record<string, unknown>)[key]);
     }

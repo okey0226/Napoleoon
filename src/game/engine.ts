@@ -90,7 +90,7 @@ export interface MatchState {
   lastTrickWinner: number | null;
   playedCards: Array<Card & { seat: number }>;
   voids: Array<Record<string, boolean>>;
-  bidHistory: Array<{ round: number; seat: number; num: number; suit: string; action: string; solo?: boolean; signal?: boolean }>;
+  bidHistory: Array<{ round: number; seat: number; num: number; suit: string; action: string; intent?: string; solo?: boolean; signal?: boolean }>;
   roundTricks: RoundTrickEntry[];
   roundPlayAudit?: PlayAuditStep[];
   matchRatingRounds?: RoundRatingRecord[];
@@ -658,13 +658,24 @@ export function applyAuctionAction(
     const bidKind = classifyAuctionBid(a, seat, action.num, action.suit, lastMyBid);
     if (bidKind === 'invalid') return state;
 
+    const isRoleAppealStep = action.intent === 'ROLE_APPEAL';
+
     if (bidKind === 'signal') {
       // Sub-bid appeal at 13: effective standing declaration (a.high) remains unchanged
       const nextApproved = [...a.approved];
-      nextApproved[seat] = !!state.players[seat].bot;
+      nextApproved[seat] = !!state.players[seat].bot && !isRoleAppealStep;
       const nextBidHistory = [
         ...state.bidHistory,
-        { round: state.round, seat, num: action.num, suit: action.suit, action: 'signal', solo: false, signal: true },
+        {
+          round: state.round,
+          seat,
+          num: action.num,
+          suit: action.suit,
+          action: isRoleAppealStep ? 'ROLE_APPEAL' : 'signal',
+          ...(action.intent ? { intent: action.intent } : {}),
+          solo: false,
+          signal: true,
+        },
       ].slice(-50);
       const updatedAuction: AuctionState = {
         ...a,
@@ -682,7 +693,9 @@ export function applyAuctionAction(
         auction: updatedAuction,
         activeSeat: -1,
         bidHistory: nextBidHistory,
-        notice: `${state.players[seat].name}が ${action.num}${action.suit} をアピール宣言（現在の立ちは ${highOwnerName} ${a.high.num}${a.high.suit}）`,
+        notice: isRoleAppealStep
+          ? `${state.players[seat].name}が ${action.num}${action.suit} で役札アピール（現在の立ちは ${highOwnerName} ${a.high.num}${a.high.suit}）`
+          : `${state.players[seat].name}が ${action.num}${action.suit} をアピール宣言（現在の立ちは ${highOwnerName} ${a.high.num}${a.high.suit}）`,
       };
     }
 
@@ -693,12 +706,20 @@ export function applyAuctionAction(
     if (prevHighPlayer >= 0 && prevHighPlayer !== seat) {
       nextApproved[prevHighPlayer] = false;
     }
-    // Bots don't self-raise so they immediately approve their own bid; humans stay 検討中 so they can raise freely or switch to 承認
-    nextApproved[seat] = !!state.players[seat].bot;
+    // Completed bot bids auto-approve; ROLE_APPEAL stays unapproved until the bot emits its final step
+    nextApproved[seat] = !!state.players[seat].bot && !isRoleAppealStep;
 
     const nextBidHistory = [
       ...state.bidHistory,
-      { round: state.round, seat, num: action.num, suit: action.suit, action: action.intent || 'bid', solo: false },
+      {
+        round: state.round,
+        seat,
+        num: action.num,
+        suit: action.suit,
+        action: action.intent || 'bid',
+        ...(action.intent ? { intent: action.intent } : {}),
+        solo: false,
+      },
     ].slice(-50);
 
     const updatedAuction: AuctionState = {
