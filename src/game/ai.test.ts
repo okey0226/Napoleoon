@@ -4,8 +4,8 @@ import { cardById, defaultStrategy, legalCardsFor } from './constants.ts';
 import type { BidSuit, Card, Contract, TrickEntry } from './constants.ts';
 import { determineRole, decideNextBid, extractReceivedSignals, extractAuctionRoleAppeals, chooseCardWithMCTS, chooseCardToPlay, chooseDeputyCall, getMCTSStats } from './ai-tactics.ts';
 import { evaluateDeputyCallForBid } from './bid-strategy.ts';
-import { decidePlayFromTrickAnalysis, getPrunedLegalForMCTS, analyzeNTMightyPlan, shouldDeputyRevealCalledCard17Plus } from './trick-analysis.ts';
-import { evaluateSecretDeputyRevealCost } from './ai-precision.ts';
+import { decidePlayFromTrickAnalysis, getPrunedLegalForMCTS, analyzeNTMightyPlan, shouldDeputyRevealCalledCard17Plus, hasSuitBeenLedPrior } from './trick-analysis.ts';
+import { evaluateSecretDeputyRevealCost, isNapStrongLeadHold } from './ai-precision.ts';
 import { createMatchState, dealRound, enterPrepOrAuction, applyAuctionAction } from './engine.ts';
 import { grandmasterChooseCard } from './ai-superhuman.ts';
 
@@ -1335,4 +1335,220 @@ test('Early Alliance face-card aggression: active 10/J & guarded-Q leads and 2nd
   const gmStep = grandmasterChooseCard(2, stepUpHand, stepUpLegal, stepUpTrick, 1, { ...contract, deputy: 3 }, [0, 0, 0, 0, 0], 0, [{}, {}, {}, {}, {}], null, new Set(['♥2']));
   assert.equal(gmStep.id, '♥10', `2nd-seat Alliance on early 0-pt lead before Nap must step up with ♥10 (got ${gmStep.id})`);
 });
+
+test('Bug #1 regression: live playedCards + off-suit void sloughs + discardedKitty do not break 1st-round called-suit detection', () => {
+  const contract: Contract = {
+    nap: 0,
+    deputy: 2,
+    solo: false,
+    suit: '♦',
+    num: 18,
+    call: c('♠A'),
+    revealedCall: false,
+  };
+  // Trick 0 was ♣ led (seat 3 sloughed ♠8!); Trick 1 (current) has ♠4 led & ♠6 played,
+  // and live engine already pushed both into playedCards alongside secret discardedKitty ['♠3', '♥2']!
+  const curTrick: TrickEntry[] = [
+    { seat: 1, card: c('♠4') },
+    { seat: 2, card: c('♠6') },
+  ];
+  const livePlayedCards: Card[] = [
+    c('♣5'), c('♣9'), c('♣7'), c('♠8'), c('♣K'), // Trick 0 (♣ lead, ♠8 off-suit slough)
+    c('♠4'), c('♠6'), // Trick 1 (current trick already in playedCards)
+  ];
+  const hiddenKitty: Card[] = [c('♠3'), c('♥2')];
+  const hand = ['♠A', '♠5', '♥7', '♥4', '♣J', '♦6', '♦4', '♣4'].map(c);
+  const legal = ['♠A', '♠5'].map(c);
+
+  const baseCtx = {
+    seat: 3, // wait: Deputy is seat 3 in this test
+    hand,
+    legal,
+    trick: curTrick,
+    trickNo: 1,
+    contract: { ...contract, deputy: 3 },
+    playedCards: livePlayedCards,
+    discardedKitty: hiddenKitty,
+    voids: [{}, {}, {}, {}, {}],
+    points: [1, 0, 0, 0, 0],
+    allianceKittyPoints: 0,
+    players: Array(5).fill({ handCount: 8 }),
+    params: { ...defaultStrategy(), maxThinkTimeMs: 120 },
+  };
+
+  // Both WITHOUT roundTricks (inferring leads from 5*trickNo) and WITH roundTricks must detect Round 1 of ♠!
+  assert.equal(hasSuitBeenLedPrior(baseCtx, '♠'), false, 'off-suit slough + current trick + kitty must not mark ♠ as prior-led (fallback)');
+  assert.equal(hasSuitBeenLedPrior(baseCtx, '♣'), true, 'prior Trick 0 lead ♣ must be detected');
+  const withRoundTricksCtx = { ...baseCtx, roundTricks: [{ leadSuit: '♣' as const, trickNo: 0 }] };
+  assert.equal(hasSuitBeenLedPrior(withRoundTricksCtx, '♠'), false, 'roundTricks confirms ♠ was never led before');
+
+  assert.equal(shouldDeputyRevealCalledCard17Plus(baseCtx, legal)?.id, '♠A');
+  assert.equal(shouldDeputyRevealCalledCard17Plus(withRoundTricksCtx, legal)?.id, '♠A');
+  assert.equal(chooseCardToPlay(withRoundTricksCtx)?.id, '♠A');
+  assert.equal(chooseCardWithMCTS(withRoundTricksCtx)?.id, '♠A');
+
+  const seenLive = new Set([...livePlayedCards, ...hiddenKitty].map(x => x.id));
+  assert.equal(
+    grandmasterChooseCard(3, hand, legal, curTrick, 1, withRoundTricksCtx.contract, [1, 0, 0, 0, 0], 0, [{}, {}, {}, {}, {}], null, seenLive, undefined, false, undefined, {
+      playedCards: livePlayedCards,
+      discardedKitty: hiddenKitty,
+      roundTricks: withRoundTricksCtx.roundTricks,
+    }).id,
+    '♠A',
+  );
+  assert.equal(
+    grandmasterChooseCard(3, hand, legal, curTrick, 1, withRoundTricksCtx.contract, [1, 0, 0, 0, 0], 0, [{}, {}, {}, {}, {}], null, seenLive, undefined, true, undefined, {
+      playedCards: livePlayedCards,
+      discardedKitty: hiddenKitty,
+      roundTricks: withRoundTricksCtx.roundTricks,
+    }).id,
+    '♠A',
+  );
+
+  // Once ♠ actually appears in roundTricks, Round 2+ correctly reports prior-led = true
+  assert.equal(
+    hasSuitBeenLedPrior({ ...baseCtx, trickNo: 2, roundTricks: [{ leadSuit: '♣' as const, trickNo: 0 }, { leadSuit: '♠' as const, trickNo: 1 }] }, '♠'),
+    true,
+  );
+});
+
+test('napStrongLeadHold: 2nd/3rd-seat Deputy stays hidden when Napoleon leads live Same-2, Ace, or role card and still holds lead', () => {
+  // 1) Napoleon leads ♦2 (live Same-2 on trickNo=2, nobody behind void) on 18♥ call ♦A -> Deputy holds ♦A, plays ♦4
+  const c18Same2: Contract = { nap: 0, deputy: 2, solo: false, suit: '♥', num: 18, call: c('♦A'), revealedCall: false };
+  const handDepD = ['♦A', '♦4', '♥8', '♥5', '♣7', '♠6', '♠3'].map(c);
+  const legalDepD = ['♦A', '♦4'].map(c);
+  const napTwoTrick: TrickEntry[] = [{ seat: 0, card: c('♦2') }, { seat: 1, card: c('♦6') }];
+  const same2Ctx = {
+    seat: 2,
+    hand: handDepD,
+    legal: legalDepD,
+    trick: napTwoTrick,
+    trickNo: 2,
+    contract: c18Same2,
+    playedCards: [],
+    discardedKitty: [],
+    roundTricks: [{ leadSuit: '♣' as const, trickNo: 0 }, { leadSuit: '♠' as const, trickNo: 1 }],
+    voids: [{}, {}, {}, {}, {}],
+    points: [2, 0, 0, 0, 0],
+    allianceKittyPoints: 0,
+    players: Array(5).fill({ handCount: 7 }),
+    params: { ...defaultStrategy(), maxThinkTimeMs: 120 },
+  };
+  assert.equal(isNapStrongLeadHold(same2Ctx), true);
+  assert.equal(shouldDeputyRevealCalledCard17Plus(same2Ctx, legalDepD), null);
+  assert.equal(chooseCardToPlay(same2Ctx)?.id, '♦4');
+  assert.equal(chooseCardWithMCTS(same2Ctx)?.id, '♦4');
+  assert.equal(
+    grandmasterChooseCard(2, handDepD, legalDepD, napTwoTrick, 2, c18Same2, [2, 0, 0, 0, 0], 0, [{}, {}, {}, {}, {}], null, new Set(), undefined, false, undefined, { roundTricks: same2Ctx.roundTricks }).id,
+    '♦4',
+  );
+  assert.equal(
+    grandmasterChooseCard(2, handDepD, legalDepD, napTwoTrick, 2, c18Same2, [2, 0, 0, 0, 0], 0, [{}, {}, {}, {}, {}], null, new Set(), undefined, true, undefined, { roundTricks: same2Ctx.roundTricks }).id,
+    '♦4',
+  );
+
+  // Exception 1a: on trickNo === 0, '2' is NOT live Same-2 -> Deputy DOES reveal ♦A
+  const trick0TwoCtx = { ...same2Ctx, trickNo: 0, roundTricks: [] };
+  assert.equal(isNapStrongLeadHold(trick0TwoCtx), false);
+  assert.equal(shouldDeputyRevealCalledCard17Plus(trick0TwoCtx, legalDepD)?.id, '♦A');
+
+  // Exception 1b: enemy behind is void in ♦ (can break Same-2) -> NOT a strong lead hold -> Deputy reveals ♦A
+  const voidBehindCtx = { ...same2Ctx, voids: [{}, {}, {}, { '♦': true }, {}] as Array<Record<string, boolean>> };
+  assert.equal(isNapStrongLeadHold(voidBehindCtx), false);
+  assert.equal(shouldDeputyRevealCalledCard17Plus(voidBehindCtx, legalDepD)?.id, '♦A');
+
+  // 2) Napoleon leads ♦A (Ace) on 14♦ call ♦J -> 2nd-seat Deputy holds ♦J and plays ♦4
+  const c14TrumpJ: Contract = { nap: 0, deputy: 1, solo: false, suit: '♦', num: 14, call: c('♦J'), revealedCall: false };
+  const handDepDJ = ['♦J', '♦4', '♠8', '♠5', '♥7', '♥3', '♣6', '♣3'].map(c);
+  const legalDepDJ = ['♦J', '♦4'].map(c);
+  const napAceLead: TrickEntry[] = [{ seat: 0, card: c('♦A') }];
+  const aceLeadCtx = {
+    seat: 1,
+    hand: handDepDJ,
+    legal: legalDepDJ,
+    trick: napAceLead,
+    trickNo: 1,
+    contract: c14TrumpJ,
+    playedCards: [],
+    discardedKitty: [],
+    roundTricks: [{ leadSuit: '♣' as const, trickNo: 0 }],
+    voids: [{}, {}, {}, {}, {}],
+    points: [0, 0, 0, 0, 0],
+    allianceKittyPoints: 0,
+    players: Array(5).fill({ handCount: 8 }),
+    params: { ...defaultStrategy(), maxThinkTimeMs: 120 },
+  };
+  assert.equal(isNapStrongLeadHold(aceLeadCtx), true);
+  assert.equal(shouldDeputyRevealCalledCard17Plus(aceLeadCtx, legalDepDJ), null);
+  assert.equal(chooseCardToPlay(aceLeadCtx)?.id, '♦4');
+  assert.equal(chooseCardWithMCTS(aceLeadCtx)?.id, '♦4');
+
+  // 3) Napoleon leads role card ♣J (正J) on 18♣ call ♣A -> 2nd-seat Deputy holds ♣A and plays ♣4
+  const c18ClubA: Contract = { nap: 0, deputy: 1, solo: false, suit: '♣', num: 18, call: c('♣A'), revealedCall: false };
+  const handDepCA = ['♣A', '♣4', '♦8', '♦5', '♥7', '♥3', '♠6', '♠3'].map(c);
+  const legalDepCA = ['♣A', '♣4'].map(c);
+  const roleLeadCtx = {
+    seat: 1,
+    hand: handDepCA,
+    legal: legalDepCA,
+    trick: [{ seat: 0, card: c('♣J') }],
+    trickNo: 1,
+    contract: c18ClubA,
+    playedCards: [],
+    discardedKitty: [],
+    roundTricks: [{ leadSuit: '♥' as const, trickNo: 0 }],
+    voids: [{}, {}, {}, {}, {}],
+    points: [0, 0, 0, 0, 0],
+    allianceKittyPoints: 0,
+    players: Array(5).fill({ handCount: 8 }),
+    params: { ...defaultStrategy(), maxThinkTimeMs: 120 },
+  };
+  assert.equal(isNapStrongLeadHold(roleLeadCtx), true);
+  assert.equal(shouldDeputyRevealCalledCard17Plus(roleLeadCtx, legalDepCA), null);
+  assert.equal(chooseCardToPlay(roleLeadCtx)?.id, '♣4');
+  assert.equal(chooseCardWithMCTS(roleLeadCtx)?.id, '♣4');
+
+  // 4) If an enemy in 2nd seat beat Napoleon's lead (Nap led ♦A, enemy played ♠A!), Nap no longer holds lead -> Deputy steps up!
+  const beatenLeadCtx = {
+    ...aceLeadCtx,
+    seat: 2,
+    contract: { ...c14TrumpJ, deputy: 2 },
+    trick: [{ seat: 0, card: c('♦A') }, { seat: 1, card: c('♦5') }],
+    // Wait: make enemy 1 beat Nap's ♥A with ♠A -> curWinSeat !== nap
+  };
+  const beatenByMightyCtx = {
+    ...aceLeadCtx,
+    seat: 2,
+    contract: { ...c14TrumpJ, suit: '♦' as const, deputy: 2, call: c('♦J'), num: 18 },
+    trick: [{ seat: 0, card: c('♦A') }, { seat: 1, card: c('♠A') }],
+  };
+  assert.equal(isNapStrongLeadHold(beatenByMightyCtx), false);
+});
+
+test('Bug #2 regression: safe ♠A (mightySafeNow with !napBehind or allEnemiesPlayed) takes 1-pt trick on Round 2+ instead of ducking', () => {
+  const contract: Contract = {
+    nap: 0,
+    deputy: 2,
+    solo: false,
+    suit: '♥',
+    num: 18,
+    call: c('♠A'),
+    revealedCall: false,
+  };
+  // Trick 2 (♠ already led before so not Round 1): seat 1 (enemy) led ♠K (1 pt), Nap seat 0 already void/not behind.
+  // ♥Q already seen in playedCards -> ♠A is 100% safe! Deputy holds [♠A, ♠5, ♠2] -> takes the 1-pt trick with ♠A!
+  const hand = ['♠A', '♠5', '♠2', '♥8', '♦6', '♣7', '♦4', '♣3'].map(c);
+  const legal = ['♠A', '♠5', '♠2'].map(c);
+  const trick: TrickEntry[] = [{ seat: 1, card: c('♠K') }];
+  const seen = new Set(['♥Q', '♠3', '♠4', '♠6', '♠7', '♠8']);
+  const gmSlow = grandmasterChooseCard(2, hand, legal, trick, 2, contract, [2, 1, 0, 0, 0], 0, [{}, {}, {}, {}, {}], null, seen, undefined, false, undefined, {
+    roundTricks: [{ leadSuit: '♠', trickNo: 0 }, { leadSuit: '♦', trickNo: 1 }],
+  });
+  const gmFast = grandmasterChooseCard(2, hand, legal, trick, 2, contract, [2, 1, 0, 0, 0], 0, [{}, {}, {}, {}, {}], null, seen, undefined, true, undefined, {
+    roundTricks: [{ leadSuit: '♠', trickNo: 0 }, { leadSuit: '♦', trickNo: 1 }],
+  });
+  assert.equal(gmSlow.id, '♠A', `Safe unrevealed Deputy ♠A with ♥Q out must capture 1-pt trick on Round 2+ (got ${gmSlow.id})`);
+  assert.equal(gmFast.id, '♠A', `Fast rollout safe unrevealed Deputy ♠A with ♥Q out must capture 1-pt trick on Round 2+ (got ${gmFast.id})`);
+});
+
 

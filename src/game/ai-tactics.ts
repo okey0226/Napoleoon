@@ -43,6 +43,8 @@ import {
   shouldDeputyRevealCalledCard17Plus,
   evaluateNapoleonPlayStyleLead,
   evaluateDeputyMightyEscapeOnAllyWin,
+  hasSuitBeenLedPrior,
+  getPriorLedSuitsSet,
 } from './trick-analysis.ts';
 import {
   computeProperBidByStrategy,
@@ -63,11 +65,13 @@ import {
   grandmasterChooseCard,
   mergePlayShardResults,
   type PlayShardResult,
+  type ExtraPlayContext,
 } from './ai-superhuman.ts';
 import {
   visibleDiscardedKitty,
   extractAuctionRoleAppeals,
   computeNearCriticalTrailingFaces,
+  isNapStrongLeadHold,
 } from './ai-precision.ts';
 import { AI_RULE_VERSION } from './ai-self-learn.ts';
 import { classifyAuctionBid } from './online-room-utils.ts';
@@ -851,6 +855,12 @@ function grandmasterBidRolloutPlay(ctx: any): Card | null {
     undefined,
     true,
     napScores,
+    {
+      playedCards: ctx.playedCards,
+      discardedKitty: ctx.discardedKitty,
+      roundTricks: ctx.roundTricks,
+      priorLedSuits: ctx.priorLedSuits,
+    },
   );
 }
 
@@ -1315,6 +1325,7 @@ function fastEndgameCutoffEval(
   const hands = state.hands.map(h => h.slice());
   const points = state.points.slice();
   const voids = cloneVoidsFast(state.voids);
+  const priorLed = new Set<Suit>();
   let trick = state.trick.slice();
   let trickNo = state.trickNo;
   let active = state.active;
@@ -1323,6 +1334,7 @@ function fastEndgameCutoffEval(
 
   while (trickNo < 10 && guard++ < 60) {
     if (trick.length === 5) {
+      if (trick[0]?.card?.suit) priorLed.add(trick[0].card.suit);
       const winner = winningEntry(simContract, trickNo, trick)!;
       const pts = trick.reduce((s, e) => s + (FACE.includes(e.card.rank) ? 1 : 0), 0);
       points[winner.seat] += pts;
@@ -1336,7 +1348,20 @@ function fastEndgameCutoffEval(
     const hand = hands[active];
     if (!hand || hand.length === 0) break;
     const legal = legalCardsFor(hand, trick, trickNo);
-    const chosen = fastRolloutChooseCard(active, hand, legal, trick, trickNo, simContract, points, allianceKittyPoints, voids, null);
+    const chosen = fastRolloutChooseCard(
+      active,
+      hand,
+      legal,
+      trick,
+      trickNo,
+      simContract,
+      points,
+      allianceKittyPoints,
+      voids,
+      null,
+      undefined,
+      { priorLedSuits: priorLed },
+    );
     hands[active] = hand.filter(c => c.id !== chosen.id);
     if (trick.length > 0 && chosen.suit !== trick[0].card.suit) {
       voids[active][trick[0].card.suit] = true;
@@ -3212,6 +3237,7 @@ function fastRolloutChooseCard(
   voids: Array<Record<string, boolean>>,
   rng: (() => number) | null,
   seenIds?: Set<string>,
+  extraCtx?: ExtraPlayContext,
 ): Card {
   if (legal.length === 1) return legal[0];
 
@@ -3473,22 +3499,60 @@ function fastRolloutChooseCard(
     }
   }
 
-  // High-bid (17-20) Deputy Round-1 called-suit unconditional reveal in rollouts
-  if (onNapSide && !isNap && contract.num >= 17 && !contract.solo && !contract.revealedCall && contract.call && !avoidAllTake) {
+  // Deputy 1st-round called-suit reveal in rollouts (respecting napStrongLeadHold & 4th/5th-seat 0-pt skip)
+  if (onNapSide && !isNap && !contract.solo && !contract.revealedCall && contract.call && !avoidAllTake) {
     const callCardR = pool.find(c => c.id === contract.call!.id);
     if (callCardR && trick[0]?.card?.suit === callCardR.suit) {
-      let priorSeenR = false;
-      if (trickNo > 0 && seenIds && seenIds.size > 0) {
-        const trickSetR = new Set(trick.map(t => t.card.id));
-        for (const id of seenIds) {
-          if (id[0] === callCardR.suit && !trickSetR.has(id)) { priorSeenR = true; break; }
+      const napStrongHoldR = isNapStrongLeadHold({
+        seat,
+        hand,
+        trick,
+        trickNo,
+        contract,
+        allyWinning,
+        curWinSeat: curW.seat,
+        voids,
+        playedCards: extraCtx?.playedCards,
+        discardedKitty: extraCtx?.discardedKitty,
+        seenIds,
+      });
+      if (!napStrongHoldR) {
+        let priorSeenR = false;
+        if (trickNo > 0) {
+          if (extraCtx?.priorLedSuits instanceof Set) {
+            priorSeenR = extraCtx.priorLedSuits.has(callCardR.suit);
+          } else if (Array.isArray(extraCtx?.priorLedSuits)) {
+            priorSeenR = extraCtx.priorLedSuits.includes(callCardR.suit);
+          } else if (extraCtx?.roundTricks || extraCtx?.playedCards) {
+            priorSeenR = hasSuitBeenLedPrior(
+              {
+                seat,
+                hand,
+                trick,
+                trickNo,
+                contract,
+                playedCards: extraCtx.playedCards,
+                discardedKitty: extraCtx.discardedKitty,
+                roundTricks: extraCtx.roundTricks,
+              },
+              callCardR.suit,
+            );
+          } else if (seenIds && seenIds.size > 0) {
+            const trickSetR = new Set(trick.map(t => t.card.id));
+            for (const id of seenIds) {
+              if (id[0] === callCardR.suit && !trickSetR.has(id)) { priorSeenR = true; break; }
+            }
+          }
         }
-      }
-      if (trickNo === 0 || !priorSeenR) {
-        const powR = cardPower(contract, trickNo, callCardR, [...trick, { seat, card: callCardR }], trick.length < 4);
-        const canBeatR = powR > curWinPow;
-        if (!(!canBeatR && !allyWinning && FACE.includes(callCardR.rank) && pool.some(c => c.id !== callCardR.id && !FACE.includes(c.rank)))) {
-          return callCardR;
+        const isFirstRoundCallR = trickNo === 0 || !priorSeenR;
+        const isRoleOrFaceCallR = isRoleCard(callCardR) || FACE.includes(callCardR.rank);
+        const hasNonFaceSpotR = pool.some(c => c.id !== callCardR.id && !FACE.includes(c.rank) && !isRoleCard(c));
+        if (!(trick.length >= 3 && trickPts === 0 && hasNonFaceSpotR) && isFirstRoundCallR && (contract.num >= 17 || (trick.length <= 2 && isRoleOrFaceCallR))) {
+          const powR = cardPower(contract, trickNo, callCardR, [...trick, { seat, card: callCardR }], trick.length < 4);
+          const canBeatR = powR > curWinPow;
+          if (!(!canBeatR && !allyWinning && FACE.includes(callCardR.rank) && pool.some(c => c.id !== callCardR.id && !FACE.includes(c.rank)))) {
+            return callCardR;
+          }
         }
       }
     }
@@ -3678,6 +3742,15 @@ function simulateWithPolicy(
     }
   }
 
+  const simPriorLed = getPriorLedSuitsSet({
+    trickNo,
+    trick,
+    playedCards: state.playedCards,
+    discardedKitty: state.discardedKitty,
+    roundTricks: state.roundTricks,
+    priorLedSuits: state.priorLedSuits,
+  });
+
   let loopSafety = 0;
   while (trickNo < 10) {
     loopSafety++;
@@ -3685,6 +3758,7 @@ function simulateWithPolicy(
 
     // Defensively resolve a completed 5-card trick (fixes 5th-seat root entry bug!)
     if (trick.length === 5) {
+      if (trick[0]?.card?.suit) simPriorLed.add(trick[0].card.suit);
       const wEntry = winningEntry(simContract, trickNo, trick)!;
       const w = wEntry.seat;
       let taken = 0;
@@ -3709,7 +3783,18 @@ function simulateWithPolicy(
     if (!legal.length) break;
 
     const chosen = fastRolloutChooseCard(
-      active, hand, legal, trick, trickNo, simContract, points, allianceKittyPoints, voids, rng, seenIds,
+      active,
+      hand,
+      legal,
+      trick,
+      trickNo,
+      simContract,
+      points,
+      allianceKittyPoints,
+      voids,
+      rng,
+      seenIds,
+      { priorLedSuits: simPriorLed },
     );
 
     if (active === mySeat) myPlayedIds.add(chosen.id);
@@ -4305,11 +4390,22 @@ function oracleMCTS(ctx: any, hands: Card[][], timeMs: number, rng: () => number
     simTrick.push({ seat: ctx.seat, card: bestCard });
     const simRes = simulateWithPolicy(
       {
-        hands: simHands, trick: simTrick, trickNo: ctx.trickNo ?? 0, active: (ctx.seat + 1) % 5,
-        points: ctx.points ? ctx.points.slice() : [0, 0, 0, 0, 0], voids: ctx.voids,
-        playedCards: ctx.playedCards, allianceKittyPoints: ctx.allianceKittyPoints || 0,
+        hands: simHands,
+        trick: simTrick,
+        trickNo: ctx.trickNo ?? 0,
+        active: (ctx.seat + 1) % 5,
+        points: ctx.points ? ctx.points.slice() : [0, 0, 0, 0, 0],
+        voids: ctx.voids,
+        playedCards: ctx.playedCards,
+        discardedKitty: ctx.discardedKitty,
+        roundTricks: ctx.roundTricks,
+        priorLedSuits: ctx.priorLedSuits,
+        allianceKittyPoints: ctx.allianceKittyPoints || 0,
       },
-      ctx.seat, ctx.contract, params, rng,
+      ctx.seat,
+      ctx.contract,
+      params,
+      rng,
     );
     N[bestCard.id]++;
     W[bestCard.id] += simRes.score;

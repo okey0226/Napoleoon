@@ -996,8 +996,138 @@ export function computeNearCriticalTrailingFaces(params: {
 }
 
 /**
+ * Returns true when Napoleon led a strong winning card (live Same-2 '2' on trickNo>=1,
+ * an 'A', or a role card ♠A/♥Q/正J/裏J) AND still holds the current lead — in this case
+ * a 2nd/3rd-seat secret Deputy does NOT need to expose/waste the called card.
+ */
+function localTrickCardPower(
+  contract: Contract,
+  trickNo: number,
+  card: Card,
+  trick: TrickEntry[],
+): number {
+  const trump = contract.suit === 'NT' ? '' : contract.suit;
+  const sc = trump ? sameColorSuitOf(trump as Suit) : '';
+  if (card.id === '♥Q') {
+    if (trick.some(t => t.card?.id === '♠A')) return 10000;
+    if (trump && card.suit === trump) return 5000 + (RANK_IDX[card.rank] ?? 0);
+    if (trick[0]?.card && card.suit === trick[0].card.suit) return 3000 + (RANK_IDX[card.rank] ?? 0);
+    return 1000 + (RANK_IDX[card.rank] ?? 0);
+  }
+  if (card.id === '♠A') return 9000;
+  if (trump && card.rank === 'J' && card.suit === trump) return 8000;
+  if (trump && card.rank === 'J' && card.suit === sc) return 7000;
+  const ledSuit = trick[0]?.card?.suit;
+  if (card.rank === '2' && trickNo > 0 && ledSuit && card.suit === ledSuit && trick.every(t => t.card?.suit === ledSuit)) {
+    return 6000;
+  }
+  const r = RANK_IDX[card.rank] ?? 0;
+  if (trump && card.suit === trump) return 5000 + r;
+  if (ledSuit && card.suit === ledSuit) return 3000 + r;
+  return 1000 + r;
+}
+
+export function isNapStrongLeadHold(params: {
+  contract?: Contract | null | undefined;
+  trick?: TrickEntry[];
+  trickNo?: number;
+  seat?: number;
+  allyWinning?: boolean;
+  curWinSeat?: number;
+  seatsBehind?: number[];
+  voids?: Array<Record<string, boolean>>;
+  seenIds?: Set<string> | null;
+  playedCards?: Card[];
+  discardedKitty?: Card[];
+  hand?: Card[];
+}): boolean {
+  const {
+    contract,
+    trick = [],
+    trickNo = 0,
+    allyWinning,
+    curWinSeat,
+    seatsBehind,
+    voids,
+    seenIds,
+    playedCards,
+    discardedKitty,
+    hand,
+  } = params;
+  if (!contract || contract.solo || !trick.length) return false;
+  if (trick[0]?.seat !== contract.nap) return false;
+  let best = trick[0];
+  let bestPow = localTrickCardPower(contract, trickNo, best.card, trick);
+  for (let i = 1; i < trick.length; i++) {
+    const p = localTrickCardPower(contract, trickNo, trick[i].card, trick);
+    if (p > bestPow) {
+      bestPow = p;
+      best = trick[i];
+    }
+  }
+  if (best.seat !== contract.nap) return false;
+  if (allyWinning === false && bestPow < 6000) return false;
+  if (curWinSeat !== undefined && curWinSeat !== contract.nap && bestPow < 6000) return false;
+  const leadCard = trick[0]?.card;
+  if (!leadCard) return false;
+
+  if (leadCard.rank === 'A') return true;
+  if (leadCard.id === '♠A' || leadCard.id === '♥Q') return true;
+  if (
+    contract.suit !== 'NT' &&
+    leadCard.rank === 'J' &&
+    (leadCard.suit === contract.suit || isSameColorSuit(leadCard.suit, contract.suit))
+  ) {
+    return true;
+  }
+
+  if (leadCard.rank === '2' && trickNo >= 1) {
+    const ledSuit = leadCard.suit;
+    for (let i = 0; i < trick.length; i++) {
+      if (trick[i].card?.suit !== ledSuit) return false;
+    }
+    const needBehind = 4 - trick.length;
+    if (needBehind <= 0) return true;
+    const behindList = seatsBehind ?? (() => {
+      const out: number[] = [];
+      for (let k = trick.length + 1; k < 5; k++) out.push((trick[0].seat + k) % 5);
+      return out;
+    })();
+    if (voids) {
+      for (let i = 0; i < behindList.length; i++) {
+        if (voids[behindList[i]]?.[ledSuit]) return false;
+      }
+    }
+    if (seenIds || hand || playedCards || discardedKitty) {
+      let accounted = 0;
+      for (let r = 0; r < RANKS.length; r++) {
+        const id = `${ledSuit}${RANKS[r]}`;
+        let inTrick = false;
+        for (let t = 0; t < trick.length; t++) {
+          if (trick[t].card?.id === id) { inTrick = true; break; }
+        }
+        if (inTrick) { accounted++; continue; }
+        if (
+          hand?.some(h => h.id === id) ||
+          seenIds?.has(id) ||
+          playedCards?.some(pc => pc?.id === id) ||
+          discardedKitty?.some(dc => dc?.id === id)
+        ) {
+          accounted++;
+        }
+      }
+      if ((13 - accounted) < needBehind) return false;
+    }
+    return true;
+  }
+
+  return false;
+}
+
+/**
  * Napoleon-Aware Secret Deputy Stealth Reveal Decision:
  * Determines the exact cost adjustment for playing the unrevealed call card:
+ *  - If Napoleon leads a live Same-2 '2', 'A', or role card and holds the win -> STAY STEALTH (+260)
  *  - If Napoleon sits BEHIND us and can realistically win/ruff this trick -> STAY STEALTH (+240)
  *  - If Napoleon ALREADY played and is losing, OR Napoleon sits behind but CANNOT beat curW -> RESCUE on >=2pt trick (-110)
  */
@@ -1016,6 +1146,8 @@ export function evaluateSecretDeputyRevealCost(params: {
   allianceKittyPoints?: number;
   seat?: number;
   nonWinMustDonateFace?: boolean;
+  napStrongLeadHold?: boolean;
+  isFirstRoundCallSuit?: boolean;
 }): number {
   const {
     contract,
@@ -1032,6 +1164,8 @@ export function evaluateSecretDeputyRevealCost(params: {
     allianceKittyPoints = 0,
     seat = -1,
     nonWinMustDonateFace = false,
+    napStrongLeadHold,
+    isFirstRoundCallSuit,
   } = params;
   const highBid = contract.num >= 17;
   const ledSuit = trick[0]?.card?.suit;
@@ -1045,6 +1179,7 @@ export function evaluateSecretDeputyRevealCost(params: {
   );
   const isTwoOrThreeAfterLead = trick.length === 1 || trick.length === 2;
   const isFourOrFiveOnZeroPts = trick.length >= 3 && trickPts === 0;
+  const effFirstRoundCall = isFirstRoundCallSuit ?? (trickNo === 0);
 
   let isCriticalNow = !!mustWinCritical;
   if (!isCriticalNow) {
@@ -1061,13 +1196,26 @@ export function evaluateSecretDeputyRevealCost(params: {
     if (nearCrit.mustWinCritical) isCriticalNow = true;
   }
 
+  // When Napoleon is leading a live Same-2 '2', an 'A', or a role card and still holds the lead, keep called card hidden
+  const effNapStrongLeadHold = napStrongLeadHold ?? isNapStrongLeadHold({
+    contract,
+    trick,
+    trickNo,
+    allyWinning,
+    seatsBehind,
+    voids,
+  });
+  if (effNapStrongLeadHold) {
+    return 260;
+  }
+
   // 4th/5th seat on called suit with 0 face cards in trick (and non-critical): allow ducking/passing ("全く絵札でなかったらスルーも")
   if (isCallSuitTrick && isFourOrFiveOnZeroPts && !isCriticalNow) {
     return 185;
   }
 
-  // 2nd/3rd seat after lead when called suit is led: reveal called role/face card unconditionally (and any callCard on 17+)
-  if (isCallSuitTrick && isTwoOrThreeAfterLead && (highBid || isRoleOrFaceCall)) {
+  // 2nd/3rd seat after lead on 1st round of called suit: reveal called role/face card unconditionally (and any callCard on 17+)
+  if (isCallSuitTrick && effFirstRoundCall && isTwoOrThreeAfterLead && (highBid || isRoleOrFaceCall)) {
     return -180;
   }
 

@@ -682,6 +682,9 @@ export function GameTable({
   }, [resultDetailOpen]);
 
   // COM Simultaneous Independent Auction Timers (non-sequential, organic timing)
+  const latestComStateRef = useRef(comState);
+  latestComStateRef.current = comState;
+  const [auctionRetryTick, setAuctionRetryTick] = useState(0);
   const botAuctionRef = useRef<{
     version: number;
     round: number;
@@ -747,6 +750,18 @@ export function GameTable({
 
       const timer = setTimeout(() => {
         ref.timers.delete(seat);
+        ref.scheduledSeats.delete(seat);
+        const cur = latestComStateRef.current;
+        if (cur.phase !== 'auction' || !cur.auction) return;
+        const curA = cur.auction;
+        if (curA.version !== scheduledVersion) return;
+        if (!cur.players[seat]?.bot || !curA.active[seat] || curA.approved[seat]) return;
+        if (curA.requiredBidSeat !== null && curA.requiredBidSeat !== seat) return;
+        const nowCheck = Date.now();
+        if (isAuctionBidLocked(curA, seat, nowCheck)) {
+          setAuctionRetryTick(t => t + 1);
+          return;
+        }
         setComState(prev => {
           if (prev.phase !== 'auction' || !prev.auction) return prev;
           const pa = prev.auction;
@@ -781,7 +796,7 @@ export function GameTable({
 
       ref.timers.set(seat, timer);
     }
-  }, [mode, comState.phase, comState.round, comState.dealSeq, comState.auction?.version, comState.auction?.requiredBidSeat, comState.auction?.bidLockUntil, fastMode, aiWeights]);
+  }, [mode, comState.phase, comState.round, comState.dealSeq, comState.auction?.version, comState.auction?.requiredBidSeat, comState.auction?.bidLockUntil, fastMode, aiWeights, auctionRetryTick]);
 
   useEffect(() => {
     return () => {
@@ -904,6 +919,7 @@ export function GameTable({
         trickNo: comState.trickNo,
         contract: safeContract,
         playedCards: comState.playedCards,
+        roundTricks: comState.roundTricks || [],
         voids: comState.voids,
         bidHistory: comState.bidHistory,
         seat,

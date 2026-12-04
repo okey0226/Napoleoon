@@ -7,6 +7,7 @@ import {
   visibleDiscardedKitty,
   computeBehindHeartQRisk,
   computeNearCriticalTrailingFaces,
+  isNapStrongLeadHold,
 } from './ai-precision.ts';
 
 /**
@@ -1712,6 +1713,73 @@ export function decidePlayFromTrickAnalysis(ctx: Partial<GameCtx>) {
  *    - 4th / 5th seat (`trick.length >= 3`): when `trickPts === 0` (no face cards in trick), non-critical, and a safe non-face spot exists -> return null (allow ducking/passing!).
  *  - On 17-20 high bids: also handles Round 2+ safe reveals & off-suit high-bid reveals.
  */
+/**
+ * Determines accurately whether `suit` has been LED in a PRIOR completed trick (tricks 0..trickNo-1).
+ * Excludes the current trick's cards (which live games append to `playedCards` immediately on play),
+ * excludes `discardedKitty`, and ignores off-suit void sloughs when prior full-trick leads are available.
+ */
+export function hasSuitBeenLedPrior(ctx: Partial<GameCtx>, suit: Suit | null | undefined): boolean {
+  if (!suit) return false;
+  const trickNo = ctx?.trickNo ?? 0;
+  if (trickNo <= 0) return false;
+
+  const priorLed = ctx?.priorLedSuits;
+  if (priorLed instanceof Set) return priorLed.has(suit);
+  if (Array.isArray(priorLed)) return priorLed.includes(suit);
+
+  const roundTricks = ctx?.roundTricks;
+  if (Array.isArray(roundTricks) && (roundTricks.length >= trickNo || roundTricks.some(rt => !!rt?.leadSuit))) {
+    return roundTricks.some(rt => rt?.leadSuit === suit);
+  }
+
+  const trick = ctx?.trick || [];
+  const trickIdSet = new Set(trick.map(t => t.card?.id).filter(Boolean));
+  const discardIdSet = new Set(visibleDiscardedKitty(ctx).map(c => c.id));
+
+  if (Array.isArray(ctx?.playedCards)) {
+    const priorCards = (ctx.playedCards as Card[]).filter(
+      pc => !!pc?.id && !trickIdSet.has(pc.id) && !discardIdSet.has(pc.id),
+    );
+    if (priorCards.length >= 5 * trickNo) {
+      for (let t = 0; t < trickNo; t++) {
+        if (priorCards[t * 5]?.suit === suit) return true;
+      }
+      return false;
+    }
+    return priorCards.some(pc => pc?.suit === suit);
+  }
+
+  const extraSeen = (ctx as { seenIds?: Set<string> })?.seenIds;
+  if (!extraSeen || extraSeen.size === 0) return false;
+  for (const id of extraSeen) {
+    if (id[0] === suit && !trickIdSet.has(id) && !discardIdSet.has(id)) return true;
+  }
+  return false;
+}
+
+export function getPriorLedSuitsSet(ctx: Partial<GameCtx>): Set<Suit> {
+  const out = new Set<Suit>();
+  const trickNo = ctx?.trickNo ?? 0;
+  if (trickNo <= 0) return out;
+  if (ctx?.priorLedSuits instanceof Set) {
+    for (const s of ctx.priorLedSuits) out.add(s);
+    return out;
+  }
+  if (Array.isArray(ctx?.priorLedSuits)) {
+    for (const s of ctx.priorLedSuits) out.add(s);
+    return out;
+  }
+  const roundTricks = ctx?.roundTricks;
+  if (Array.isArray(roundTricks) && (roundTricks.length >= trickNo || roundTricks.some(rt => !!rt?.leadSuit))) {
+    for (const rt of roundTricks) if (rt?.leadSuit) out.add(rt.leadSuit);
+    return out;
+  }
+  for (const s of SUITS) {
+    if (hasSuitBeenLedPrior(ctx, s)) out.add(s);
+  }
+  return out;
+}
+
 export function shouldDeputyRevealCalledCard17Plus(ctx: Partial<GameCtx>, legal: Card[]): Card | null {
   const contract = ctx?.contract;
   const trick = ctx?.trick || [];
@@ -1787,6 +1855,22 @@ export function shouldDeputyRevealCalledCard17Plus(ctx: Partial<GameCtx>, legal:
   const canBeat = callPow > winPow;
   const allyWinning = isKnownTeammate(seat, curWin.seat, contract, hand);
 
+  // If Napoleon is leading a likely Same-2 '2', an 'A', or a role card and still holds the trick, Deputy keeps the called card hidden.
+  const napStrongLeadHold = isNapStrongLeadHold({
+    contract,
+    trick,
+    trickNo,
+    allyWinning,
+    curWinSeat: curWin.seat,
+    seatsBehind: enemiesBehind,
+    voids: ctx?.voids,
+    seenIds,
+    hand,
+  });
+  if (napStrongLeadHold && legal.some(c => c.id !== callCard.id)) {
+    return null;
+  }
+
   let unseenTrumps = 0;
   let unseenHigherTrumps = 0;
   if (trumpSuit) {
@@ -1860,20 +1944,7 @@ export function shouldDeputyRevealCalledCard17Plus(ctx: Partial<GameCtx>, legal:
     !openKittyNapCards.has(callSuitTwoId) &&
     enemyCanFollowLed;
 
-  const playedCardsArr = ctx?.playedCards as Card[] | undefined;
-  const isFirstRoundOfCallSuit = ledSuit === callCard.suit && (() => {
-    if (Array.isArray(playedCardsArr)) {
-      return !playedCardsArr.some(pc => pc?.suit === callCard.suit);
-    }
-    if (trickNo === 0) return true;
-    if (!extraSeen || extraSeen.size === 0) return true;
-    const trickIdSet = new Set(trick.map(t => t.card?.id).filter(Boolean));
-    const discardIdSet = new Set(visibleDiscardedKitty(ctx).map(c => c.id));
-    for (const id of extraSeen) {
-      if (id[0] === callCard.suit && !trickIdSet.has(id) && !discardIdSet.has(id)) return false;
-    }
-    return true;
-  })();
+  const isFirstRoundOfCallSuit = ledSuit === callCard.suit && !hasSuitBeenLedPrior(ctx, callCard.suit);
 
   const yoromekiBehindRisk =
     !noEnemyBehind &&
@@ -2077,12 +2148,14 @@ export function getPrunedLegalForMCTS(ctx: Partial<GameCtx>): Card[] {
             ? (napPtsPr < ctx.contract.num && napPtsPr + trickPts + 1 >= ctx.contract.num && (ctx.contract.num === 20 || allyPtsPr >= 1))
             : (allyPtsPr < (21 - ctx.contract.num) && allyPtsPr + trickPts + 1 >= (21 - ctx.contract.num));
           const trickLockedForRoleClinch = canClinchRole && (trick.length >= 4 || winPow >= 9000);
-          const allowHighBidOverride = highBidNapSide && trick.length < 4 && winPow < 9000;
+          const napStrongHoldPrune = isNapStrongLeadHold({ ...ctx, allyWinning: allyWin, curWinSeat: curWin.seat });
+          const allowHighBidOverride = highBidNapSide && !napStrongHoldPrune && trick.length < 4 && winPow < 9000;
           const mightyEscapePrune = trickNo >= 6 ? evaluateDeputyMightyEscapeOnAllyWin({ ...ctx, legal }) : NO_MIGHTY_ESCAPE;
           const kept = legal.filter(c => {
             if (!isRoleCardBase(c, ctx.contract)) return true;
             if (trickLockedForRoleClinch) return true;
             if (c.id === '♠A' && mightyEscapePrune.allowCandidate) return true;
+            if (napStrongHoldPrune) return false;
             const testTrick = [...trick, { seat: seatForPrune, card: c }];
             const myPow = cardPowerLocal(ctx.contract, trickNo, c, testTrick, testTrick.length >= 5);
             if (myPow <= winPow) return false;
@@ -2103,7 +2176,10 @@ export function getPrunedLegalForMCTS(ctx: Partial<GameCtx>): Card[] {
   if (ctx?.contract?.suit === 'NT' && legal.length > 1 && legal.some(c => c.id === '♠A')) {
     const ntPlan = analyzeNTMightyPlan({ ...ctx, legal });
     const trickPtsNT = trick.filter(t => FACE.includes(t.card.rank)).length;
-    const highBidSkipMightyPrune = highBidNapSide && trick.length > 0 && (trickPtsNT >= 1 || ctx.contract.call?.id === '♠A');
+    const curWinNT = trick.length > 0 ? getCurrentWinner(ctx) : null;
+    const allyWinNT = !!(curWinNT && ctx.contract && isKnownTeammate(seatForPrune, curWinNT.seat, ctx.contract, hand));
+    const napStrongHoldNTPrune = isNapStrongLeadHold({ ...ctx, allyWinning: allyWinNT, curWinSeat: curWinNT?.seat });
+    const highBidSkipMightyPrune = highBidNapSide && !napStrongHoldNTPrune && trick.length > 0 && (trickPtsNT >= 1 || ctx.contract.call?.id === '♠A');
     if (ntPlan.isActive && ntPlan.shouldHoldMighty && !ntPlan.emergency && !highBidSkipMightyPrune) {
       const nonMighty = legal.filter(c => c.id !== '♠A');
       if (trick.length === 0) {

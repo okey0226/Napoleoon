@@ -2193,6 +2193,7 @@ function buildOnlinePlayCtx(m: any, seat: number, params: StrategyParams) {
     trickNo: m.trickNo,
     contract: { ...c, deputy: knownDeputy },
     playedCards: m.playedCards,
+    roundTricks: m.roundTricks || [],
     voids: m.voids,
     bidHistory: m.bidHistory || [],
     seat,

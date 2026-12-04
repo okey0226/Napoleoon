@@ -48,6 +48,8 @@ export interface GameCtx {
   playoffCount?: number;
   contract?: Contract | null;
   playedCards?: Card[];
+  roundTricks?: Array<{ leadSuit?: Suit; trickNo?: number }>;
+  priorLedSuits?: Suit[] | Set<Suit>;
   discardedKitty?: Card[];
   kitty?: Card[];
   openKitty?: Card[];

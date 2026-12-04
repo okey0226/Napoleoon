@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cardById, defaultStrategy, legalCardsFor, type Card, type Contract, type TrickEntry } from './constants.ts';
+import { cardById, defaultStrategy, legalCardsFor, type Card, type Contract, type Suit, type TrickEntry } from './constants.ts';
 import {
   buildBeliefModel,
   sampleConstrainedWorld,
@@ -667,8 +667,8 @@ test('Head-to-Head Benchmark: Grandmaster policy dominates naive baseline on bot
   let dealSeed = 20261123;
   const dealRng = () => { dealSeed = (dealSeed * 1664525 + 1013904223) >>> 0; return dealSeed / 4294967296; };
 
-  function simulateDeal(handsInit: Card[][], kitty: Card[], gmSide: 'NAP' | 'ALLY', dealIdx: number): boolean {
-    let playSeed = (dealIdx + 1) * 9973 + (gmSide === 'NAP' ? 17 : 31);
+  function simulateDeal(handsInit: Card[][], kitty: Card[], gmSide: 'NAP' | 'ALLY' | 'NONE', dealIdx: number): boolean {
+    let playSeed = (dealIdx + 1) * 9973 + (gmSide === 'ALLY' ? 31 : 17);
     const playRng = () => { playSeed = (playSeed * 1664525 + 1013904223) >>> 0; return playSeed / 4294967296; };
     const naiveChoose = (legal: Card[]): Card => legal[Math.floor(playRng() * legal.length)];
 
@@ -694,6 +694,7 @@ test('Head-to-Head Benchmark: Grandmaster policy dominates naive baseline on bot
     const points = [0, 0, 0, 0, 0];
     const voids: Array<Record<string, boolean>> = [{}, {}, {}, {}, {}];
     const seen = new Set<string>(kitty.map(c => c.id));
+    const priorLed = new Set<Suit>();
     let active = 0;
 
     for (let trickNo = 0; trickNo < 10; trickNo++) {
@@ -702,9 +703,9 @@ test('Head-to-Head Benchmark: Grandmaster policy dominates naive baseline on bot
         const hand = hands[active];
         const legal = legalCardsFor(hand, trick, trickNo);
         const onNap = active === 0 || (!contract.solo && active === dep);
-        const useGM = (gmSide === 'NAP') ? onNap : !onNap;
+        const useGM = gmSide === 'NAP' ? onNap : gmSide === 'ALLY' ? !onNap : false;
         const chosen = useGM
-          ? grandmasterChooseCard(active, hand, legal, trick, trickNo, contract, points, allianceKittyPoints, voids, null, seen)
+          ? grandmasterChooseCard(active, hand, legal, trick, trickNo, contract, points, allianceKittyPoints, voids, null, seen, undefined, false, undefined, { priorLedSuits: priorLed })
           : naiveChoose(legal);
         seen.add(chosen.id);
         hands[active] = hand.filter(c => c.id !== chosen.id);
@@ -713,6 +714,7 @@ test('Head-to-Head Benchmark: Grandmaster policy dominates naive baseline on bot
         trick.push({ seat: active, card: chosen });
         active = (active + 1) % 5;
       }
+      if (trick[0]?.card?.suit) priorLed.add(trick[0].card.suit);
       const win = winningEntryFast(contract, trickNo, trick, false)!;
       const pts = trick.filter(t => ['10', 'J', 'Q', 'K', 'A'].includes(t.card.rank)).length;
       points[win.seat] += pts;
@@ -721,12 +723,13 @@ test('Head-to-Head Benchmark: Grandmaster policy dominates naive baseline on bot
 
     const napPts = points[0] + (contract.solo || dep < 0 ? 0 : points[dep]);
     const napWon = napPts >= 13 && napPts < 20;
-    return gmSide === 'NAP' ? napWon : !napWon;
+    return gmSide === 'ALLY' ? !napWon : napWon;
   }
 
   let gmNapWins = 0;
+  let baseNapWins = 0;
   let gmAllyWins = 0;
-  const totalDeals = 24;
+  const totalDeals = 40;
   for (let d = 0; d < totalDeals; d++) {
     const deck = fullDeck.slice();
     for (let i = deck.length - 1; i > 0; i--) {
@@ -736,12 +739,13 @@ test('Head-to-Head Benchmark: Grandmaster policy dominates naive baseline on bot
     const hands = [deck.slice(0, 10), deck.slice(10, 20), deck.slice(20, 30), deck.slice(30, 40), deck.slice(40, 50)];
     const kitty = deck.slice(50, 52);
     if (simulateDeal(hands, kitty, 'NAP', d)) gmNapWins++;
+    if (simulateDeal(hands, kitty, 'NONE', d)) baseNapWins++;
     if (simulateDeal(hands, kitty, 'ALLY', d)) gmAllyWins++;
   }
 
   // On identical deals, Grandmaster as Napoleon should win far more often than baseline Napoleon, and GM Alliance should crush baseline Nap!
-  assert.ok(gmNapWins >= 12, `Expected GM Napoleon >= 12/${totalDeals} wins vs naive Alliance, got ${gmNapWins}`);
-  assert.ok(gmAllyWins >= 19, `Expected GM Alliance >= 19/${totalDeals} wins vs naive Napoleon, got ${gmAllyWins}`);
+  assert.ok(gmNapWins >= 18 && gmNapWins >= baseNapWins + 6, `Expected GM Napoleon >= 18/${totalDeals} and >= base+6 (base=${baseNapWins}), got ${gmNapWins}`);
+  assert.ok(gmAllyWins >= 30, `Expected GM Alliance >= 30/${totalDeals} wins vs naive Napoleon, got ${gmAllyWins}`);
 });
 
 test('Parallel 4-Shard Worker Search merges midgame CRN and endgame αβ shards cleanly', () => {
@@ -2030,7 +2034,7 @@ test('17-20 High-Bid Deputy Commitment: plays called card & role cards on point 
   });
   assert.equal(mighty17Mcts?.id, '♠A', `MCTS 17-NT Deputy must play called ♠A when ♠ is led even with ♥Q unseen (got ${mighty17Mcts?.id})`);
 
-  // 7) 18♠ stand, call ♠J (正J), Nap leads ♠A -> Deputy holding [♠J, ♠4] MUST feed called ♠J!
+  // 7) 18♠ stand, call ♠J (正J), Nap leads ♠A -> Deputy holding [♠J, ♠4] must NOT burn ♠J onto Nap's strong lead!
   const contract18CallJ: Contract = {
     nap: 0,
     deputy: 2,
@@ -2057,7 +2061,7 @@ test('17-20 High-Bid Deputy Commitment: plays called card & role cards on point 
     players: Array(5).fill({ handCount: 8 }),
     params: { ...defaultStrategy(), maxThinkTimeMs: 120 },
   });
-  assert.equal(callJMcts?.id, '♠J', `18-bid Deputy holding called ♠J on Nap ♠A lead must play/feed ♠J (got ${callJMcts?.id})`);
+  assert.equal(callJMcts?.id, '♠4', `18-bid Deputy holding called ♠J on Nap ♠A lead must hold ♠J and play ♠4 (got ${callJMcts?.id})`);
 });
 
 test('Alliance Point Attachment & Captures: wins 4th/5th-seat tricks with 10/J/Q/K over spot cards and smears onto likely ally wins', () => {

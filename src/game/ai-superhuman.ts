@@ -21,7 +21,14 @@ import {
   type TrickEntry,
   type StrategyParams,
 } from './constants.ts';
-import { classifyNTWinnersAndLosers, analyzeNapStrongSuits, shouldDeputyRevealCalledCard17Plus, evaluateDeputyMightyEscapeOnAllyWin } from './trick-analysis.ts';
+import {
+  classifyNTWinnersAndLosers,
+  analyzeNapStrongSuits,
+  shouldDeputyRevealCalledCard17Plus,
+  evaluateDeputyMightyEscapeOnAllyWin,
+  hasSuitBeenLedPrior,
+  getPriorLedSuitsSet,
+} from './trick-analysis.ts';
 import {
   MIN_BID_WIN_RATE_FLOOR,
   computeDeclarationBidExpectedRate,
@@ -46,6 +53,7 @@ import {
   canEnemyHoldMightyBehind,
   evaluateColorOverruffRisk,
   evaluateSecretDeputyRevealCost,
+  isNapStrongLeadHold,
   computeNearCriticalTrailingFaces,
   evaluateMidGameAllTakePlan,
   computeNextLeadPositionScore,
@@ -58,6 +66,13 @@ import {
   type AuctionConditioningInput,
   type EndgameCandidateStats,
 } from './ai-precision.ts';
+
+export interface ExtraPlayContext {
+  playedCards?: Card[];
+  discardedKitty?: Card[];
+  roundTricks?: Array<{ leadSuit?: Suit; trickNo?: number }>;
+  priorLedSuits?: Set<Suit> | Suit[];
+}
 
 // ==========================================
 // Fast Core Helpers (100% Rule-Identical)
@@ -1406,6 +1421,16 @@ export function filterDominatedBlunders(ctx: any, candidates: Card[]): Card[] {
     );
     const protectIds = new Set<string>();
     let hasSafeNonMasterAlt = false;
+    const napStrongHoldG = isNapStrongLeadHold({
+      contract,
+      trick,
+      trickNo,
+      allyWinning: allyWinNow,
+      curWinSeat: effCurW.seat,
+      voids,
+      seenIds,
+      hand,
+    });
 
     for (const c of filtered) {
       const w = winningEntryFast(contract, trickNo, [...trick, { seat, card: c }], trick.length < 4);
@@ -1423,7 +1448,8 @@ export function filterDominatedBlunders(ctx: any, candidates: Card[]): Card[] {
         contract.num >= 17 &&
         !contract.revealedCall &&
         !!contract.call &&
-        c.id === contract.call.id;
+        c.id === contract.call.id &&
+        !napStrongHoldG;
       const allowedByClinch = allyWinNow && !avoidAllTake && clinchesNowWithFaceG && lockedAllyForClinchG;
 
       if (!winsNow && c.rank === 'A' && c.id !== '♠A' && !allowedByClinch) {
@@ -1578,6 +1604,7 @@ function fastRolloutChooseCard(
   seenIds?: Set<string>,
   deputyProbs?: number[],
   napSuitScores?: Partial<Record<Suit, number>>,
+  extraCtx?: ExtraPlayContext,
 ): Card {
   const legalLen = legal.length;
   if (legalLen === 1) return legal[0];
@@ -2170,6 +2197,26 @@ function fastRolloutChooseCard(
     }
   }
 
+  const napStrongLeadHoldFast =
+    isDeputy &&
+    !revealed &&
+    isNapStrongLeadHold({
+      contract,
+      trick,
+      trickNo,
+      allyWinning,
+      curWinSeat: curW.seat,
+      voids,
+      seenIds,
+      hand,
+    });
+  let napSeatBehindFast = false;
+  if (!isLast && isDeputy) {
+    const ssF = trick[0].seat;
+    for (let k = tLen + 1; k < 5; k++) {
+      if ((ssF + k) % 5 === napSeat) { napSeatBehindFast = true; break; }
+    }
+  }
   const nearCritPreFast = computeNearCriticalTrailingFaces({
     contract,
     seat,
@@ -2233,11 +2280,13 @@ function fastRolloutChooseCard(
       }
       if (isDeputy && !revealed && c.id === callId) {
         const isZeroPtFourFiveCallFast = tLen >= 3 && trickPts === 0 && c.suit === ledSuit && !mustWinStrictPreFast;
-        const isTwoThreeCallFast = tLen <= 2 && c.suit === ledSuit && (highBidNapSide || face || role);
-        if (isZeroPtFourFiveCallFast) {
+        const isTwoThreeCallFast = !napStrongLeadHoldFast && tLen <= 2 && c.suit === ledSuit && (highBidNapSide || face || role);
+        if (napStrongLeadHoldFast) {
+          cost += 260;
+        } else if (isZeroPtFourFiveCallFast) {
           cost += 220;
         } else if (isTwoThreeCallFast) {
-          cost += allyWinning ? -180 : -180;
+          cost -= 180;
         } else if (highBidNapSide || mustWinStrictPreFast) {
           cost += allyWinning ? 320 : (mustWinStrictPreFast ? -180 : (trickPts >= 2 ? 0 : 180));
         } else {
@@ -2380,21 +2429,43 @@ function fastRolloutChooseCard(
       const yoromekiBehindRisk = !noEnemyBehind && callCardFast.id === '♠A' && !shadowOut;
 
       let callSuitPriorSeen = false;
-      if (trickNo > 0 && seenIds && seenIds.size > 0) {
-        const cIds = SUIT_RANK_IDS[callCardFast.suit];
-        for (let r = 0; r < 13; r++) {
-          const id = cIds[r];
-          if (!seenIds.has(id)) continue;
-          let inCurTrick = false;
-          for (let ti = 0; ti < tLen; ti++) {
-            if (trick[ti].card.id === id) { inCurTrick = true; break; }
+      if (trickNo > 0) {
+        if (extraCtx?.priorLedSuits instanceof Set) {
+          callSuitPriorSeen = extraCtx.priorLedSuits.has(callCardFast.suit);
+        } else if (Array.isArray(extraCtx?.priorLedSuits)) {
+          callSuitPriorSeen = extraCtx.priorLedSuits.includes(callCardFast.suit);
+        } else if (extraCtx?.roundTricks || extraCtx?.playedCards) {
+          callSuitPriorSeen = hasSuitBeenLedPrior(
+            {
+              seat,
+              hand,
+              trick,
+              trickNo,
+              contract,
+              playedCards: extraCtx.playedCards,
+              discardedKitty: extraCtx.discardedKitty,
+              roundTricks: extraCtx.roundTricks,
+            },
+            callCardFast.suit,
+          );
+        } else if (seenIds && seenIds.size > 0) {
+          const cIds = SUIT_RANK_IDS[callCardFast.suit];
+          for (let r = 0; r < 13; r++) {
+            const id = cIds[r];
+            if (!seenIds.has(id)) continue;
+            let inCurTrick = false;
+            for (let ti = 0; ti < tLen; ti++) {
+              if (trick[ti].card.id === id) { inCurTrick = true; break; }
+            }
+            if (!inCurTrick) { callSuitPriorSeen = true; break; }
           }
-          if (!inCurTrick) { callSuitPriorSeen = true; break; }
         }
       }
       const isFirstRoundCallSuitFast = ledSuit === callCardFast.suit && (trickNo === 0 || !callSuitPriorSeen);
 
-      if (ledSuit === callCardFast.suit) {
+      if (napStrongLeadHoldFast && legalLen > 1) {
+        // Napoleon is leading a live Same-2 '2', 'A', or role card and still holds the trick -> stay hidden!
+      } else if (ledSuit === callCardFast.suit) {
         const hasNonFaceSpotFast = legal.some(c => c.id !== callCardFast.id && !IS_FACE_RANK[c.rank] && !isRoleCardFast(c, contract));
         if (tLen >= 3 && trickPts === 0 && !mustWinStrictPreFast && hasNonFaceSpotFast) {
           // 4th/5th seat on 0-pt trick: allow ducking instead of forcing called card
@@ -2629,7 +2700,16 @@ function fastRolloutChooseCard(
       }
     }
     if (trickPts >= 2) return cheapestWin;
-    if (trickPts >= 1 && (highBidNapSide || cheapestWinCost < 760 || trickNo >= 5 || nonWinIsFace)) return cheapestWin;
+    if (
+      trickPts >= 1 &&
+      (
+        highBidNapSide ||
+        cheapestWinCost < 760 ||
+        trickNo >= 5 ||
+        nonWinIsFace ||
+        (cheapestWin.id === '♠A' && (shadowOut || isLast) && !avoidAllTake && (isLast || allEnemiesPlayed || (isDeputy && !revealed && callId === '♠A' && !napSeatBehindFast)))
+      )
+    ) return cheapestWin;
     if ((isLast || allEnemiesPlayed) && trickPts === 0 && cheapestWinCost <= 110 && !avoidAllTake && !(skipCalledZeroPtLastFast && cheapestWin.id === callId) && (bestSafe?.rank === '2' || onNapSide)) return cheapestWin;
     if (isLast && trickPts === 0 && IS_FACE_RANK[cheapestWin.rank] && !isRoleCardFast(cheapestWin, contract) && !avoidAllTake && !(skipCalledZeroPtLastFast && cheapestWin.id === callId)) return cheapestWin;
     if (nonWinIsFace && (highBidNapSide || cheapestWinCost < 760)) return cheapestWin;
@@ -2663,10 +2743,11 @@ export function grandmasterChooseCard(
   deputyProbs?: number[],
   fastRollout = false,
   napSuitScores?: Partial<Record<Suit, number>>,
+  extraCtx?: ExtraPlayContext,
 ): Card {
   if (legal.length === 1) return legal[0];
   if (fastRollout) {
-    return fastRolloutChooseCard(seat, hand, legal, trick, trickNo, contract, points, allianceKittyPoints, voids, seenIds, deputyProbs, napSuitScores);
+    return fastRolloutChooseCard(seat, hand, legal, trick, trickNo, contract, points, allianceKittyPoints, voids, seenIds, deputyProbs, napSuitScores, extraCtx);
   }
 
   const isNap = seat === contract.nap;
@@ -3396,6 +3477,10 @@ export function grandmasterChooseCard(
             else if (isT && c.rank !== '2' && c.id !== '♠A' && (!face || !callingTrumpJGM)) sc += (callingTrumpJGM ? 9 : 12) - rIdx * 0.1;
           }
           // PHASE 2 STRATEGIC PLAN: Cash promoted side-suit MASTERS once enemy trumps are depleted!
+          // Also cash guaranteed master TRUMPS (unseenTrumps <= 1, mightyOut) ahead of losing spot cards (without displacing side masters).
+          if (safeMaster && isT && unseenTrumps <= 1 && c.id !== '♠A' && !aceVuln.vulnerable && mightyOut) {
+            sc += 32 + (face ? 2 : 0);
+          }
           if (safeMaster && !isT && c.id !== '♠A') {
             let anyEnemyVoid = false;
             for (let s = 0; s < 5; s++) {
@@ -3906,9 +3991,39 @@ export function grandmasterChooseCard(
       // Note: at 17-20 bids, safe reveals are already returned by `shouldDeputyRevealCalledCard17Plus`, so reaching here means
       // turn-rotation risk was too high to force-reveal!
       if (isDeputy && !contract.revealedCall && contract.call && c.id === contract.call.id) {
+        const napStrongHoldGM = isNapStrongLeadHold({
+          contract,
+          trick,
+          trickNo,
+          allyWinning: effectiveAllyWinning,
+          curWinSeat: effectiveCurW.seat,
+          seatsBehind,
+          voids,
+          seenIds,
+          hand,
+        });
+        const isFirstRoundCallSuitGM =
+          c.suit === ledSuit &&
+          (trickNo === 0 || !hasSuitBeenLedPrior(
+            {
+              seat,
+              hand,
+              trick,
+              trickNo,
+              contract,
+              playedCards: extraCtx?.playedCards,
+              discardedKitty: extraCtx?.discardedKitty,
+              roundTricks: extraCtx?.roundTricks,
+              priorLedSuits: extraCtx?.priorLedSuits,
+              seenIds,
+            } as unknown as Parameters<typeof hasSuitBeenLedPrior>[0],
+            c.suit,
+          ));
         const isZeroPtFourFiveCallGM = trick.length >= 3 && trickPts === 0 && c.suit === ledSuit && !mustWinStrictPreGM;
-        const isTwoThreeCallGM = trick.length <= 2 && c.suit === ledSuit && (contract.num >= 17 || face || role);
-        if (isZeroPtFourFiveCallGM) {
+        const isTwoThreeCallGM = !napStrongHoldGM && isFirstRoundCallSuitGM && trick.length <= 2 && (contract.num >= 17 || face || role);
+        if (napStrongHoldGM) {
+          cost += 260;
+        } else if (isZeroPtFourFiveCallGM) {
           cost += 220;
         } else if (isTwoThreeCallGM) {
           cost -= 180;
@@ -3933,6 +4048,8 @@ export function grandmasterChooseCard(
             allianceKittyPoints,
             seat,
             nonWinMustDonateFace: otherNonWinFaceGM,
+            napStrongLeadHold: napStrongHoldGM,
+            isFirstRoundCallSuit: isFirstRoundCallSuitGM,
           });
         }
       }
@@ -4044,10 +4161,25 @@ export function grandmasterChooseCard(
 
   const highBidNapSide = onNapSide && contract.num >= 17;
 
-  // Unified Deputy Call Reveal (all contracts 2nd/3rd seat on 1st round of callSuit; 17+ 4th/5th seat >=1pt; 4th/5th seat 0pt passes)
+  // Unified Deputy Call Reveal (all contracts 2nd/3rd seat on 1st round of callSuit; 17+ 4th/5th seat >=1pt; 4th/5th seat 0pt passes; respects Nap strong lead hold)
   if (isDeputy && !contract.revealedCall && contract.call && !avoidAllTake) {
     const mustCall17GM = shouldDeputyRevealCalledCard17Plus(
-      { seat, hand, legal: pool, trick, trickNo, contract, voids, points, allianceKittyPoints, seenIds } as unknown as Parameters<typeof shouldDeputyRevealCalledCard17Plus>[0],
+      {
+        seat,
+        hand,
+        legal: pool,
+        trick,
+        trickNo,
+        contract,
+        voids,
+        points,
+        allianceKittyPoints,
+        seenIds,
+        playedCards: extraCtx?.playedCards,
+        discardedKitty: extraCtx?.discardedKitty,
+        roundTricks: extraCtx?.roundTricks,
+        priorLedSuits: extraCtx?.priorLedSuits,
+      } as unknown as Parameters<typeof shouldDeputyRevealCalledCard17Plus>[0],
       pool,
     );
     if (mustCall17GM) return mustCall17GM;
@@ -4296,7 +4428,16 @@ export function grandmasterChooseCard(
     }
     if (trickPts >= 2) return cheapestWin;
     if (!onNapSide && allyNeed >= 1 && allyNeed <= 2 && trickPts >= 1 && cheapestWinCost < 900) return cheapestWin;
-    if (trickPts >= 1 && (highBidNapSide || cheapestWinCost < 760 || trickNo >= 5 || nonWinIsFace)) return cheapestWin;
+    if (
+      trickPts >= 1 &&
+      (
+        highBidNapSide ||
+        cheapestWinCost < 760 ||
+        trickNo >= 5 ||
+        nonWinIsFace ||
+        (cheapestWin.id === '♠A' && mightySafeNow && !avoidAllTake && (isLast || allEnemiesPlayed || (isDeputy && !contract.revealedCall && contract.call?.id === '♠A' && !seatsBehind.includes(contract.nap))))
+      )
+    ) return cheapestWin;
     // Next-Trick Lead-Seat Tempo: Napoleon's 上家 cheaply seizing a 0pt trick to lead INTO Napoleon next trick!
     if (!onNapSide && trickPts === 0 && myNextLeadPosScore >= 12 && cheapestWinCost <= 95 && !isFaceFast(cheapestWin) && !avoidAllTake) {
       return cheapestWin;
@@ -4338,6 +4479,12 @@ export function chooseColorDeputyCard(ctx: any): Card | null {
     undefined,
     false,
     napSuitScores,
+    {
+      playedCards: ctx.playedCards,
+      discardedKitty: visibleDiscardedKitty(ctx),
+      roundTricks: ctx.roundTricks,
+      priorLedSuits: ctx.priorLedSuits,
+    },
   );
 }
 
@@ -4499,6 +4646,7 @@ function fastCutoffPlayout(
   const pts = points.slice();
   const v = cloneVoids(voids);
   const seenIds = buildSeenIdsFromMask(maskLo, maskHi);
+  const priorLed = new Set<Suit>();
   let tr = trick.slice();
   let tNo = trickNo;
   let act = active;
@@ -4506,6 +4654,7 @@ function fastCutoffPlayout(
 
   while (tNo < 10 && guard++ < 50) {
     if (tr.length === 5) {
+      priorLed.add(tr[0].card.suit);
       const w = winningEntryFast(contract, tNo, tr)!;
       let taken = 0;
       for (let i = 0; i < 5; i++) if (isFaceFast(tr[i].card)) taken++;
@@ -4518,7 +4667,7 @@ function fastCutoffPlayout(
     const curHand = h[act];
     if (!curHand || !curHand.length) break;
     const legal = legalCardsFor(curHand, tr, tNo);
-    const chosen = grandmasterChooseCard(act, curHand, legal, tr, tNo, contract, pts, allianceKittyPoints, v, null, seenIds, undefined, true);
+    const chosen = grandmasterChooseCard(act, curHand, legal, tr, tNo, contract, pts, allianceKittyPoints, v, null, seenIds, undefined, true, undefined, { priorLedSuits: priorLed });
     seenIds.add(chosen.id);
     const rmIdx = curHand.indexOf(chosen);
     if (rmIdx >= 0) {
@@ -4830,6 +4979,12 @@ export function solveEndgamePIMC(
     const gmTop = grandmasterChooseCard(
       ctx.seat, myHand, orderedCandidates, trick, ctx.trickNo ?? 0, ctx.contract,
       ctx.points || [0, 0, 0, 0, 0], ctx.allianceKittyPoints || 0, belief.voids, null, gmSeen, belief.deputyProbs, true, belief.napSuitScores,
+      {
+        playedCards: ctx.playedCards,
+        discardedKitty: visibleDiscardedKitty(ctx),
+        roundTricks: ctx.roundTricks,
+        priorLedSuits: ctx.priorLedSuits,
+      },
     );
     const topIdx = orderedCandidates.findIndex(c => c.id === gmTop.id);
     if (topIdx > 0) {
@@ -5030,11 +5185,13 @@ function rolloutFromState(
   deputyProbs?: number[],
   inPlace = false,
   napSuitScores?: Partial<Record<Suit, number>>,
+  priorLedIn?: Set<Suit>,
 ): { score: number; myPlayedIds: Set<string> } {
   const hands = inPlace ? handsIn : handsIn.map(h => h.slice());
   const points = inPlace ? pointsIn : pointsIn.slice();
   const voids = inPlace ? voidsIn : cloneVoids(voidsIn);
   const seenIds = inPlace ? seenIdsIn : new Set<string>(seenIdsIn);
+  const priorLed = inPlace && priorLedIn ? priorLedIn : new Set<Suit>(priorLedIn);
   let trick = inPlace ? trickIn : trickIn.slice();
   let trickNo = trickNoIn;
   let active = activeIn;
@@ -5051,6 +5208,7 @@ function rolloutFromState(
   let guard = 0;
   while (trickNo < 10 && guard++ < 70) {
     if (trick.length === 5) {
+      priorLed.add(trick[0].card.suit);
       const wEntry = winningEntryFast(simContract, trickNo, trick, false)!;
       let taken = 0;
       for (let i = 0; i < 5; i++) if (isFaceFast(trick[i].card)) taken++;
@@ -5075,7 +5233,7 @@ function rolloutFromState(
     if (!legal.length) break;
 
     const chosen = grandmasterChooseCard(
-      active, hand, legal, trick, trickNo, simContract, points, allianceKittyPoints, voids, rng, seenIds, deputyProbs, true, napSuitScores,
+      active, hand, legal, trick, trickNo, simContract, points, allianceKittyPoints, voids, rng, seenIds, deputyProbs, true, napSuitScores, { priorLedSuits: priorLed },
     );
 
     if (active === mySeat) myPlayedIds.add(chosen.id);
@@ -5121,9 +5279,10 @@ function pickTacticalBranches(
   voids: Array<Record<string, boolean>>,
   seenIds: Set<string>,
   maxBranches: number,
+  priorLed?: Set<Suit>,
 ): Card[] {
   if (legal.length <= maxBranches) return legal;
-  const primary = grandmasterChooseCard(seat, hand, legal, trick, trickNo, contract, points, allianceKittyPoints, voids, null, seenIds);
+  const primary = grandmasterChooseCard(seat, hand, legal, trick, trickNo, contract, points, allianceKittyPoints, voids, null, seenIds, undefined, false, undefined, priorLed ? { priorLedSuits: priorLed } : undefined);
   const picked: Card[] = [primary];
   const seen = new Set<string>([primary.id]);
 
@@ -5161,10 +5320,11 @@ function evaluateWithTacticalLookahead(
   rng: () => number,
   branchDepth: number,
   napSuitScores?: Partial<Record<Suit, number>>,
+  priorLedIn?: Set<Suit>,
 ): { score: number; myPlayedIds: Set<string> } {
   if (branchDepth <= 0 || trickNoIn >= 10) {
     return rolloutFromState(
-      handsIn, trickIn, trickNoIn, activeIn, pointsIn, voidsIn, allianceKittyPoints, seenIdsIn, mySeat, worldContract, rng, undefined, false, napSuitScores,
+      handsIn, trickIn, trickNoIn, activeIn, pointsIn, voidsIn, allianceKittyPoints, seenIdsIn, mySeat, worldContract, rng, undefined, false, napSuitScores, priorLedIn,
     );
   }
 
@@ -5173,6 +5333,7 @@ function evaluateWithTacticalLookahead(
   const points = pointsIn.slice();
   const voids = cloneVoids(voidsIn);
   const seenIds = new Set<string>(seenIdsIn);
+  const priorLed = new Set<Suit>(priorLedIn);
   let trick = trickIn.slice();
   let trickNo = trickNoIn;
   let active = activeIn;
@@ -5181,6 +5342,7 @@ function evaluateWithTacticalLookahead(
   let steps = 0;
   while (steps++ < 6 && trickNo < 10) {
     if (trick.length === 5) {
+      priorLed.add(trick[0].card.suit);
       const w = winningEntryFast(simContract, trickNo, trick, false)!;
       let taken = 0;
       for (let i = 0; i < 5; i++) if (isFaceFast(trick[i].card)) taken++;
@@ -5206,7 +5368,7 @@ function evaluateWithTacticalLookahead(
 
     // Genuine decision point -> branch on top contrasting tactical plays (team minimax!)
     const maxBranches = branchDepth >= 3 ? 3 : 2;
-    const branches = pickTacticalBranches(active, hand, legal, trick, trickNo, simContract, points, allianceKittyPoints, voids, seenIds, maxBranches);
+    const branches = pickTacticalBranches(active, hand, legal, trick, trickNo, simContract, points, allianceKittyPoints, voids, seenIds, maxBranches, priorLed);
     const myTeamIsNap = mySeat === simContract.nap || (!simContract.solo && mySeat === simContract.deputy);
     const actIsNap = active === simContract.nap || (!simContract.solo && active === simContract.deputy);
     const isMax = myTeamIsNap === actIsNap;
@@ -5218,6 +5380,7 @@ function evaluateWithTacticalLookahead(
       if (trick.length > 0 && c.suit !== trick[0].card.suit) bVoids[active][trick[0].card.suit] = true;
       const bSeen = new Set<string>(seenIds);
       bSeen.add(c.id);
+      const bPriorLed = new Set<Suit>(priorLed);
       const bContract = { ...simContract, revealedCall: simContract.revealedCall || (!!simContract.call && c.id === simContract.call.id) };
       const bTrick: TrickEntry[] = [...trick, { seat: active, card: c }];
       let bAct = (active + 1) % 5;
@@ -5225,6 +5388,7 @@ function evaluateWithTacticalLookahead(
       const bPts = points.slice();
       let bResTrick = bTrick;
       if (bTrick.length === 5) {
+        bPriorLed.add(bTrick[0].card.suit);
         const w = winningEntryFast(bContract, bTNo, bTrick, false)!;
         let taken = 0;
         for (let i = 0; i < 5; i++) if (isFaceFast(bTrick[i].card)) taken++;
@@ -5234,16 +5398,16 @@ function evaluateWithTacticalLookahead(
         bResTrick = [];
       }
       const res = evaluateWithTacticalLookahead(
-        bHands, bResTrick, bTNo, bAct, bPts, bVoids, allianceKittyPoints, bSeen, mySeat, bContract, rng, branchDepth - 1, napSuitScores,
+        bHands, bResTrick, bTNo, bAct, bPts, bVoids, allianceKittyPoints, bSeen, mySeat, bContract, rng, branchDepth - 1, napSuitScores, bPriorLed,
       );
       if (!bestRes || (isMax ? res.score > bestRes.score : res.score < bestRes.score)) {
         bestRes = res;
       }
     }
-    return bestRes || rolloutFromState(hands, trick, trickNo, active, points, voids, allianceKittyPoints, seenIds, mySeat, simContract, rng, undefined, false, napSuitScores);
+    return bestRes || rolloutFromState(hands, trick, trickNo, active, points, voids, allianceKittyPoints, seenIds, mySeat, simContract, rng, undefined, false, napSuitScores, priorLed);
   }
 
-  return rolloutFromState(hands, trick, trickNo, active, points, voids, allianceKittyPoints, seenIds, mySeat, simContract, rng, undefined, false, napSuitScores);
+  return rolloutFromState(hands, trick, trickNo, active, points, voids, allianceKittyPoints, seenIds, mySeat, simContract, rng, undefined, false, napSuitScores, priorLed);
 }
 
 /**
@@ -5295,6 +5459,7 @@ export function runSuperhumanSearch(
   for (const c of ctx.playedCards || []) if (c?.id) baseSeenIds.add(c.id);
   for (const c of visibleDiscardedKitty(ctx)) if (c?.id) baseSeenIds.add(c.id);
   for (const t of baseTrick) if (t?.card?.id) baseSeenIds.add(t.card.id);
+  const basePriorLed = getPriorLedSuitsSet(ctx);
 
   // Order initial candidates by prior so the best moves are always evaluated first even under tight time budgets
   let activeCandidates = playableLegal.slice();
@@ -5402,8 +5567,10 @@ export function runSuperhumanSearch(
       let active = (ctx.seat + 1) % 5;
       let trickNo = baseTrickNo;
       const points = basePoints.slice();
+      const simPriorLed = new Set<Suit>(basePriorLed);
 
       if (trick.length === 5) {
+        simPriorLed.add(trick[0].card.suit);
         const wEntry = winningEntryFast(rootContract, trickNo, trick, false)!;
         let taken = 0;
         for (let i = 0; i < 5; i++) if (isFaceFast(trick[i].card)) taken++;
@@ -5431,10 +5598,10 @@ export function runSuperhumanSearch(
 
       const simRes = useLookahead
         ? evaluateWithTacticalLookahead(
-            hands, trick, trickNo, active, points, simVoids, baseAllianceKitty, simSeen, ctx.seat, rootContract, rng, lookaheadDepth, candNapScores,
+            hands, trick, trickNo, active, points, simVoids, baseAllianceKitty, simSeen, ctx.seat, rootContract, rng, lookaheadDepth, candNapScores, simPriorLed,
           )
         : rolloutFromState(
-            hands, trick, trickNo, active, points, simVoids, baseAllianceKitty, simSeen, ctx.seat, rootContract, rng, belief.deputyProbs, true, candNapScores,
+            hands, trick, trickNo, active, points, simVoids, baseAllianceKitty, simSeen, ctx.seat, rootContract, rng, belief.deputyProbs, true, candNapScores, simPriorLed,
           );
 
       const sampleWeight = (useLookahead && lookaheadDepth >= 2) ? 2 : 1;
@@ -5891,6 +6058,7 @@ export function verifyBidWithGrandmasterRollout(
       const points = [0, 0, 0, 0, 0];
       const voids: Array<Record<string, boolean>> = [{}, {}, {}, {}, {}];
       const seenIds = new Set<string>(seenBase);
+      const priorLed = new Set<Suit>();
       let trick: TrickEntry[] = [];
       let trickNo = 0;
       let active = 0;
@@ -5898,6 +6066,7 @@ export function verifyBidWithGrandmasterRollout(
 
       while (trickNo < 10 && guard++ < 70) {
         if (trick.length === 5) {
+          priorLed.add(trick[0].card.suit);
           const wEntry = winningEntryFast(contract, trickNo, trick, false)!;
           let taken = 0;
           for (let i = 0; i < 5; i++) if (isFaceFast(trick[i].card)) taken++;
@@ -5911,7 +6080,7 @@ export function verifyBidWithGrandmasterRollout(
         if (!hand || !hand.length) break;
         const legal = legalCardsFor(hand, trick, trickNo);
         if (!legal.length) break;
-        const chosen = grandmasterChooseCard(active, hand, legal, trick, trickNo, contract, points, allianceKittyPoints, voids, rng, seenIds, undefined, true);
+        const chosen = grandmasterChooseCard(active, hand, legal, trick, trickNo, contract, points, allianceKittyPoints, voids, rng, seenIds, undefined, true, undefined, { priorLedSuits: priorLed });
         seenIds.add(chosen.id);
         hands[active] = hand.filter(c => c.id !== chosen.id);
         if (trick.length > 0 && chosen.suit !== trick[0].card.suit) voids[active][trick[0].card.suit] = true;
