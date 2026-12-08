@@ -13,6 +13,7 @@ import {
   computeNextLeadPositionScore,
   selectGuaranteedOrSafeEndgameMove,
   dealAuctionConditionedFourHands,
+  evaluateSameTwoAllyFeed,
   type EndgameCandidateStats,
 } from './ai-precision.ts';
 import {
@@ -24,7 +25,8 @@ import {
 } from './ai-superhuman.ts';
 import { defaultStrategy, FACE, SUITS, RANKS } from './constants.ts';
 import { analyzeHandForBid, computeOptimalBidStrategy } from './bid-strategy.ts';
-import { computeProperBid, decideNextBid, determineRole, chooseCardToPlay, chooseDiscard, canSendS1, canSendS3 } from './ai-tactics.ts';
+import { computeProperBid, decideNextBid, determineRole, chooseCardToPlay, chooseDiscard, canSendS1, canSendS3, chooseCardWithMCTS } from './ai-tactics.ts';
+import { isCurrentWinnerLocked, analyzeNTMightyPlan } from './trick-analysis.ts';
 import { createMatchState, dealRound, enterPrepOrAuction, applyAuctionAction } from './engine.ts';
 
 function c(id: string): Card {
@@ -886,3 +888,470 @@ test('10d. 45-deal live 52-card engine auction stress invariant: zero 4-5 seat s
   assert.ok(stood >= 40, `Expected >=40/45 deals to find a Napoleon, got ${stood}`);
   assert.ok(avgBidders < 2.8, `Expected avg unique bidders < 2.8, got ${avgBidders.toFixed(2)}`);
 });
+
+// ============================================================================
+// 11. Regression Suite: Strategic Bug Fixes Across Play, Bidding & Rollout
+// ============================================================================
+
+test('11a. Provisional Same-2 at trick.length < 4: 2nd-seat Enemy 2 is not ally-locked and Ally Ace cannot assume it beats led 2', () => {
+  const contract: Contract = {
+    nap: 0, deputy: 4, solo: false, suit: '♠', num: 14, call: c('♣J'), revealedCall: true,
+  };
+  // Ally (seat 1) leads ♦A, Enemy Napoleon (seat 0) plays ♦2 at trick.length === 2. Seat 2 (Ally) acts 3rd.
+  const lockCheck = isCurrentWinnerLocked({
+    hand: [c('♠8'), c('♥4')],
+    legal: [c('♠8'), c('♥4')],
+    trick: [{ seat: 1, card: c('♦A') }, { seat: 0, card: c('♦2') }],
+    trickNo: 2,
+    contract,
+    playedCards: [],
+    voids: [{}, {}, { '♦': true }, {}, {}],
+    seat: 2,
+    deputy: 4,
+    params: defaultStrategy(),
+    points: [0, 0, 0, 0, 0],
+    discardedKitty: [],
+  });
+  assert.equal(lockCheck.winnerEntry?.seat, 0, 'At trick.length === 2, ♦2 provisionally leads over ♦A');
+  assert.equal(lockCheck.locked, false, '2nd-seat provisional ♦2 must NOT lock ♦A as winner nor be immutable before remaining seats follow');
+
+  // Seat 1 (Ally) leads ♦2 on trick 2; Seat 2 (Ally) holds [♦A, ♦4]: ♦A must NOT score as winning ♦2!
+  const trickWithTwo: TrickEntry[] = [{ seat: 1, card: c('♦2') }];
+  const followOnTwo = chooseCardToPlay({
+    hand: [c('♦A'), c('♦4'), c('♥7')],
+    legal: [c('♦A'), c('♦4')],
+    trick: trickWithTwo,
+    trickNo: 2,
+    contract,
+    playedCards: [],
+    voids: [{}, {}, {}, {}, {}],
+    seat: 2,
+    deputy: 4,
+    isMySideNap: false,
+    isCurrentNapWinning: false,
+    isRevealed: true,
+    isNapLeading: false,
+    lastSeat: false,
+    params: defaultStrategy(),
+    points: [2, 2, 0, 0, 0],
+    discardedKitty: [],
+  });
+  assert.equal(followOnTwo?.id, '♦4', `Must feed ♦4 (not waste ♦A thinking ♦A beats ally ♦2), got ${followOnTwo?.id}`);
+});
+
+test('11b. NT Deputy discipline: never wastes losing called card onto Enemy ♣A, ducks 0-pt 5th-seat non-critical, and obeys napStrongLeadHold', () => {
+  const contract: Contract = {
+    nap: 0, deputy: -1, solo: false, suit: 'NT', num: 15, call: c('♣J'), revealedCall: false,
+  };
+  // 1) Seat 1 (Enemy) leads ♣A on Trick 2; Seat 2 (2nd-seat Deputy) holds [♣J, ♣4]. ♣J loses to ♣A -> never blind-throw called ♣J!
+  const avoidLosingReveal = chooseCardToPlay({
+    hand: [c('♣J'), c('♣4'), c('♥9'), c('♦6')],
+    legal: [c('♣J'), c('♣4')],
+    trick: [{ seat: 1, card: c('♣A') }],
+    trickNo: 2,
+    contract,
+    playedCards: [],
+    voids: [{}, {}, {}, {}, {}],
+    seat: 2,
+    deputy: 2,
+    isMySideNap: true,
+    isCurrentNapWinning: false,
+    isRevealed: false,
+    isNapLeading: false,
+    lastSeat: false,
+    params: defaultStrategy(),
+    points: [2, 0, 0, 0, 0],
+    discardedKitty: [],
+    call: c('♣J'),
+    players: Array(5).fill({ handCount: 8 }),
+  });
+  assert.equal(avoidLosingReveal?.id, '♣4', `2nd-seat NT Deputy must not waste losing called ♣J onto Enemy ♣A, got ${avoidLosingReveal?.id}`);
+
+  // 2) Seat 4 (5th-seat Deputy) facing Enemy ♣6 winning 0-pt trick, non-critical (allyPts=0, margin=6): ducks 0-pt trick with ♣4
+  const duckZeroPtLast = chooseCardToPlay({
+    hand: [c('♣J'), c('♣4'), c('♥9'), c('♦6')],
+    legal: [c('♣J'), c('♣4')],
+    trick: [
+      { seat: 1, card: c('♣6') },
+      { seat: 2, card: c('♣5') },
+      { seat: 3, card: c('♣3') },
+      { seat: 0, card: c('♥4') },
+    ],
+    trickNo: 1,
+    contract: { ...contract, call: c('♣J') },
+    playedCards: [],
+    voids: [{ '♣': true }, {}, {}, {}, {}],
+    seat: 4,
+    deputy: 4,
+    isMySideNap: true,
+    isCurrentNapWinning: false,
+    isRevealed: false,
+    isNapLeading: false,
+    lastSeat: true,
+    params: defaultStrategy(),
+    points: [2, 0, 0, 0, 0],
+    discardedKitty: [],
+    call: c('♣J'),
+    players: Array(5).fill({ handCount: 9 }),
+  });
+  assert.equal(duckZeroPtLast?.id, '♣4', `5th-seat NT Deputy must duck non-critical 0-pt trick instead of exposing ♣J, got ${duckZeroPtLast?.id}`);
+
+  // 3) Napoleon leads ♣2 (strong live Same-2 lead) with ♣A unseen/Nap side, 2nd-seat NT Deputy holds [♣J, ♣4] -> napStrongLeadHold stays hidden!
+  const holdStrongLead = chooseCardToPlay({
+    hand: [c('♣J'), c('♣4'), c('♥9'), c('♦6')],
+    legal: [c('♣J'), c('♣4')],
+    trick: [{ seat: 0, card: c('♣2') }],
+    trickNo: 2,
+    contract,
+    playedCards: [c('♣A')],
+    voids: [{}, {}, {}, {}, {}],
+    seat: 2,
+    deputy: 2,
+    isMySideNap: true,
+    isCurrentNapWinning: true,
+    isRevealed: false,
+    isNapLeading: true,
+    lastSeat: false,
+    params: defaultStrategy(),
+    points: [3, 0, 0, 0, 0],
+    discardedKitty: [],
+    call: c('♣J'),
+    players: Array(5).fill({ handCount: 8 }),
+  });
+  assert.equal(holdStrongLead?.id, '♣4', `NT Deputy must stay hidden under isNapStrongLeadHold when Napoleon leads live Same-2, got ${holdStrongLead?.id}`);
+});
+
+test('11c. Alliance follow conserves unseen-♠A ♥Q / 正J on routine 1pt tricks, picks cheapest winner, and snipes enemy ♠A with ♥Q in Color & NT', () => {
+  const colorContract: Contract = {
+    nap: 0, deputy: 2, solo: false, suit: '♠', num: 14, call: c('♣J'), revealedCall: true,
+  };
+  const ntContract: Contract = {
+    nap: 0, deputy: 2, solo: false, suit: 'NT', num: 14, call: c('♣J'), revealedCall: true,
+  };
+
+  // 1) Ally seat 1 winning trick cleanly (♥A) -> Seat 3 (5th seat Alliance) holds [♥Q, ♥10, ♥4]: must NOT feed unseen-♠A ♥Q onto 1-pt trick!
+  const conserveShadow = chooseCardToPlay({
+    hand: [c('♥Q'), c('♥10'), c('♥4')],
+    legal: [c('♥Q'), c('♥10'), c('♥4')],
+    trick: [
+      { seat: 1, card: c('♥A') },
+      { seat: 2, card: c('♥5') },
+      { seat: 4, card: c('♥6') },
+      { seat: 0, card: c('♥3') },
+    ],
+    trickNo: 2,
+    contract: ntContract,
+    playedCards: [], // ♠A still unseen!
+    voids: [{}, {}, {}, {}, {}],
+    seat: 3,
+    deputy: 2,
+    isMySideNap: false,
+    isCurrentNapWinning: false,
+    isRevealed: true,
+    isNapLeading: false,
+    lastSeat: true,
+    params: defaultStrategy(),
+    points: [2, 1, 0, 0, 0],
+    discardedKitty: [],
+    players: Array(5).fill({ handCount: 8 }),
+  });
+  assert.notEqual(conserveShadow?.id, '♥Q', `Must conserve ♥Q while ♠A is unseen instead of smearing onto Ally trick (got ${conserveShadow?.id})`);
+
+  // 2) Enemy Deputy (seat 2) plays ♠A on ♥ trick in Color & NT -> 5th-seat Alliance holds [♥Q, ♥K, ♥4] -> must snipe enemy ♠A with ♥Q!
+  for (const [label, ctt] of [['Color', colorContract], ['NT', ntContract]] as const) {
+    const snipe = chooseCardToPlay({
+      hand: [c('♥Q'), c('♥K'), c('♥4')],
+      legal: [c('♥Q'), c('♥K'), c('♥4')],
+      trick: [
+        { seat: 0, card: c('♥3') },
+        { seat: 1, card: c('♥5') },
+        { seat: 2, card: c('♠A') },
+        { seat: 4, card: c('♥7') },
+      ],
+      trickNo: 3,
+      contract: ctt,
+      playedCards: [],
+      voids: [{}, {}, { '♥': true }, {}, {}],
+      seat: 3,
+      deputy: 2,
+      isMySideNap: false,
+      isCurrentNapWinning: true,
+      isRevealed: true,
+      isNapLeading: false,
+      lastSeat: true,
+      params: defaultStrategy(),
+      points: [2, 0, 0, 0, 0],
+      discardedKitty: [],
+      players: Array(5).fill({ handCount: 7 }),
+    });
+    assert.equal(snipe?.id, '♥Q', `${label} Alliance 5th seat must snipe enemy ♠A with ♥Q (got ${snipe?.id})`);
+  }
+
+  // 3) 5th-seat Color Alliance facing Enemy winning 1-pt trick [♦10, ♦4, ♦6, ♦7], holding [♠J (正J), ♠9 (cheap trump)]: picks cheapest winning trump ♠9!
+  const cheapestTrumpWin = chooseCardToPlay({
+    hand: [c('♠J'), c('♠9'), c('♣4')],
+    legal: [c('♠J'), c('♠9'), c('♣4')],
+    trick: [
+      { seat: 0, card: c('♦10') },
+      { seat: 1, card: c('♦4') },
+      { seat: 2, card: c('♦6') },
+      { seat: 4, card: c('♦7') },
+    ],
+    trickNo: 3,
+    contract: colorContract,
+    playedCards: [],
+    voids: [{}, {}, {}, { '♦': true }, {}],
+    seat: 3,
+    deputy: 2,
+    isMySideNap: false,
+    isCurrentNapWinning: true,
+    isRevealed: true,
+    isNapLeading: false,
+    lastSeat: true,
+    params: defaultStrategy(),
+    points: [2, 0, 0, 0, 0],
+    discardedKitty: [],
+    players: Array(5).fill({ handCount: 7 }),
+  });
+  assert.equal(cheapestTrumpWin?.id, '♠9', `5th-seat Alliance must win with cheapest trump ♠9 instead of burning 正J ♠J (got ${cheapestTrumpWin?.id})`);
+});
+
+test('11d. S4 over 13♦ with ♠A+♥J never emits higher-suit 13♥ overtake as ROLE_APPEAL, and bare ♠A+♠J without side Aces never forces 13NT', () => {
+  const params = { ...defaultStrategy(), disableBidRollout: true, bidTimeBudgetMs: 0 } as any;
+
+  // Seat 1 holds ♠A + ♥J + ♦A + ♣A over Seat 0's 13♦: ♥ > ♦ so 13♥ would be an 'overtake' (not 'signal'),
+  // meaning S4 must emit 13NT directly instead of hijacking 13♥ as a ROLE_APPEAL!
+  const s4Hand = ['♠A', '♥J', '♦A', '♣A', '♠9', '♠6', '♥7', '♣7', '♣4', '♦5'].map(c);
+  const s4Role = determineRole(s4Hand, params, []);
+  const s4Dec = decideNextBid(
+    s4Hand,
+    { num: 13, suit: '♦', player: 0, solo: false },
+    s4Role,
+    params,
+    [],
+    { bidHistory: [{ seat: 0, round: 1, num: 13, suit: '♦' }], mySeat: 1, openKitty: [], round: 1, minBid: 13 },
+  );
+  if (s4Dec.type === 'BID' && s4Dec.num === 13 && s4Dec.intent === 'ROLE_APPEAL') {
+    assert.notEqual(s4Dec.suit, '♥', `Must NEVER emit overtaking 13♥ over 13♦ as S4 ROLE_APPEAL`);
+  }
+
+  // Unplayable NT hand with ♠A + ♠J + NO side Aces/stoppers: must NOT force 13NT just via structural shortcut
+  const bareSpadeNt = ['♠A', '♠J', '♠7', '♠5', '♠3', '♣8', '♣4', '♦6', '♥5', '♥3'].map(c);
+  const bareRole = determineRole(bareSpadeNt, params, []);
+  const bareSeq: Array<{ suit: string; intent: string }> = [];
+  const hist: any[] = [];
+  let high: any = { num: 12, suit: '', player: -1, solo: false };
+  for (let i = 0; i < 4; i++) {
+    const d = decideNextBid(bareSpadeNt, high, bareRole, params, [], {
+      bidHistory: hist, mySeat: 1, openKitty: [], round: 1, minBid: 13,
+    });
+    if (d.type !== 'BID') break;
+    bareSeq.push({ suit: d.suit, intent: d.intent });
+    hist.push({ seat: 1, round: 1, num: d.num, suit: d.suit, intent: d.intent });
+    high = { num: d.num, suit: d.suit, player: 1, solo: false };
+    if (d.intent !== 'ROLE_APPEAL') break;
+  }
+  assert.ok(!bareSeq.some(s => s.suit === 'NT'), `Bare ♠A+♠J without side Aces must NOT appeal/force 13NT (got ${JSON.stringify(bareSeq)})`);
+});
+
+test('11e. computeOptimalBidStrategy recommended.type strictly matches effectiveShouldBid', () => {
+  const params = { ...defaultStrategy(), disableBidRollout: true, bidTimeBudgetMs: 0 } as any;
+  const hands = [
+    ['♠A', '♠J', '♣J', '♠K', '♠Q', '♠10', '♥A', '♦A', '♣4', '♦3'],
+    ['♠A', '♠7', '♣9', '♣4', '♦8', '♦5', '♦3', '♥7', '♥4', '♥2'],
+    ['♦A', '♦K', '♦Q', '♦J', '♦9', '♠A', '♥K', '♣K', '♣6', '♥5'],
+  ];
+  for (const hIds of hands) {
+    const hand = hIds.map(c);
+    for (const suit of ['♣', '♦', '♥', '♠', 'NT'] as BidSuit[]) {
+      const res = computeOptimalBidStrategy(hand, suit, { params, mySeat: 0 });
+      assert.equal(
+        res.recommended.type === 'BID',
+        Boolean(res.shouldBid),
+        `recommended.type (${res.recommended.type}) must match shouldBid (${res.shouldBid}) on ${suit}`,
+      );
+    }
+  }
+});
+
+test('11f. Connected NT runout plan (♠A,K,Q,J,10,9 + 2 planned losers) treats all 6 top spades as cashers and holds ♠A over losers', () => {
+  const ntContract: Contract = {
+    nap: 0, deputy: 2, solo: false, suit: 'NT', num: 15, call: c('♣A'), revealedCall: true,
+  };
+  const hand = ['♠A', '♠K', '♠Q', '♠J', '♠10', '♠9', '♥6', '♦4'].map(c);
+  const plan = analyzeNTMightyPlan({
+    hand,
+    legal: hand,
+    trick: [],
+    trickNo: 2,
+    contract: ntContract,
+    playedCards: [c('♥Q')],
+    voids: [{}, {}, {}, {}, {}],
+    seat: 0,
+    deputy: 2,
+    discardedKitty: [],
+    points: [3, 0, 0, 0, 0],
+    allianceKittyPoints: 0,
+  });
+  assert.equal(plan.cashableWinners.filter(card => card.suit === '♠').length, 5, 'All 5 non-♠A connected top spades ♠K..♠9 must be classified as cashable');
+  assert.equal(plan.phase, 'CONCEDE_LOSERS', 'Must concede planned losers ♥6/♦4 before cashing runout spades');
+
+  const tacConcede = chooseCardToPlay({
+    hand,
+    legal: hand,
+    trick: [],
+    trickNo: 2,
+    contract: ntContract,
+    playedCards: [c('♥Q')],
+    voids: [{}, {}, {}, {}, {}],
+    seat: 0,
+    deputy: 2,
+    discardedKitty: [],
+    points: [3, 0, 0, 0, 0],
+    allianceKittyPoints: 0,
+    params: defaultStrategy(),
+  });
+  assert.ok(tacConcede && (tacConcede.id === '♥6' || tacConcede.id === '♦4'), `Tactics with 2 losers must concede ♥6 or ♦4 instead of cashing/leading ♠A (got ${tacConcede?.id})`);
+
+  const chosen = chooseCardWithMCTS({
+    hand,
+    legal: hand,
+    trick: [],
+    trickNo: 2,
+    contract: ntContract,
+    playedCards: [c('♥Q')],
+    voids: [{}, {}, {}, {}, {}],
+    seat: 0,
+    deputy: 2,
+    discardedKitty: [],
+    points: [3, 0, 0, 0, 0],
+    allianceKittyPoints: 0,
+    params: { ...defaultStrategy(), maxThinkTimeMs: 120 },
+  });
+  assert.ok(chosen && chosen.id !== '♠A', `Connected NT runout with 2 losers must hold ♠A while losers remain (got ${chosen?.id})`);
+
+  // Once ♥6 & ♦4 are conceded, remaining [♠A, ♠K, ♠Q, ♠J, ♠10, ♠9] is 0 losers -> RECLAIM_AND_RUNOUT fires ♠A on enemy follow!
+  const runoutHand = ['♠A', '♠K', '♠Q', '♠J', '♠10', '♠9'].map(c);
+  const reclaimPlan = analyzeNTMightyPlan({
+    hand: runoutHand,
+    legal: [c('♠A')],
+    trick: [{ seat: 1, card: c('♥K') }],
+    trickNo: 4,
+    contract: ntContract,
+    playedCards: [c('♥Q'), c('♥6'), c('♦4')],
+    voids: [{ '♥': true }, {}, {}, {}, {}],
+    seat: 0,
+    deputy: 2,
+    discardedKitty: [],
+    points: [3, 1, 0, 0, 0],
+    allianceKittyPoints: 0,
+  });
+  assert.equal(reclaimPlan.plannedLoserCount, 0);
+  assert.equal(reclaimPlan.phase, 'RECLAIM_AND_RUNOUT');
+});
+
+test('13. evaluateSameTwoAllyFeed: exact survival check across 2nd-5th seats, voids, and killer threats', () => {
+  const spadeContract: Contract = {
+    nap: 0,
+    deputy: 1,
+    solo: false,
+    suit: '♠',
+    num: 14,
+    call: c('♠A'),
+    revealedCall: true,
+  };
+  const hand8 = ['♦Q', '♦10', '♦4', '♣5', '♣6', '♥4', '♥7', '♠4'].map(c);
+
+  // 1) Trick 2, 2nd seat following ally's ♦2 with no killer in ♦ & plenty unseen -> safeToFeedOnSameTwo & safeToFeedKingOnSameTwo
+  const r2 = evaluateSameTwoAllyFeed({
+    contract: spadeContract,
+    trick: [{ seat: 2, card: c('♦2') }],
+    trickNo: 2,
+    curWinCard: c('♦2'),
+    hand: hand8,
+    legal: hand8.filter(x => x.suit === '♦'),
+    voids: [{}, {}, {}, {}, {}],
+    onNapSide: false,
+    allEnemiesPlayed: false,
+  });
+  assert.equal(r2.isLiveSameTwoWin, true);
+  assert.equal(r2.hasKillerThreatBehind, false);
+  assert.ok(r2.surviveProb >= 0.72, `2nd-seat round-1 ♦2 surviveProb expected >= 0.72, got ${r2.surviveProb}`);
+  assert.equal(r2.safeToFeedOnSameTwo, true);
+  assert.equal(r2.safeToFeedKingOnSameTwo, true);
+
+  // 2) Void follower (!hasLedSuit) -> breaks Same-2 -> safeToFeedOnSameTwo = false
+  const voidHand = ['♣10', '♣5', '♥10', '♥4', '♠4', '♠6', '♥7', '♣6'].map(c);
+  const rVoid = evaluateSameTwoAllyFeed({
+    contract: spadeContract,
+    trick: [{ seat: 2, card: c('♦2') }],
+    trickNo: 2,
+    curWinCard: c('♦2'),
+    hand: voidHand,
+    legal: voidHand,
+    voids: [{}, {}, {}, {}, {}],
+    onNapSide: false,
+    allEnemiesPlayed: false,
+  });
+  assert.equal(rVoid.isLiveSameTwoWin, true);
+  assert.equal(rVoid.safeToFeedOnSameTwo, false);
+
+  // 3) Known void behind in ♦ -> safeToFeedOnSameTwo = false
+  const rKnownVoidBehind = evaluateSameTwoAllyFeed({
+    contract: spadeContract,
+    trick: [{ seat: 2, card: c('♦2') }],
+    trickNo: 2,
+    curWinCard: c('♦2'),
+    hand: hand8,
+    legal: hand8.filter(x => x.suit === '♦'),
+    voids: [{ '♦': true }, {}, {}, {}, {}],
+    onNapSide: false,
+    allEnemiesPlayed: false,
+  });
+  assert.equal(rKnownVoidBehind.safeToFeedOnSameTwo, false);
+
+  // 4) Killer threat behind: ♣2 (sameColor of ♠!) with ♣J unseen behind & enemies unplayed -> blocked; once ♣J seen -> safe!
+  const clubHand = ['♣10', '♣4', '♦5', '♦6', '♥4', '♥7', '♠4', '♠6'].map(c);
+  const rKillerBlocked = evaluateSameTwoAllyFeed({
+    contract: spadeContract,
+    trick: [{ seat: 2, card: c('♣2') }],
+    trickNo: 2,
+    curWinCard: c('♣2'),
+    hand: clubHand,
+    legal: clubHand.filter(x => x.suit === '♣'),
+    voids: [{}, {}, {}, {}, {}],
+    seenIds: new Set(),
+    onNapSide: false,
+    allEnemiesPlayed: false,
+  });
+  assert.equal(rKillerBlocked.hasKillerThreatBehind, true);
+  assert.equal(rKillerBlocked.safeToFeedOnSameTwo, false);
+
+  const rKillerSeen = evaluateSameTwoAllyFeed({
+    contract: spadeContract,
+    trick: [{ seat: 2, card: c('♣2') }],
+    trickNo: 2,
+    curWinCard: c('♣2'),
+    hand: clubHand,
+    legal: clubHand.filter(x => x.suit === '♣'),
+    voids: [{}, {}, {}, {}, {}],
+    seenIds: new Set(['♣J']),
+    onNapSide: false,
+    allEnemiesPlayed: false,
+  });
+  assert.equal(rKillerSeen.hasKillerThreatBehind, false);
+  assert.equal(rKillerSeen.safeToFeedOnSameTwo, true);
+
+  // 5) Trick 0 -> Same-2 rule inactive -> isLiveSameTwoWin = false
+  const rTrick0 = evaluateSameTwoAllyFeed({
+    contract: spadeContract,
+    trick: [{ seat: 2, card: c('♦2') }],
+    trickNo: 0,
+    curWinCard: c('♦2'),
+    hand: hand8,
+    legal: hand8.filter(x => x.suit === '♦'),
+  });
+  assert.equal(rTrick0.isLiveSameTwoWin, false);
+});
+
+

@@ -1551,4 +1551,85 @@ test('Bug #2 regression: safe ♠A (mightySafeNow with !napBehind or allEnemiesP
   assert.equal(gmFast.id, '♠A', `Fast rollout safe unrevealed Deputy ♠A with ♥Q out must capture 1-pt trick on Round 2+ (got ${gmFast.id})`);
 });
 
+test('Trick-0 ♠K regression: when Napoleon plays ♠K on Trick 0, Deputy holding ♠A recognizes ♠K as winning and saves Mighty ♠A', () => {
+  const c18HeartCallMighty: Contract = {
+    nap: 0,
+    deputy: 1,
+    solo: false,
+    suit: '♥',
+    num: 18,
+    call: c('♠A'),
+    revealedCall: false,
+  };
+  const handDep = ['♠A', '♠5', '♥9', '♥4', '♦7', '♦4', '♣8', '♣6', '♣3', '♥Q'].map(c);
+  const legalSpade = ['♠A', '♠5'].map(c);
+  const trick0NapK: TrickEntry[] = [{ seat: 0, card: c('♠K') }];
+
+  const ctxHeart = {
+    seat: 1,
+    hand: handDep,
+    legal: legalSpade,
+    trick: trick0NapK,
+    trickNo: 0,
+    contract: c18HeartCallMighty,
+    playedCards: [],
+    discardedKitty: [],
+    roundTricks: [],
+    voids: [{}, {}, {}, {}, {}],
+    points: [0, 0, 0, 0, 0],
+    allianceKittyPoints: 0,
+    players: Array(5).fill({ handCount: 10 }),
+    params: { ...defaultStrategy(), maxThinkTimeMs: 120 },
+  };
+  assert.equal(isNapStrongLeadHold(ctxHeart), true);
+  assert.equal(shouldDeputyRevealCalledCard17Plus(ctxHeart, legalSpade), null);
+  assert.equal(chooseCardToPlay(ctxHeart)?.id, '♠5');
+  assert.equal(chooseCardWithMCTS(ctxHeart)?.id, '♠5');
+  assert.equal(
+    grandmasterChooseCard(1, handDep, legalSpade, trick0NapK, 0, c18HeartCallMighty, [0, 0, 0, 0, 0], 0, [{}, {}, {}, {}, {}], null, new Set(), undefined, false).id,
+    '♠5',
+  );
+  assert.equal(
+    grandmasterChooseCard(1, handDep, legalSpade, trick0NapK, 0, c18HeartCallMighty, [0, 0, 0, 0, 0], 0, [{}, {}, {}, {}, {}], null, new Set(), undefined, true).id,
+    '♠5',
+  );
+
+  // Also check NT contract on Trick 0 when Napoleon leads ♠K
+  const c17NTCallMighty: Contract = { ...c18HeartCallMighty, suit: 'NT', num: 17, deputy: 2 };
+  const ctxNT = {
+    ...ctxHeart,
+    seat: 2,
+    trick: [{ seat: 0, card: c('♠K') }, { seat: 1, card: c('♠4') }],
+    contract: c17NTCallMighty,
+  };
+  assert.equal(isNapStrongLeadHold(ctxNT), true);
+  assert.equal(shouldDeputyRevealCalledCard17Plus(ctxNT, legalSpade), null);
+  assert.equal(chooseCardToPlay(ctxNT)?.id, '♠5');
+  assert.equal(chooseCardWithMCTS(ctxNT)?.id, '♠5');
+
+  // Also check ♠ trump contract on Trick 0 when Napoleon leads ♠K
+  const c18SpadeCallMighty: Contract = { ...c18HeartCallMighty, suit: '♠' };
+  const ctxSpade = { ...ctxHeart, contract: c18SpadeCallMighty };
+  assert.equal(isNapStrongLeadHold(ctxSpade), true);
+  assert.equal(shouldDeputyRevealCalledCard17Plus(ctxSpade, legalSpade), null);
+  assert.equal(chooseCardToPlay(ctxSpade)?.id, '♠5');
+
+  // Also check if an enemy led ♠4 and Napoleon overtook with ♠K (Nap holding win, not trick[0]) -> save ♠A!
+  const ctxNapFollowK = {
+    ...ctxHeart,
+    seat: 2,
+    contract: { ...c18HeartCallMighty, deputy: 2 },
+    trick: [{ seat: 1, card: c('♠4') }, { seat: 0, card: c('♠K') }],
+  };
+  assert.equal(isNapStrongLeadHold(ctxNapFollowK), true);
+  assert.equal(shouldDeputyRevealCalledCard17Plus(ctxNapFollowK, legalSpade), null);
+  assert.equal(chooseCardToPlay(ctxNapFollowK)?.id, '♠5');
+
+  // Counter-check: if Napoleon led ♠9 (NOT master because ♠K/♠Q/♠J unseen) on Trick 0 with 18-bid call ♠A -> STILL reveals ♠A
+  const ctxNapLowLead = { ...ctxHeart, trick: [{ seat: 0, card: c('♠9') }] };
+  assert.equal(isNapStrongLeadHold(ctxNapLowLead), false);
+  assert.equal(shouldDeputyRevealCalledCard17Plus(ctxNapLowLead, legalSpade)?.id, '♠A');
+});
+
+
 

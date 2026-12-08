@@ -409,6 +409,204 @@ export function analyzeSameTwoVoidInteraction(params: {
   };
 }
 
+export interface SameTwoAllyFeedEvaluation {
+  /** True when trickNo > 0, trick has 1..4 cards all matching ledSuit, and current winner is `${ledSuit}2` */
+  isLiveSameTwoWin: boolean;
+  /** True when follower follows ledSuit, nobody behind is void, no killer overtakes, and all-follow probability >= 55% */
+  safeToFeedOnSameTwo: boolean;
+  /** True when even non-master 'K' is safe to attach onto Same-2 (surviveProb >= 72% or locked/allEnemiesPlayed) */
+  safeToFeedKingOnSameTwo: boolean;
+  /** Exact inclusion-exclusion probability (0..1) that every seat behind follows ledSuit */
+  surviveProb: number;
+  hasKillerThreatBehind: boolean;
+}
+
+const NOT_LIVE_SAME_TWO_FEED: SameTwoAllyFeedEvaluation = Object.freeze({
+  isLiveSameTwoWin: false,
+  safeToFeedOnSameTwo: false,
+  safeToFeedKingOnSameTwo: false,
+  surviveProb: 0,
+  hasKillerThreatBehind: false,
+});
+
+function hypergeomVoidRatio(nMinusRm: number, totalN: number, targetL: number): number {
+  if (targetL <= 0) return 1;
+  if (nMinusRm < targetL || totalN < targetL) return 0;
+  let num = nMinusRm;
+  let den = totalN;
+  let ratio = 1;
+  for (let i = 0; i < targetL; i++) {
+    ratio *= num / den;
+    num--;
+    den--;
+  }
+  return ratio;
+}
+
+/**
+ * Evaluates whether a provisional Same-2 ('2' of ledSuit on trickNo >= 1) is actively viable
+ * and safe for a follower (2nd, 3rd, 4th, or 5th seat) to feed dead non-master face cards onto.
+ */
+export function evaluateSameTwoAllyFeed(params: {
+  contract: Contract | null | undefined;
+  trick: TrickEntry[];
+  trickNo: number;
+  curWinCard: Card | null | undefined;
+  hand: Card[];
+  legal?: Card[];
+  voids?: Array<Record<string, boolean>>;
+  seenIds?: Set<string> | null;
+  playedCards?: Card[];
+  discardedKitty?: Card[];
+  seatsBehind?: number[];
+  onNapSide?: boolean;
+  allEnemiesPlayed?: boolean;
+}): SameTwoAllyFeedEvaluation {
+  const {
+    contract,
+    trick,
+    trickNo,
+    curWinCard,
+    hand,
+    legal,
+    voids,
+    seenIds,
+    playedCards,
+    discardedKitty,
+    seatsBehind,
+    onNapSide = false,
+    allEnemiesPlayed = false,
+  } = params;
+  if (!contract || trickNo <= 0 || !trick || trick.length === 0 || trick.length >= 5 || !curWinCard) {
+    return NOT_LIVE_SAME_TWO_FEED;
+  }
+  const ledSuit = trick[0]?.card?.suit;
+  if (!ledSuit || curWinCard.rank !== '2' || curWinCard.suit !== ledSuit) {
+    return NOT_LIVE_SAME_TWO_FEED;
+  }
+  const isNT = contract.suit === 'NT';
+  const trump = isNT ? '' : contract.suit;
+  const sameColor = trump ? sameColorSuitOf(trump as Suit) : '';
+  for (let i = 0; i < trick.length; i++) {
+    const c = trick[i]?.card;
+    if (!c || c.suit !== ledSuit) return NOT_LIVE_SAME_TWO_FEED;
+    if (c.id === '♠A') return NOT_LIVE_SAME_TWO_FEED;
+    if (!isNT && c.rank === 'J' && (c.suit === trump || c.suit === sameColor)) return NOT_LIVE_SAME_TWO_FEED;
+  }
+
+  // Must actually follow ledSuit; void off-suit collapses ally's Same-2
+  let hasLedSuit = false;
+  const followCheckPool = legal && legal.length > 0 ? legal : hand;
+  for (let i = 0; i < followCheckPool.length; i++) {
+    if (followCheckPool[i]?.suit === ledSuit) {
+      hasLedSuit = true;
+      break;
+    }
+  }
+  if (!hasLedSuit) {
+    return {
+      isLiveSameTwoWin: true,
+      safeToFeedOnSameTwo: false,
+      safeToFeedKingOnSameTwo: false,
+      surviveProb: 0,
+      hasKillerThreatBehind: false,
+    };
+  }
+
+  const k = 4 - trick.length;
+  if (k <= 0) {
+    return {
+      isLiveSameTwoWin: true,
+      safeToFeedOnSameTwo: true,
+      safeToFeedKingOnSameTwo: true,
+      surviveProb: 1,
+      hasKillerThreatBehind: false,
+    };
+  }
+
+  // Reject immediately if any seat behind is known void in ledSuit
+  if (voids) {
+    if (seatsBehind) {
+      for (let i = 0; i < seatsBehind.length; i++) {
+        if (voids[seatsBehind[i]]?.[ledSuit]) {
+          return {
+            isLiveSameTwoWin: true,
+            safeToFeedOnSameTwo: false,
+            safeToFeedKingOnSameTwo: false,
+            surviveProb: 0,
+            hasKillerThreatBehind: false,
+          };
+        }
+      }
+    } else {
+      const startSeat = trick[0].seat;
+      for (let t = trick.length + 1; t < 5; t++) {
+        if (voids[(startSeat + t) % 5]?.[ledSuit]) {
+          return {
+            isLiveSameTwoWin: true,
+            safeToFeedOnSameTwo: false,
+            safeToFeedKingOnSameTwo: false,
+            surviveProb: 0,
+            hasKillerThreatBehind: false,
+          };
+        }
+      }
+    }
+  }
+
+  const isAccounted = (id: string): boolean => {
+    if (seenIds?.has(id)) return true;
+    for (let i = 0; i < hand.length; i++) if (hand[i]?.id === id) return true;
+    for (let i = 0; i < trick.length; i++) if (trick[i]?.card?.id === id) return true;
+    if (playedCards) {
+      for (let i = 0; i < playedCards.length; i++) if (playedCards[i]?.id === id) return true;
+    }
+    if (discardedKitty) {
+      for (let i = 0; i < discardedKitty.length; i++) if (discardedKitty[i]?.id === id) return true;
+    }
+    return false;
+  };
+
+  let unseenInLed = 0;
+  const ids = SUIT_RANK_IDS[ledSuit];
+  for (let r = 0; r < 13; r++) {
+    if (!isAccounted(ids[r])) unseenInLed++;
+  }
+  if (unseenInLed < k) {
+    return {
+      isLiveSameTwoWin: true,
+      safeToFeedOnSameTwo: false,
+      safeToFeedKingOnSameTwo: false,
+      surviveProb: 0,
+      hasKillerThreatBehind: false,
+    };
+  }
+
+  let hasKillerThreatBehind = false;
+  if (!allEnemiesPlayed) {
+    if (ledSuit === '♠' && !isAccounted('♠A')) hasKillerThreatBehind = true;
+    if (trump && ledSuit === trump && !isAccounted(`${trump}J`)) hasKillerThreatBehind = true;
+    if (sameColor && ledSuit === sameColor && !isAccounted(`${sameColor}J`)) hasKillerThreatBehind = true;
+  }
+
+  const handLen = Math.max(1, hand.length || (10 - trickNo));
+  const unknownSlots = trick.length * Math.max(0, handLen - 1) + k * handLen + (onNapSide ? 0 : 3);
+  const totalN = Math.max(unknownSlots, unseenInLed, k * handLen);
+  const p1 = hypergeomVoidRatio(totalN - handLen, totalN, unseenInLed);
+  const p2 = k >= 2 ? hypergeomVoidRatio(totalN - 2 * handLen, totalN, unseenInLed) : 0;
+  const p3 = k >= 3 ? hypergeomVoidRatio(totalN - 3 * handLen, totalN, unseenInLed) : 0;
+  const pAnyVoid = Math.max(0, Math.min(1, k * p1 - (k * (k - 1) / 2) * p2 + (k === 3 ? p3 : 0)));
+  const surviveProb = Math.max(0, Math.min(1, 1 - pAnyVoid));
+
+  return {
+    isLiveSameTwoWin: true,
+    safeToFeedOnSameTwo: !hasKillerThreatBehind && (allEnemiesPlayed || surviveProb >= 0.55),
+    safeToFeedKingOnSameTwo: !hasKillerThreatBehind && (allEnemiesPlayed || surviveProb >= 0.72),
+    surviveProb,
+    hasKillerThreatBehind,
+  };
+}
+
 // ==========================================
 // 2. Color Contract: Trump-Pull vs Side-Suit-2 Exact Sequencing Engine
 // ==========================================
@@ -1055,7 +1253,6 @@ export function isNapStrongLeadHold(params: {
     hand,
   } = params;
   if (!contract || contract.solo || !trick.length) return false;
-  if (trick[0]?.seat !== contract.nap) return false;
   let best = trick[0];
   let bestPow = localTrickCardPower(contract, trickNo, best.card, trick);
   for (let i = 1; i < trick.length; i++) {
@@ -1068,20 +1265,63 @@ export function isNapStrongLeadHold(params: {
   if (best.seat !== contract.nap) return false;
   if (allyWinning === false && bestPow < 6000) return false;
   if (curWinSeat !== undefined && curWinSeat !== contract.nap && bestPow < 6000) return false;
-  const leadCard = trick[0]?.card;
-  if (!leadCard) return false;
+  const winCard = best.card;
+  if (!winCard) return false;
 
-  if (leadCard.rank === 'A') return true;
-  if (leadCard.id === '♠A' || leadCard.id === '♥Q') return true;
+  if (winCard.rank === 'A') return true;
+  if (winCard.id === '♠A' || winCard.id === '♥Q') return true;
   if (
     contract.suit !== 'NT' &&
-    leadCard.rank === 'J' &&
-    (leadCard.suit === contract.suit || isSameColorSuit(leadCard.suit, contract.suit))
+    winCard.rank === 'J' &&
+    (winCard.suit === contract.suit || isSameColorSuit(winCard.suit, contract.suit))
   ) {
     return true;
   }
 
-  if (leadCard.rank === '2' && trickNo >= 1) {
+  const isAccountedFor = (id: string): boolean => {
+    for (let t = 0; t < trick.length; t++) {
+      if (trick[t].card?.id === id) return true;
+    }
+    if (hand?.some(h => h.id === id)) return true;
+    if (seenIds?.has(id)) return true;
+    if (playedCards?.some(pc => pc?.id === id)) return true;
+    if (discardedKitty?.some(dc => dc?.id === id)) return true;
+    return false;
+  };
+
+  if (winCard.rank === 'K' && isAccountedFor(`${winCard.suit}A`)) {
+    const isNT = contract.suit === 'NT';
+    const scSuit = !isNT ? sameColorSuitOf(contract.suit) : null;
+    const ledSuit = trick[0]?.card?.suit;
+    const sameSuitAll = !!ledSuit && winCard.suit === ledSuit;
+    const behindList = seatsBehind ?? (() => {
+      const out: number[] = [];
+      for (let k = trick.length + 1; k < 5; k++) out.push((trick[0].seat + k) % 5);
+      return out;
+    })();
+    const enemyVoidInSuit = !isNT && !!voids && winCard.suit !== contract.suit &&
+      behindList.some(s => !!voids[s]?.[winCard.suit]);
+
+    // On Trick 0, Same-2 is OFF and ♥Q cannot beat K: if Napoleon plays ♠K while Deputy holds/sees ♠A,
+    // ♠K is recognized as a winning card (or ♠J draw) so Deputy NEVER wastes Mighty (♠A) on Trick 0!
+    if (trickNo === 0 && winCard.id === '♠K' && (sameSuitAll || isNT || contract.suit === '♠')) {
+      return true;
+    }
+
+    const trumpJBlocked = !isNT && winCard.suit === contract.suit && !isAccountedFor(`${winCard.suit}J`);
+    const uraJBlocked = !isNT && scSuit === winCard.suit && !isAccountedFor(`${winCard.suit}J`);
+    if (!trumpJBlocked && !uraJBlocked && !enemyVoidInSuit) {
+      if (trickNo === 0) {
+        return true;
+      }
+      if (isAccountedFor(`${winCard.suit}2`)) {
+        return true;
+      }
+    }
+  }
+
+  const leadCard = trick[0]?.card;
+  if (trick[0]?.seat === contract.nap && leadCard && leadCard.rank === '2' && trickNo >= 1) {
     const ledSuit = leadCard.suit;
     for (let i = 0; i < trick.length; i++) {
       if (trick[i].card?.suit !== ledSuit) return false;
@@ -1102,19 +1342,7 @@ export function isNapStrongLeadHold(params: {
       let accounted = 0;
       for (let r = 0; r < RANKS.length; r++) {
         const id = `${ledSuit}${RANKS[r]}`;
-        let inTrick = false;
-        for (let t = 0; t < trick.length; t++) {
-          if (trick[t].card?.id === id) { inTrick = true; break; }
-        }
-        if (inTrick) { accounted++; continue; }
-        if (
-          hand?.some(h => h.id === id) ||
-          seenIds?.has(id) ||
-          playedCards?.some(pc => pc?.id === id) ||
-          discardedKitty?.some(dc => dc?.id === id)
-        ) {
-          accounted++;
-        }
+        if (isAccountedFor(id)) accounted++;
       }
       if ((13 - accounted) < needBehind) return false;
     }
@@ -1148,6 +1376,11 @@ export function evaluateSecretDeputyRevealCost(params: {
   nonWinMustDonateFace?: boolean;
   napStrongLeadHold?: boolean;
   isFirstRoundCallSuit?: boolean;
+  hand?: Card[];
+  seenIds?: Set<string> | null;
+  playedCards?: Card[];
+  discardedKitty?: Card[];
+  curWinSeat?: number;
 }): number {
   const {
     contract,
@@ -1166,6 +1399,11 @@ export function evaluateSecretDeputyRevealCost(params: {
     nonWinMustDonateFace = false,
     napStrongLeadHold,
     isFirstRoundCallSuit,
+    hand,
+    seenIds,
+    playedCards,
+    discardedKitty,
+    curWinSeat,
   } = params;
   const highBid = contract.num >= 17;
   const ledSuit = trick[0]?.card?.suit;
@@ -1196,14 +1434,19 @@ export function evaluateSecretDeputyRevealCost(params: {
     if (nearCrit.mustWinCritical) isCriticalNow = true;
   }
 
-  // When Napoleon is leading a live Same-2 '2', an 'A', or a role card and still holds the lead, keep called card hidden
+  // When Napoleon is leading a live Same-2 '2', an 'A', a winning 'K', or a role card and still holds the lead, keep called card hidden
   const effNapStrongLeadHold = napStrongLeadHold ?? isNapStrongLeadHold({
     contract,
     trick,
     trickNo,
     allyWinning,
+    curWinSeat,
     seatsBehind,
     voids,
+    seenIds,
+    playedCards,
+    discardedKitty,
+    hand,
   });
   if (effNapStrongLeadHold) {
     return 260;

@@ -63,6 +63,7 @@ import {
   dealAuctionConditionedFourHands,
   extractAuctionRoleAppeals,
   visibleDiscardedKitty,
+  evaluateSameTwoAllyFeed,
   type AuctionConditioningInput,
   type EndgameCandidateStats,
 } from './ai-precision.ts';
@@ -72,6 +73,7 @@ export interface ExtraPlayContext {
   discardedKitty?: Card[];
   roundTricks?: Array<{ leadSuit?: Suit; trickNo?: number }>;
   priorLedSuits?: Set<Suit> | Suit[];
+  heartQSeatBias?: number[];
 }
 
 // ==========================================
@@ -1237,7 +1239,9 @@ export function filterDominatedBlunders(ctx: any, candidates: Card[]): Card[] {
     return filtered.length > 0 ? filtered : candidates;
   }
 
-  const curW = winningEntryFast(contract, trickNo, trick, trick.length < 4);
+  const ledSuitBlunder = trick[0].card.suit;
+  const hasLedBlunder = filtered.some(c => c.suit === ledSuitBlunder);
+  const curW = winningEntryFast(contract, trickNo, trick, !hasLedBlunder);
   if (!curW) return candidates;
 
   // On 17-20 high bids, unrevealed Deputy MUST play the called card when called (using unified reveal guard)
@@ -1322,7 +1326,19 @@ export function filterDominatedBlunders(ctx: any, candidates: Card[]): Card[] {
   // Guard 1: Never overtake a confirmed ally who is already locked to win (5th seat OR all enemies already played)!
   // Naturally preserves Napoleon's 上家 ((nap + 4) % 5) lead and avoids wasting stoppers/trumps on locked Alliance tricks.
   // Exception: late endgame (last 2-3 tricks) when Napoleon-side holds ♠A and ♥Q poses a foreseeable future snipe risk.
-  if ((isLast || allConfirmedEnemiesPlayed) && isConfirmedAlly(effCurW.seat) && !sameTwoSelfCheck.resurrectsEnemyWinner) {
+  let anyBehindKnownVoidBlunder = false;
+  if (!isLast) {
+    for (let k = trick.length + 1; k < 5; k++) {
+      if (voids[(trick[0].seat + k) % 5]?.[ledSuitForGuard]) { anyBehindKnownVoidBlunder = true; break; }
+    }
+  }
+  const isProvSameTwoBlunder =
+    effCurW.card.rank === '2' &&
+    effCurW.card.suit === ledSuitForGuard &&
+    trickNo > 0 &&
+    !isLast &&
+    (isVoidForGuard || anyBehindKnownVoidBlunder);
+  if ((isLast || allConfirmedEnemiesPlayed) && !isProvSameTwoBlunder && isConfirmedAlly(effCurW.seat) && !sameTwoSelfCheck.resurrectsEnemyWinner) {
     const mightyEscape = (trickNo >= 6 && hand.length <= 4 && filtered.some(c => c.id === '♠A'))
       ? evaluateDeputyMightyEscapeOnAllyWin({
           seat,
@@ -1351,7 +1367,7 @@ export function filterDominatedBlunders(ctx: any, candidates: Card[]): Card[] {
   // Guard 2: Guaranteed losing trick against confirmed enemy -> never throw a face card if same-suit non-face is legal!
   if (trick.length >= 2 && (isConfirmedEnemy(effCurW.seat) || sameTwoSelfCheck.resurrectsEnemyWinner)) {
     const canAnyWin = filtered.some(c => {
-      const w = winningEntryFast(contract, trickNo, [...trick, { seat, card: c }], trick.length < 4);
+      const w = winningEntryFast(contract, trickNo, [...trick, { seat, card: c }], false);
       return w?.seat === seat;
     });
     if (!canAnyWin) {
@@ -1429,11 +1445,21 @@ export function filterDominatedBlunders(ctx: any, candidates: Card[]): Card[] {
       curWinSeat: effCurW.seat,
       voids,
       seenIds,
+      playedCards: ctx.playedCards,
+      discardedKitty: ctx.discardedKitty,
       hand,
     });
 
+    const curWIsLiveSameTwoG =
+      trickNo > 0 &&
+      effCurW.card.rank === '2' &&
+      effCurW.card.suit === ledSuitForGuard &&
+      trick.every(t => t.card.suit === ledSuitForGuard);
     for (const c of filtered) {
-      const w = winningEntryFast(contract, trickNo, [...trick, { seat, card: c }], trick.length < 4);
+      const testTrickG = [...trick, { seat, card: c }];
+      const testAllSameG = testTrickG.every(t => t.card.suit === ledSuitForGuard);
+      const useStrictNoTwoG = !testAllSameG || (testTrickG.length < 5 && !curWIsLiveSameTwoG);
+      const w = winningEntryFast(contract, trickNo, testTrickG, useStrictNoTwoG);
       const winsNow = w?.seat === seat;
       const roleC = isRoleCardFast(c, contract);
       const isT = contract.suit !== 'NT' && c.suit === contract.suit;
@@ -1729,20 +1755,23 @@ function fastRolloutChooseCard(
       }
     }
 
-    // Count planned losers for NT Mighty
+    // Count planned losers for NT Mighty (top-down per suit: every card before first unseen higher gap is a master)
     let ntLosers = 0;
     if (isNT && hasMighty) {
-      for (let i = 0; i < handLen; i++) {
-        const h = hand[i];
-        if (h.id === '♠A') continue;
-        const si = SUIT_IDX[h.suit] ?? 0;
-        const ri = RANK_IDX[h.rank] ?? 0;
-        if (!isMasterBit(h.suit, si, ri)) {
-          // Check if connected master sequence (A+K, etc.): simple check if top bit above it is held
-          const aboveMask = ((1 << 13) - 1) ^ ((1 << (ri + 1)) - 1);
-          const allAboveHeldOrSeen = isMasterBit(h.suit, si, ri);
-          if (!allAboveHeldOrSeen && (FR_HAND_MASK[si] & aboveMask) === 0) ntLosers++;
-          else if (!allAboveHeldOrSeen && ri < 10) ntLosers++;
+      for (let sIdx = 0; sIdx < 4; sIdx++) {
+        const s = SUITS[sIdx];
+        const hMask = FR_HAND_MASK[sIdx];
+        if (hMask === 0) continue;
+        const ids = SUIT_RANK_IDS[s];
+        let seenUnheldGap = false;
+        for (let r = 12; r >= 0; r--) {
+          const inHand = (hMask & (1 << r)) !== 0;
+          if (inHand) {
+            if (s === '♠' && r === 12) continue;
+            if (seenUnheldGap) ntLosers++;
+          } else if (!seenIds || !seenIds.has(ids[r])) {
+            seenUnheldGap = true;
+          }
         }
       }
     }
@@ -2139,13 +2168,13 @@ function fastRolloutChooseCard(
     for (let i = 0; i < legalLen; i++) if (legal[i].id === '♥Q') return legal[i];
   }
 
-  const curW = winningEntryFast(contract, trickNo, trick, tLen < 4)!;
-  let curWinPow = cardPowerFast(contract, trickNo, curW.card, trick, tLen < 4);
-  let allyWinning = isAllySeat(curW.seat);
-
   // Check if void in ledSuit
   let isVoid = true;
   for (let i = 0; i < legalLen; i++) if (legal[i].suit === ledSuit) { isVoid = false; break; }
+
+  let curW = winningEntryFast(contract, trickNo, trick, false)!;
+  let curWinPow = cardPowerFast(contract, trickNo, curW.card, trick, false);
+  let allyWinning = isAllySeat(curW.seat);
 
   // Same-2 void interaction (enemy Same-2 break / ally Same-2 self-destruct)
   if (trickNo > 0 && trickHasLedTwo && trickAllSame && isVoid && curW.card.suit === ledSuit && curW.card.rank === '2') {
@@ -2161,10 +2190,10 @@ function fastRolloutChooseCard(
         if (bSc < bestBSc) { bestBSc = bSc; bestBreak = c; }
       }
       if (bestBreak) return bestBreak;
-    } else if (allyWinning) {
-      allyWinning = postAlly;
-      curWinPow = cardPowerFast(contract, trickNo, postW.card, trick, true);
     }
+    curW = postW;
+    allyWinning = postAlly;
+    curWinPow = cardPowerFast(contract, trickNo, postW.card, trick, true);
   }
 
   let napBehind = false;
@@ -2321,7 +2350,11 @@ function fastRolloutChooseCard(
         const hasNextTrickFast = handLen >= 2 && trickNo <= 8;
         const isLiveAce = ri === 12 && hasNextTrickFast;
         const napVoid = !onNapSide && !isT && !!voids[napSeat]?.[c.suit];
-        const protectedTrumpWinner = !isNT && isT && hasNextTrickFast && (ri === 11 || !onNapSide);
+        const protectAllianceTrumpQFast = !onNapSide && ri === 10 && FR_SUIT_CNT[si] >= 2 && curWinPow < 7000 && !isLast && !allEnemiesPlayed;
+        const protectedTrumpWinner = !isNT && isT && hasNextTrickFast && (
+          ri === 11 ||
+          protectAllianceTrumpQFast
+        );
         const needMasterCheck = hasNextTrickFast && ((!isNT && isT && !protectedTrumpWinner) || (ri !== 12 && !napVoid));
         const isMasterNow = needMasterCheck ? isMasterBit(c.suit, si, ri) : false;
         const promotedMaster = ri !== 12 && isMasterNow && !napVoid && hasNextTrickFast;
@@ -2562,26 +2595,49 @@ function fastRolloutChooseCard(
         if (mCard) return mCard;
       }
     }
+    const sameTwoFeedFast = evaluateSameTwoAllyFeed({
+      contract,
+      trick,
+      trickNo,
+      curWinCard: curW.card,
+      hand,
+      legal,
+      voids,
+      seenIds,
+      onNapSide,
+      allEnemiesPlayed,
+    });
+    const isProvSameTwoFast = sameTwoFeedFast.isLiveSameTwoWin && !isLast;
+    const sameTwoFeedFastOK = !isProvSameTwoFast || (
+      bestFeed?.rank === 'K'
+        ? sameTwoFeedFast.safeToFeedKingOnSameTwo
+        : sameTwoFeedFast.safeToFeedOnSameTwo
+    );
     const safeFeed =
       isLast ||
-      allEnemiesPlayed ||
-      curWinPow >= 7000 ||
-      (curWinPow >= 5000 && (tLen >= 3 || !napBehind || (isDeputy && curW.seat === napSeat) || (!onNapSide && !napMayRuffBehindFast))) ||
-      (!onNapSide && !napMayRuffBehindFast && (
-        (napAlreadyPlayed && (!suspectedDeputyBehind || curWinPow >= 3006 || tLen >= 2)) ||
-        (tLen >= 2 && (curWinPow >= 3008 || (curW.seat !== napSeat && curWinPow >= 3007 && !suspectedDeputyBehind))) ||
-        (tLen === 1 && curWinPow >= 3011 && !suspectedDeputyBehind) ||
-        isCurWMasterLazy()
-      )) ||
-      (highBidNapSide && isDeputy && curW.seat === napSeat && curWinPow >= 5008);
+      (sameTwoFeedFastOK && (
+        sameTwoFeedFast.safeToFeedOnSameTwo ||
+        allEnemiesPlayed ||
+        curWinPow >= 7000 ||
+        (curWinPow >= 5000 && (tLen >= 3 || !napBehind || (isDeputy && curW.seat === napSeat) || (!onNapSide && !napMayRuffBehindFast))) ||
+        (!onNapSide && !napMayRuffBehindFast && (
+          (napAlreadyPlayed && (!suspectedDeputyBehind || curWinPow >= 3006 || tLen >= 2)) ||
+          (tLen >= 2 && (curWinPow >= 3008 || (curW.seat !== napSeat && curWinPow >= 3007 && !suspectedDeputyBehind))) ||
+          (tLen === 1 && curWinPow >= 3011 && !suspectedDeputyBehind) ||
+          isCurWMasterLazy()
+        )) ||
+        (highBidNapSide && isDeputy && curW.seat === napSeat && curWinPow >= 5008)
+      ));
     const hqOutFast = shadowOut || trickHasShadow;
     const mightyOutFast = mightyOut || hasMighty;
     const lockedForClinchFast =
       isLast ||
-      allEnemiesPlayed ||
-      (curWinPow >= 9000 && hqOutFast) ||
-      (curWinPow >= 7000 && mightyOutFast) ||
-      (!onNapSide && !napMayRuffBehindFast && !suspectedDeputyBehind && isCurWMasterLazy() && (!isNT ? !napMayRuffBehindFast : true));
+      (!isProvSameTwoFast && (
+        allEnemiesPlayed ||
+        (curWinPow >= 9000 && hqOutFast) ||
+        (curWinPow >= 7000 && mightyOutFast) ||
+        (!onNapSide && !napMayRuffBehindFast && !suspectedDeputyBehind && isCurWMasterLazy() && (!isNT ? !napMayRuffBehindFast : true))
+      ));
     const clinchesWithSmearFast = !avoidAllTake && safeFeed && (
       onNapSide
         ? (napNeed > 0 && trickPts < napNeed && trickPts + 1 >= napNeed && (contract.num === 20 || allyPts >= 1))
@@ -2602,18 +2658,40 @@ function fastRolloutChooseCard(
 
   if (!onNapSide && !revealed && !!deputyProbs && curW.seat !== napSeat && !napMayRuffBehindFast && !avoidAllTake && bestFeed && bestFeed.rank !== 'A' && (isNT || bestFeed.suit !== trump)) {
     const depProbW = deputyProbs[curW.seat];
+    const sameTwoBayesFast = evaluateSameTwoAllyFeed({
+      contract,
+      trick,
+      trickNo,
+      curWinCard: curW.card,
+      hand,
+      legal,
+      voids,
+      seenIds,
+      onNapSide,
+      allEnemiesPlayed,
+    });
+    const isProvSameTwoBayesFast = sameTwoBayesFast.isLiveSameTwoWin && !isLast;
+    const sameTwoBayesFastOK = !isProvSameTwoBayesFast || (
+      bestFeed.rank === 'K'
+        ? sameTwoBayesFast.safeToFeedKingOnSameTwo
+        : sameTwoBayesFast.safeToFeedOnSameTwo
+    );
     const allowConfidentOrPostNap =
       (depProbW <= 0.36 && !suspectedDeputyBehind) ||
-      (trickNo <= 5 && depProbW <= 0.40 && (napAlreadyPlayed || isCurWMasterLazy()) && ['10', 'J', 'Q'].includes(bestFeed.rank));
+      (depProbW <= 0.38 && (sameTwoBayesFast.safeToFeedOnSameTwo || napAlreadyPlayed || isCurWMasterLazy() || curWinPow >= 7000) && ['10', 'J', 'Q'].includes(bestFeed.rank)) ||
+      (trickNo <= 5 && depProbW <= 0.42 && (napAlreadyPlayed || isCurWMasterLazy()) && ['10', 'J', 'Q'].includes(bestFeed.rank));
     const likelySafeAllyWin =
       isLast ||
-      napAlreadyPlayed ||
-      curWinPow >= 5000 ||
-      (tLen >= 2 && curWinPow >= 3006) ||
-      (tLen === 1 && curWinPow >= 3009) ||
-      isCurWMasterLazy();
-    if (allowConfidentOrPostNap && likelySafeAllyWin) {
-      if (depProbW < 0.28 || bestFeed.rank !== 'K' || isLast || napAlreadyPlayed || !!voids[napSeat]?.[bestFeed.suit]) {
+      (sameTwoBayesFast.isLiveSameTwoWin && sameTwoBayesFastOK) ||
+      (!isProvSameTwoBayesFast && (
+        napAlreadyPlayed ||
+        curWinPow >= 5000 ||
+        (tLen >= 2 && curWinPow >= 3006) ||
+        (tLen === 1 && curWinPow >= 3009) ||
+        isCurWMasterLazy()
+      ));
+    if (allowConfidentOrPostNap && likelySafeAllyWin && sameTwoBayesFastOK) {
+      if (depProbW < 0.28 || bestFeed.rank !== 'K' || isLast || napAlreadyPlayed || sameTwoBayesFast.safeToFeedKingOnSameTwo || !!voids[napSeat]?.[bestFeed.suit]) {
         return bestFeed;
       }
     }
@@ -2829,6 +2907,7 @@ export function grandmasterChooseCard(
         voids,
         seenIds,
         isTeammateSeat,
+        heartQSeatBias: extraCtx?.heartQSeatBias,
       })
     : { enemyBehindRisk: 0, eligibleEnemyBehindCount: 0, mightySafeThisTrick: shadowOut || trick.length >= 4 };
   const mightySafeNow = shadowOut || behindHeartQ.mightySafeThisTrick;
@@ -3716,8 +3795,8 @@ export function grandmasterChooseCard(
   }
 
   const ledSuit = trick[0].card.suit;
-  const curW = winningEntryFast(contract, trickNo, trick, trick.length < 4)!;
-  const curWinPow = cardPowerFast(contract, trickNo, curW.card, trick, trick.length < 4);
+  const curW = winningEntryFast(contract, trickNo, trick, false)!;
+  const curWinPow = cardPowerFast(contract, trickNo, curW.card, trick, false);
   const allyWinning = isTeammateSeat(curW.seat);
   let trickPts = 0;
   for (let i = 0; i < trick.length; i++) if (isFaceFast(trick[i].card)) trickPts++;
@@ -3787,10 +3866,13 @@ export function grandmasterChooseCard(
     if (sameTwoVoidInfo.enemySameTwoActive && sameTwoVoidInfo.recommendedEnemyBreakCard) {
       return sameTwoVoidInfo.recommendedEnemyBreakCard;
     }
-    if (sameTwoVoidInfo.allySameTwoSelfDestruct && sameTwoVoidInfo.postBreakWinnerSeat >= 0) {
-      effectiveCurW = trick.find(e => e.seat === sameTwoVoidInfo.postBreakWinnerSeat) || curW;
-      effectiveCurWinPow = cardPowerFast(contract, trickNo, effectiveCurW.card, trick, true);
-      effectiveAllyWinning = !sameTwoVoidInfo.resurrectsEnemyWinner;
+    if (curW.card.rank === '2' && curW.card.suit === ledSuit && trickNo > 0) {
+      const postW = winningEntryFast(contract, trickNo, trick, true)!;
+      effectiveCurW = postW;
+      effectiveCurWinPow = cardPowerFast(contract, trickNo, postW.card, trick, true);
+      effectiveAllyWinning = sameTwoVoidInfo.allySameTwoSelfDestruct
+        ? !sameTwoVoidInfo.resurrectsEnemyWinner
+        : isTeammateSeat(postW.seat);
     }
   }
 
@@ -3933,7 +4015,7 @@ export function grandmasterChooseCard(
       beats = (c.id === '♠A' && trickHasShadow) ? false : (myPow > effectiveCurWinPow);
     } else {
       testEntry!.card = c;
-      const testWinner = winningEntryFast(contract, trickNo, testTrick!, isLiveSameTwoPlay ? false : testTrickIncomplete);
+      const testWinner = winningEntryFast(contract, trickNo, testTrick!, false);
       beats = testWinner?.seat === seat;
     }
     const role = isRoleCardFast(c, contract);
@@ -4000,6 +4082,8 @@ export function grandmasterChooseCard(
           seatsBehind,
           voids,
           seenIds,
+          playedCards: extraCtx?.playedCards,
+          discardedKitty: extraCtx?.discardedKitty,
           hand,
         });
         const isFirstRoundCallSuitGM =
@@ -4050,6 +4134,11 @@ export function grandmasterChooseCard(
             nonWinMustDonateFace: otherNonWinFaceGM,
             napStrongLeadHold: napStrongHoldGM,
             isFirstRoundCallSuit: isFirstRoundCallSuitGM,
+            hand,
+            seenIds,
+            playedCards: extraCtx?.playedCards,
+            discardedKitty: extraCtx?.discardedKitty,
+            curWinSeat: effectiveCurW.seat,
           });
         }
       }
@@ -4128,10 +4217,18 @@ export function grandmasterChooseCard(
         const isLiveAce = c.rank === 'A' && hasNextTrickGM;
         const napVoidSuit = !onNapSide && !isT && !!voids[contract.nap]?.[c.suit];
         const isLivePromotedMaster = isMaster && !napVoidSuit && hasNextTrickGM;
+        const protectAllianceTrumpQGM =
+          !onNapSide &&
+          getFollowUnseenTrumps() >= 1 &&
+          c.rank === 'Q' &&
+          followSuitCounts[c.suit] >= 2 &&
+          effectiveCurWinPow < 7000 &&
+          !isLast &&
+          !allEnemiesPlayed;
         const isProtectedTrumpWinner = !isNT && isT && hasNextTrickGM && (
           c.rank === 'K' ||
           isMaster ||
-          (!onNapSide && getFollowUnseenTrumps() >= 1)
+          protectAllianceTrumpQGM
         );
         const napVoidDanger = napVoidSuit ? 14 : 0;
         const nonTrumpPref = !isT ? 8 : 0;
@@ -4210,32 +4307,58 @@ export function grandmasterChooseCard(
 
     const enemiesCanBeat =
       (!onNapSide && !allEnemiesPlayed && (napMayRuffBehind || (napYetToPlay && effectiveCurWinPow < 5000 && !curWIsMaster) || suspectedDeputyBehind));
+    const sameTwoFeedGM = evaluateSameTwoAllyFeed({
+      contract,
+      trick,
+      trickNo,
+      curWinCard: effectiveCurW.card,
+      hand,
+      legal: pool,
+      voids,
+      seenIds,
+      playedCards: extraCtx?.playedCards,
+      discardedKitty: extraCtx?.discardedKitty,
+      seatsBehind,
+      onNapSide,
+      allEnemiesPlayed,
+    });
+    const isProvSameTwoGM = sameTwoFeedGM.isLiveSameTwoWin && !isLast;
+    const sameTwoFeedGMOK = !isProvSameTwoGM || (
+      bestFeedFace?.rank === 'K'
+        ? sameTwoFeedGM.safeToFeedKingOnSameTwo
+        : sameTwoFeedGM.safeToFeedOnSameTwo
+    );
     const safeToFeed =
       isLast ||
-      allEnemiesPlayed ||
-      effectiveCurWinPow >= 9000 ||
-      (effectiveCurWinPow >= 8000 && (mightyOut || highBidNapSide || trick.length >= 2)) ||
-      effectiveCurWinPow >= 7000 ||
-      (effectiveCurWinPow >= 5000 && (trick.length >= 3 || napAlreadyPlayed || (!onNapSide && !napMayRuffBehind))) ||
-      (effectiveCurW.card.id === '♠A' && mightySafeNow) ||
-      (!onNapSide && !napMayRuffBehind && (
-        curWIsMaster ||
-        (napAlreadyPlayed && (!suspectedDeputyBehind || effectiveCurWinPow >= 3006 || trick.length >= 2)) ||
-        (trick.length >= 2 && (effectiveCurWinPow >= 3008 || (effectiveCurW.seat !== contract.nap && effectiveCurWinPow >= 3007 && !suspectedDeputyBehind))) ||
-        (trick.length === 1 && effectiveCurWinPow >= 3011 && !suspectedDeputyBehind)
-      )) ||
-      (isDeputy && effectiveCurW.seat === contract.nap && (
-        (effectiveCurWinPow >= 5000 || curWIsMaster) && (trick.length >= 2 || (highBidNapSide && (effectiveCurWinPow >= 5008 || curWIsMaster)))
-      )) ||
-      (!enemiesCanBeat && effectiveCurWinPow >= 5000 && trick.length >= 2);
+      (sameTwoFeedGMOK && (
+        sameTwoFeedGM.safeToFeedOnSameTwo ||
+        allEnemiesPlayed ||
+        effectiveCurWinPow >= 9000 ||
+        (effectiveCurWinPow >= 8000 && (mightyOut || highBidNapSide || trick.length >= 2)) ||
+        effectiveCurWinPow >= 7000 ||
+        (effectiveCurWinPow >= 5000 && (trick.length >= 3 || napAlreadyPlayed || (!onNapSide && !napMayRuffBehind))) ||
+        (effectiveCurW.card.id === '♠A' && mightySafeNow) ||
+        (!onNapSide && !napMayRuffBehind && (
+          curWIsMaster ||
+          (napAlreadyPlayed && (!suspectedDeputyBehind || effectiveCurWinPow >= 3006 || trick.length >= 2)) ||
+          (trick.length >= 2 && (effectiveCurWinPow >= 3008 || (effectiveCurW.seat !== contract.nap && effectiveCurWinPow >= 3007 && !suspectedDeputyBehind))) ||
+          (trick.length === 1 && effectiveCurWinPow >= 3011 && !suspectedDeputyBehind)
+        )) ||
+        (isDeputy && effectiveCurW.seat === contract.nap && (
+          (effectiveCurWinPow >= 5000 || curWIsMaster) && (trick.length >= 2 || (highBidNapSide && (effectiveCurWinPow >= 5008 || curWIsMaster)))
+        )) ||
+        (!enemiesCanBeat && effectiveCurWinPow >= 5000 && trick.length >= 2)
+      ));
     const mightyOutOrHeld = mightyOut || hasMighty;
     const hqOutOrHeld = shadowOut || trickHasShadow;
     const lockedForClinchGM =
       isLast ||
-      allEnemiesPlayed ||
-      (effectiveCurWinPow >= 9000 && hqOutOrHeld) ||
-      (effectiveCurWinPow >= 7000 && mightyOutOrHeld) ||
-      (!onNapSide && !napMayRuffBehind && !suspectedDeputyBehind && curWIsMaster && (effectiveCurWinPow >= 5000 || trick.length >= 2));
+      (!isProvSameTwoGM && (
+        allEnemiesPlayed ||
+        (effectiveCurWinPow >= 9000 && hqOutOrHeld) ||
+        (effectiveCurWinPow >= 7000 && mightyOutOrHeld) ||
+        (!onNapSide && !napMayRuffBehind && !suspectedDeputyBehind && curWIsMaster && (effectiveCurWinPow >= 5000 || trick.length >= 2))
+      ));
     const smearClinchesWin = !onNapSide && safeToFeed && allyNeed > 0 && trickPts < allyNeed && (trickPts + 1) >= allyNeed;
     const napSmearClinchesWin = onNapSide && safeToFeed && napNeed > 0 && trickPts < napNeed && (trickPts + 1) >= napNeed && (contract.num === 20 || allyPts >= 1);
     if ((smearClinchesWin || napSmearClinchesWin) && bestFeedFace) {
@@ -4266,18 +4389,43 @@ export function grandmasterChooseCard(
   ) {
     const curWIsMaster = !isRoleCardFast(effectiveCurW.card, contract) && isHighestUnseenInSuitFast(effectiveCurW.card, hand, seenIds);
     const depProbW = deputyProbs[effectiveCurW.seat];
+    const sameTwoBayesGM = evaluateSameTwoAllyFeed({
+      contract,
+      trick,
+      trickNo,
+      curWinCard: effectiveCurW.card,
+      hand,
+      legal: pool,
+      voids,
+      seenIds,
+      playedCards: extraCtx?.playedCards,
+      discardedKitty: extraCtx?.discardedKitty,
+      seatsBehind,
+      onNapSide,
+      allEnemiesPlayed,
+    });
+    const isProvSameTwoBayesGM = sameTwoBayesGM.isLiveSameTwoWin && !isLast;
+    const sameTwoBayesGMOK = !isProvSameTwoBayesGM || (
+      bestFeedFace?.rank === 'K'
+        ? sameTwoBayesGM.safeToFeedKingOnSameTwo
+        : sameTwoBayesGM.safeToFeedOnSameTwo
+    );
     const allowConfidentOrPostNapGM =
       (depProbW <= 0.36 && !suspectedDeputyBehind) ||
-      (trickNo <= 5 && depProbW <= 0.40 && (napAlreadyPlayed || curWIsMaster) && !!bestFeedFace && ['10', 'J', 'Q'].includes(bestFeedFace.rank));
+      (depProbW <= 0.38 && (sameTwoBayesGM.safeToFeedOnSameTwo || napAlreadyPlayed || curWIsMaster || effectiveCurWinPow >= 7000) && !!bestFeedFace && ['10', 'J', 'Q'].includes(bestFeedFace.rank)) ||
+      (trickNo <= 5 && depProbW <= 0.42 && (napAlreadyPlayed || curWIsMaster) && !!bestFeedFace && ['10', 'J', 'Q'].includes(bestFeedFace.rank));
     const likelySafeAllyWin =
       isLast ||
-      napAlreadyPlayed ||
-      curWIsMaster ||
-      effectiveCurWinPow >= 5000 ||
-      (trick.length >= 2 && effectiveCurWinPow >= 3006) ||
-      (trick.length === 1 && effectiveCurWinPow >= 3009);
-    if (allowConfidentOrPostNapGM && likelySafeAllyWin && bestFeedFace && bestFeedFace.rank !== 'A' && (isNT || bestFeedFace.suit !== trump)) {
-      if (depProbW < 0.28 || bestFeedFace.rank !== 'K' || isLast || napAlreadyPlayed || !!voids[contract.nap]?.[bestFeedFace.suit]) {
+      (sameTwoBayesGM.isLiveSameTwoWin && sameTwoBayesGMOK) ||
+      (!isProvSameTwoBayesGM && (
+        napAlreadyPlayed ||
+        curWIsMaster ||
+        effectiveCurWinPow >= 5000 ||
+        (trick.length >= 2 && effectiveCurWinPow >= 3006) ||
+        (trick.length === 1 && effectiveCurWinPow >= 3009)
+      ));
+    if (allowConfidentOrPostNapGM && likelySafeAllyWin && sameTwoBayesGMOK && bestFeedFace && bestFeedFace.rank !== 'A' && (isNT || bestFeedFace.suit !== trump)) {
+      if (depProbW < 0.28 || bestFeedFace.rank !== 'K' || isLast || napAlreadyPlayed || sameTwoBayesGM.safeToFeedKingOnSameTwo || !!voids[contract.nap]?.[bestFeedFace.suit]) {
         return bestFeedFace;
       }
     }
@@ -4647,6 +4795,7 @@ function fastCutoffPlayout(
   const v = cloneVoids(voids);
   const seenIds = buildSeenIdsFromMask(maskLo, maskHi);
   const priorLed = new Set<Suit>();
+  const simContract: Contract = { ...contract };
   let tr = trick.slice();
   let tNo = trickNo;
   let act = active;
@@ -4655,7 +4804,7 @@ function fastCutoffPlayout(
   while (tNo < 10 && guard++ < 50) {
     if (tr.length === 5) {
       priorLed.add(tr[0].card.suit);
-      const w = winningEntryFast(contract, tNo, tr)!;
+      const w = winningEntryFast(simContract, tNo, tr)!;
       let taken = 0;
       for (let i = 0; i < 5; i++) if (isFaceFast(tr[i].card)) taken++;
       pts[w.seat] += taken;
@@ -4667,7 +4816,7 @@ function fastCutoffPlayout(
     const curHand = h[act];
     if (!curHand || !curHand.length) break;
     const legal = legalCardsFor(curHand, tr, tNo);
-    const chosen = grandmasterChooseCard(act, curHand, legal, tr, tNo, contract, pts, allianceKittyPoints, v, null, seenIds, undefined, true, undefined, { priorLedSuits: priorLed });
+    const chosen = grandmasterChooseCard(act, curHand, legal, tr, tNo, simContract, pts, allianceKittyPoints, v, null, seenIds, undefined, true, undefined, { priorLedSuits: priorLed });
     seenIds.add(chosen.id);
     const rmIdx = curHand.indexOf(chosen);
     if (rmIdx >= 0) {
@@ -4677,12 +4826,16 @@ function fastCutoffPlayout(
       h[act] = curHand.filter(c => c.id !== chosen.id);
     }
     if (tr.length > 0 && chosen.suit !== tr[0].card.suit) v[act][tr[0].card.suit] = true;
+    if (!simContract.revealedCall && simContract.call && chosen.id === simContract.call.id) {
+      simContract.revealedCall = true;
+      if (!simContract.solo && simContract.deputy < 0) simContract.deputy = act;
+    }
     tr.push({ seat: act, card: chosen });
     if (tr.length < 5) act = (act + 1) % 5;
   }
-  const napPts = (pts[contract.nap] || 0) + (contract.solo || contract.deputy < 0 ? 0 : (pts[contract.deputy] || 0));
-  const allyPts = pts.reduce((s, p, i) => s + (i !== contract.nap && (contract.solo || i !== contract.deputy) ? p : 0), 0) + allianceKittyPoints;
-  return evalEndgameExactTerminal(napPts, allyPts, 0, contract, myTeamIsNap, true) ?? 0;
+  const napPts = (pts[simContract.nap] || 0) + (simContract.solo || simContract.deputy < 0 ? 0 : (pts[simContract.deputy] || 0));
+  const allyPts = pts.reduce((s, p, i) => s + (i !== simContract.nap && (simContract.solo || i !== simContract.deputy) ? p : 0), 0) + allianceKittyPoints;
+  return evalEndgameExactTerminal(napPts, allyPts, 0, simContract, myTeamIsNap, true) ?? 0;
 }
 
 function scoreEndgameMoveOrder(
@@ -5186,6 +5339,7 @@ function rolloutFromState(
   inPlace = false,
   napSuitScores?: Partial<Record<Suit, number>>,
   priorLedIn?: Set<Suit>,
+  heartQSeatBias?: number[],
 ): { score: number; myPlayedIds: Set<string> } {
   const hands = inPlace ? handsIn : handsIn.map(h => h.slice());
   const points = inPlace ? pointsIn : pointsIn.slice();
@@ -5233,7 +5387,7 @@ function rolloutFromState(
     if (!legal.length) break;
 
     const chosen = grandmasterChooseCard(
-      active, hand, legal, trick, trickNo, simContract, points, allianceKittyPoints, voids, rng, seenIds, deputyProbs, true, napSuitScores, { priorLedSuits: priorLed },
+      active, hand, legal, trick, trickNo, simContract, points, allianceKittyPoints, voids, rng, seenIds, deputyProbs, true, napSuitScores, { priorLedSuits: priorLed, heartQSeatBias },
     );
 
     if (active === mySeat) myPlayedIds.add(chosen.id);
@@ -5280,9 +5434,10 @@ function pickTacticalBranches(
   seenIds: Set<string>,
   maxBranches: number,
   priorLed?: Set<Suit>,
+  heartQSeatBias?: number[],
 ): Card[] {
   if (legal.length <= maxBranches) return legal;
-  const primary = grandmasterChooseCard(seat, hand, legal, trick, trickNo, contract, points, allianceKittyPoints, voids, null, seenIds, undefined, false, undefined, priorLed ? { priorLedSuits: priorLed } : undefined);
+  const primary = grandmasterChooseCard(seat, hand, legal, trick, trickNo, contract, points, allianceKittyPoints, voids, null, seenIds, undefined, false, undefined, (priorLed || heartQSeatBias) ? { priorLedSuits: priorLed, heartQSeatBias } : undefined);
   const picked: Card[] = [primary];
   const seen = new Set<string>([primary.id]);
 
@@ -5321,10 +5476,11 @@ function evaluateWithTacticalLookahead(
   branchDepth: number,
   napSuitScores?: Partial<Record<Suit, number>>,
   priorLedIn?: Set<Suit>,
+  heartQSeatBias?: number[],
 ): { score: number; myPlayedIds: Set<string> } {
   if (branchDepth <= 0 || trickNoIn >= 10) {
     return rolloutFromState(
-      handsIn, trickIn, trickNoIn, activeIn, pointsIn, voidsIn, allianceKittyPoints, seenIdsIn, mySeat, worldContract, rng, undefined, false, napSuitScores, priorLedIn,
+      handsIn, trickIn, trickNoIn, activeIn, pointsIn, voidsIn, allianceKittyPoints, seenIdsIn, mySeat, worldContract, rng, undefined, false, napSuitScores, priorLedIn, heartQSeatBias,
     );
   }
 
@@ -5368,7 +5524,7 @@ function evaluateWithTacticalLookahead(
 
     // Genuine decision point -> branch on top contrasting tactical plays (team minimax!)
     const maxBranches = branchDepth >= 3 ? 3 : 2;
-    const branches = pickTacticalBranches(active, hand, legal, trick, trickNo, simContract, points, allianceKittyPoints, voids, seenIds, maxBranches, priorLed);
+    const branches = pickTacticalBranches(active, hand, legal, trick, trickNo, simContract, points, allianceKittyPoints, voids, seenIds, maxBranches, priorLed, heartQSeatBias);
     const myTeamIsNap = mySeat === simContract.nap || (!simContract.solo && mySeat === simContract.deputy);
     const actIsNap = active === simContract.nap || (!simContract.solo && active === simContract.deputy);
     const isMax = myTeamIsNap === actIsNap;
@@ -5398,16 +5554,16 @@ function evaluateWithTacticalLookahead(
         bResTrick = [];
       }
       const res = evaluateWithTacticalLookahead(
-        bHands, bResTrick, bTNo, bAct, bPts, bVoids, allianceKittyPoints, bSeen, mySeat, bContract, rng, branchDepth - 1, napSuitScores, bPriorLed,
+        bHands, bResTrick, bTNo, bAct, bPts, bVoids, allianceKittyPoints, bSeen, mySeat, bContract, rng, branchDepth - 1, napSuitScores, bPriorLed, heartQSeatBias,
       );
       if (!bestRes || (isMax ? res.score > bestRes.score : res.score < bestRes.score)) {
         bestRes = res;
       }
     }
-    return bestRes || rolloutFromState(hands, trick, trickNo, active, points, voids, allianceKittyPoints, seenIds, mySeat, simContract, rng, undefined, false, napSuitScores, priorLed);
+    return bestRes || rolloutFromState(hands, trick, trickNo, active, points, voids, allianceKittyPoints, seenIds, mySeat, simContract, rng, undefined, false, napSuitScores, priorLed, heartQSeatBias);
   }
 
-  return rolloutFromState(hands, trick, trickNo, active, points, voids, allianceKittyPoints, seenIds, mySeat, simContract, rng, undefined, false, napSuitScores, priorLed);
+  return rolloutFromState(hands, trick, trickNo, active, points, voids, allianceKittyPoints, seenIds, mySeat, simContract, rng, undefined, false, napSuitScores, priorLed, heartQSeatBias);
 }
 
 /**
@@ -5598,10 +5754,10 @@ export function runSuperhumanSearch(
 
       const simRes = useLookahead
         ? evaluateWithTacticalLookahead(
-            hands, trick, trickNo, active, points, simVoids, baseAllianceKitty, simSeen, ctx.seat, rootContract, rng, lookaheadDepth, candNapScores, simPriorLed,
+            hands, trick, trickNo, active, points, simVoids, baseAllianceKitty, simSeen, ctx.seat, rootContract, rng, lookaheadDepth, candNapScores, simPriorLed, belief.cardSeatBias['♥Q'],
           )
         : rolloutFromState(
-            hands, trick, trickNo, active, points, simVoids, baseAllianceKitty, simSeen, ctx.seat, rootContract, rng, belief.deputyProbs, true, candNapScores, simPriorLed,
+            hands, trick, trickNo, active, points, simVoids, baseAllianceKitty, simSeen, ctx.seat, rootContract, rng, belief.deputyProbs, true, candNapScores, simPriorLed, belief.cardSeatBias['♥Q'],
           );
 
       const sampleWeight = (useLookahead && lookaheadDepth >= 2) ? 2 : 1;
@@ -6038,12 +6194,17 @@ export function verifyBidWithGrandmasterRollout(
       for (let s = 1; s < 5; s++) {
         if (hands[s].some(c => c.id === callCard.id)) { dep = s; break; }
       }
-      // When kitty already has 1 or 2 face cards, maxPossible is 19 or 18 -> 0% all-take bust risk, so play all-out for full sweep!
+      // When kitty already has 1 or 2 face cards, maxPossible is 19 or 18 -> 0% all-take bust risk, so sweep candidates play all-out!
+      // Only activate 17+ forced-reveal contract num on targetBid===0 when the hand has clear powerhouse potential.
       const scanAllOutFor20 = allianceKittyPoints === 0 && (targetBid === 0 || targetBid >= 18);
+      const fallbackHighTarget =
+        (full.filter(isFaceFast).length >= 10 || (full.some(c => c.id === '♠A') && full.filter(c => c.suit === trump).length >= 5))
+          ? (20 - allianceKittyPoints)
+          : 15;
       const simContractNum = scanAllOutFor20
         ? 20
         : allianceKittyPoints >= 1
-          ? Math.min(20 - allianceKittyPoints, Math.max(13, targetBid || (20 - allianceKittyPoints)))
+          ? Math.min(20 - allianceKittyPoints, Math.max(13, targetBid || fallbackHighTarget))
           : Math.min(20, Math.max(13, targetBid));
       const contract: Contract = {
         nap: 0,

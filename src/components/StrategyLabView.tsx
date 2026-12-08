@@ -3,6 +3,7 @@ import { ArrowLeft, Brain, Play, Sparkles, TrendingUp } from 'lucide-react';
 import { apiUrl } from '../utils/network.ts';
 import { AiExplainPanel } from './AiExplainPanel.tsx';
 import { ComboAnalysisPanel } from './ComboAnalysisPanel.tsx';
+import { SameTwoCalcPanel } from './SameTwoCalcPanel.tsx';
 
 interface StrategyLabViewProps {
   onBack: () => void;
@@ -111,6 +112,9 @@ export function StrategyLabView({ onBack, onWeightsUpdated }: StrategyLabViewPro
       </div>
 
       <h1 className="font-display text-3xl sm:text-4xl font-bold text-white mb-5">AI戦略ラボ</h1>
+
+      {/* Interactive Same-2 Situation Probability Calculator */}
+      <SameTwoCalcPanel />
 
       {/* Interactive Suit Combo & Opponent Card-Drop Simulator Panel */}
       <ComboAnalysisPanel />

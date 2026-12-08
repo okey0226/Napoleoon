@@ -8,6 +8,7 @@ import {
   computeBehindHeartQRisk,
   computeNearCriticalTrailingFaces,
   isNapStrongLeadHold,
+  evaluateSameTwoAllyFeed,
 } from './ai-precision.ts';
 
 /**
@@ -115,11 +116,10 @@ function canSeatPlayCard(seat: number, card: Card, ctx: Partial<GameCtx>): boole
 function getCurrentWinner(ctx: Partial<GameCtx>): TrickEntry | null {
   const { contract, trick = [], trickNo = 0 } = ctx;
   if (!trick || trick.length === 0) return null;
-  // On unfinished trick (<5), evaluate current standings on trickNo > 0 conservatively:
-  const completeOrCurrentSameTwo = trick.length >= 4; // only treat '2' as current leader when all prior players followed and ≤1 remains or trick complete
+  // Evaluate provisional Same-2 ('2' = 6000) accurately whenever all cards played so far match ledSuit
   return trick.reduce((best, x) =>
-    cardPowerLocal(contract, trickNo, x.card, trick, completeOrCurrentSameTwo) >
-    cardPowerLocal(contract, trickNo, best.card, trick, completeOrCurrentSameTwo)
+    cardPowerLocal(contract, trickNo, x.card, trick, true) >
+    cardPowerLocal(contract, trickNo, best.card, trick, true)
       ? x
       : best,
     trick[0],
@@ -139,7 +139,7 @@ export function isCurrentWinnerLocked(ctx: Partial<GameCtx>) {
   if (!allyWinning) return { locked: false, reason: 'enemy_winning', winnerEntry };
 
   const ledSuit = trick[0].card.suit;
-  const winnerPowerAssumeTwo = cardPowerLocal(contract, trickNo, winnerEntry.card, trick, trick.length >= 4);
+  const winnerPowerAssumeTwo = cardPowerLocal(contract, trickNo, winnerEntry.card, trick, true);
   const winnerPowerNoTwo = cardPowerLocal(contract, trickNo, winnerEntry.card, trick, false);
   const winningViaSameTwo =
     winnerEntry.card.rank === '2' &&
@@ -301,9 +301,27 @@ export function analyzeTrickSituation(ctx: Partial<GameCtx>) {
     );
     const napBehindTA = !!contract && !isNapSideTA && remainingAfterMe.includes(contract.nap);
     const depBehindTA = !!contract && !isNapSideTA && !contract.solo && contract.revealedCall && remainingAfterMe.includes(contract.deputy);
+    const allEnemiesPlayedTA = !!contract && !isNapSideTA && (contract.solo || !!contract.revealedCall) && !napBehindTA && !depBehindTA;
     const isNT_TA = !contract || contract.suit === 'NT';
     const ledSuitTA = trick[0]?.card?.suit;
     const napMayRuffBehindTA = napBehindTA && !isNT_TA && !!ledSuitTA && ledSuitTA !== contract!.suit && !!ctx.voids?.[contract!.nap]?.[ledSuitTA];
+    const sameTwoFeedTA = evaluateSameTwoAllyFeed({
+      contract,
+      trick,
+      trickNo,
+      curWinCard: currentWinner?.card,
+      hand,
+      legal,
+      voids: ctx.voids,
+      playedCards: ctx.playedCards,
+      discardedKitty: visibleDiscardedKitty(ctx),
+      seatsBehind: remainingAfterMe,
+      onNapSide: isNapSideTA,
+      allEnemiesPlayed: allEnemiesPlayedTA,
+    });
+    const effectiveWinnerPower = (sameTwoFeedTA.isLiveSameTwoWin && sameTwoFeedTA.safeToFeedOnSameTwo)
+      ? Math.max(winnerPower, 6000)
+      : winnerPower;
     const curWCardTA = currentWinner?.card;
     const curWIsMasterTA = !!curWCardTA && !isRoleCardBase(curWCardTA, contract) && (() => {
       const sAndH = collectSeenCardIds(ctx);
@@ -314,19 +332,29 @@ export function analyzeTrickSituation(ctx: Partial<GameCtx>) {
       }
       return true;
     })();
+    const sameTwoAllowedTA = sameTwoFeedTA.isLiveSameTwoWin ? sameTwoFeedTA.safeToFeedOnSameTwo : true;
     const canLikelyFeed =
       !isNapAllTakeRisk(ctx) &&
-      lockedInfo.reason !== 'same_two_void_breaks' && (
-        winnerPower >= 5000 ||
-        (isNapSideTA && contract != null && !remainingAfterMe.includes(contract.nap) && winnerPower >= 3011) ||
+      lockedInfo.reason !== 'same_two_void_breaks' &&
+      sameTwoAllowedTA && (
+        (sameTwoFeedTA.isLiveSameTwoWin && sameTwoFeedTA.safeToFeedOnSameTwo) ||
+        effectiveWinnerPower >= 5000 ||
+        (isNapSideTA && contract != null && !remainingAfterMe.includes(contract.nap) && effectiveWinnerPower >= 3011) ||
         (!isNapSideTA && !napMayRuffBehindTA && (
           curWIsMasterTA ||
-          (!napBehindTA && (!depBehindTA || winnerPower >= 3005 || trick.length >= 2)) ||
-          (trick.length >= 2 && (winnerPower >= 3008 || (currentWinner?.seat !== contract!.nap && winnerPower >= 3005 && !depBehindTA))) ||
-          (trick.length === 1 && winnerPower >= 3010 && !depBehindTA)
+          (!napBehindTA && (!depBehindTA || effectiveWinnerPower >= 3006 || trick.length >= 2)) ||
+          (trick.length >= 2 && (effectiveWinnerPower >= 3008 || (currentWinner?.seat !== contract!.nap && effectiveWinnerPower >= 3007 && !depBehindTA))) ||
+          (trick.length === 1 && effectiveWinnerPower >= 3011 && !depBehindTA)
         ))
       );
-    const feedCandidate = canLikelyFeed ? pickBestFeedToAlly(ctx, winnerPower) : null;
+    const rawFeedCandidate = canLikelyFeed ? pickBestFeedToAlly(ctx, effectiveWinnerPower) : null;
+    const feedCandidate =
+      rawFeedCandidate &&
+      sameTwoFeedTA.isLiveSameTwoWin &&
+      rawFeedCandidate.rank === 'K' &&
+      !sameTwoFeedTA.safeToFeedKingOnSameTwo
+        ? null
+        : rawFeedCandidate;
     if (trickPoints >= 2 && absoluteWinPlays.length > 0) {
       recommendation = {
         card: absoluteWinPlays[0],
@@ -635,22 +663,39 @@ export function pickBestFeedToAlly(ctx: Partial<GameCtx>, winnerPower: number): 
   const avoidTakeAll = isNapAllTakeRisk(ctx);
 
   // Never overtake ally with a role card or higher card, and never let an off-suit break ally's Same-2 into enemy hands
+  const ledSuitFeed = trick[0]?.card?.suit;
+  const preCurWinner = getCurrentWinner(ctx);
+  const isProvSameTwoFeed =
+    trickNo > 0 &&
+    !!ledSuitFeed &&
+    trick.length > 0 &&
+    trick.every(t => t.card.suit === ledSuitFeed) &&
+    preCurWinner?.card?.rank === '2' &&
+    preCurWinner?.card?.suit === ledSuitFeed &&
+    winnerPower >= 6000;
   const nonOvertaking = legal.filter(c => {
     const testTrick = [...trick, { seat, card: c }];
     const completeAfter = testTrick.length >= 5;
-    const myPow = cardPowerLocal(contract, trickNo, c, testTrick, completeAfter);
-    if (completeAfter) {
+    const testAllSame = !!ledSuitFeed && testTrick.every(t => t.card.suit === ledSuitFeed);
+    const sameTwoMode = completeAfter || (isProvSameTwoFeed && testAllSame);
+    const myPow = cardPowerLocal(contract, trickNo, c, testTrick, sameTwoMode);
+    if (completeAfter || isProvSameTwoFeed) {
       const winnerAfter = testTrick.reduce((best, x) =>
-        cardPowerLocal(contract, trickNo, x.card, testTrick, true) >
-        cardPowerLocal(contract, trickNo, best.card, testTrick, true)
+        cardPowerLocal(contract, trickNo, x.card, testTrick, testAllSame) >
+        cardPowerLocal(contract, trickNo, best.card, testTrick, testAllSame)
           ? x
           : best,
         testTrick[0],
       );
-      if (winnerAfter.seat === seat || !isKnownTeammate(seat, winnerAfter.seat, contract, hand)) {
+      const stillFriendlyWinner =
+        winnerAfter.seat !== seat && (
+          isKnownTeammate(seat, winnerAfter.seat, contract, hand) ||
+          (!!contract && !contract.revealedCall && !contract.solo && winnerAfter.seat !== contract.nap && winnerAfter.seat === preCurWinner?.seat)
+        );
+      if (!stillFriendlyWinner) {
         return false;
       }
-      const winnerPowAfter = cardPowerLocal(contract, trickNo, winnerAfter.card, testTrick, true);
+      const winnerPowAfter = cardPowerLocal(contract, trickNo, winnerAfter.card, testTrick, testAllSame);
       return myPow <= winnerPowAfter;
     }
     return myPow <= winnerPower;
@@ -713,19 +758,51 @@ export function pickBestFeedToAlly(ctx: Partial<GameCtx>, winnerPower: number): 
   // or precious trump future winner whenever hand.length >= 2 (Tricks 0..8) UNLESS +1 clinches on a locked win!
   const safeFaces = pool.filter(c => {
     if (!FACE.includes(c.rank) || isSameTwoGuard(c, ctx)) return false;
-    if (c.rank === 'A' && c.id !== '♠A' && hasNextTrick && !safeClinchWithFeed) return false;
+    if (c.id === '♠A') return false;
+    if (c.rank === 'A' && hasNextTrick && !safeClinchWithFeed) return false;
     return true;
   });
   if (safeFaces.length > 0) {
     const isTrumpSuit = (c: Card) => !!contract && contract.suit !== 'NT' && c.suit === contract.suit;
     const isNapVoid = (c: Card) => !!contract && !isNapSide && !isTrumpSuit(c) && !!ctx.voids?.[contract.nap]?.[c.suit];
+    const remFeedSeats = getRemainingSeats(ctx);
+    const allEnemiesPlayedFeed = !isNapSide && !!contract && (contract.solo || !!contract.revealedCall) &&
+      remFeedSeats.every(s => s !== contract.nap && (contract.solo || s !== contract.deputy));
+    const sameTwoFeedCheck = isProvSameTwoFeed
+      ? evaluateSameTwoAllyFeed({
+          contract,
+          trick,
+          trickNo,
+          curWinCard: preCurWinner?.card,
+          hand,
+          legal,
+          voids: ctx.voids,
+          playedCards: ctx.playedCards,
+          discardedKitty: visibleDiscardedKitty(ctx),
+          seatsBehind: remFeedSeats,
+          onNapSide: isNapSide,
+          allEnemiesPlayed: allEnemiesPlayedFeed,
+        })
+      : null;
+    const trumpSuitCount = (c: Card) => hand.filter(h => h.suit === c.suit).length;
     const nonLiveMasters = safeFaces.filter(c => {
       if (safeClinchWithFeed) return true;
+      if (sameTwoFeedCheck?.isLiveSameTwoWin && c.rank === 'K' && !sameTwoFeedCheck.safeToFeedKingOnSameTwo) {
+        return false;
+      }
       const promoted = isMasterInSuit(c) && !isNapVoid(c) && hasNextTrick;
+      const protectAllianceTrumpQ =
+        !isNapSide &&
+        unseenTrumps >= 1 &&
+        c.rank === 'Q' &&
+        trumpSuitCount(c) >= 2 &&
+        winnerPower < 7000 &&
+        trick.length < 4 &&
+        !allEnemiesPlayedFeed;
       const protectedTrumpWinner = !isNT && isTrumpSuit(c) && hasNextTrick && (
         c.rank === 'K' ||
         isMasterInSuit(c) ||
-        (!isNapSide && unseenTrumps >= 1)
+        protectAllianceTrumpQ
       );
       return !promoted && !protectedTrumpWinner;
     });
@@ -1554,10 +1631,12 @@ export function decidePlayFromTrickAnalysis(ctx: Partial<GameCtx>) {
   }
 
   // 2.5 Earlier seats in NT: once all planned losers are exhausted and ♥Q is confirmed safe,
-  // immediately reclaim the lead with ♠A to run out the remaining cashable top winners!
+  // immediately reclaim the lead with ♠A to run out the remaining cashable top winners (never overtaking a winning ally!).
   if (trick.length >= 1 && trick.length < 4 && contract?.suit === 'NT') {
+    const curWinNTReclaim = getCurrentWinner(ctx);
+    const allyWinningNTReclaim = curWinNTReclaim ? isKnownTeammate(seat, curWinNTReclaim.seat, contract, hand) : false;
     const ntPlan = analyzeNTMightyPlan(ctx);
-    if (ntPlan.isActive && ntPlan.shouldReclaimWithMighty && ntPlan.hqSafe) {
+    if (!allyWinningNTReclaim && ntPlan.isActive && ntPlan.shouldReclaimWithMighty && ntPlan.hqSafe) {
       const mighty = legal.find(c => c.id === '♠A');
       if (mighty) {
         return {
@@ -1586,12 +1665,14 @@ export function decidePlayFromTrickAnalysis(ctx: Partial<GameCtx>) {
       const curWinPre = getCurrentWinner(ctx);
       const allyWinningPre = curWinPre ? isKnownTeammate(seat, curWinPre.seat, contract, hand) : false;
       if (!allyWinningPre && curWinPre) {
-        const winPowPre = cardPowerLocal(contract, trickNo, curWinPre.card, trick, true);
+        const ledSuitPre = trick[0].card.suit;
+        const hasLedPre = legal.some(c => c.suit === ledSuitPre);
+        const winPowPre = cardPowerLocal(contract, trickNo, curWinPre.card, trick, hasLedPre);
         const hqInTrickPre = trick.some(t => t.card?.id === '♥Q');
         const winningPre = legal.filter(c => {
           if (hqInTrickPre && c.id === '♠A' && legal.length > 1) return false;
           const tt = [...trick, { seat, card: c }];
-          return cardPowerLocal(contract, trickNo, c, tt, true) > winPowPre;
+          return cardPowerLocal(contract, trickNo, c, tt, c.suit === ledSuitPre) > winPowPre;
         });
         if (winningPre.length > 0) {
           const nonWinPre = legal.filter(c => !winningPre.some(w => w.id === c.id));
@@ -1670,7 +1751,14 @@ export function decidePlayFromTrickAnalysis(ctx: Partial<GameCtx>) {
     }
   }
 
-  // 3. Earlier seats: hard override ONLY when ally winning is mathematically locked
+  // 3. Earlier seats: hard override when ally winning is mathematically locked OR safe high-EV Alliance feed (including live Same-2)
+  const isNapSideTA = !!contract && (
+    seat === contract.nap ||
+    (!contract.solo && (
+      (contract.revealedCall && seat === contract.deputy) ||
+      (!!contract.call && hand.some(h => h.id === contract.call!.id))
+    ))
+  );
   if (analysis.allyWinning && analysis.locked) {
     const mightyEscape = evaluateDeputyMightyEscapeOnAllyWin(ctx);
     if (mightyEscape.shouldOvertakeNow && trickNo >= 8) {
@@ -1701,6 +1789,21 @@ export function decidePlayFromTrickAnalysis(ctx: Partial<GameCtx>) {
         locked: true,
       };
     }
+  } else if (
+    analysis.allyWinning &&
+    !isNapSideTA &&
+    analysis.recommendation?.strategy === 'feed_ally' &&
+    analysis.recommendation?.card &&
+    legal.some(c => c.id === analysis.recommendation.card.id)
+  ) {
+    return {
+      card: analysis.recommendation.card,
+      analysis,
+      strategy: 'feed_ally',
+      reason: analysis.recommendation.reason || '味方優勢のため得点札を安全にフィード。',
+      ev: analysis.recommendation.ev ?? 1.0,
+      locked: false,
+    };
   }
 
   return null;
@@ -1841,8 +1944,9 @@ export function shouldDeputyRevealCalledCard17Plus(ctx: Partial<GameCtx>, legal:
   const trumpSuit = isNT ? null : (contract.suit as Suit);
   const sameColor = trumpSuit ? sameColorSuitOf(trumpSuit) : null;
   const trickAllSame = trick.every(t => t.card?.suit === ledSuit);
+  const callerHasLedSuit = legal.some(c => c.suit === ledSuit);
 
-  const winPow = cardPowerLocal(contract, trickNo, curWin.card, trick, trick.length >= 4);
+  const winPow = cardPowerLocal(contract, trickNo, curWin.card, trick, callerHasLedSuit);
   const testTrick = [...trick, { seat, card: callCard }];
   const callSameTwoEligible =
     callCard.rank === '2' &&
@@ -1865,6 +1969,8 @@ export function shouldDeputyRevealCalledCard17Plus(ctx: Partial<GameCtx>, legal:
     seatsBehind: enemiesBehind,
     voids: ctx?.voids,
     seenIds,
+    playedCards: ctx?.playedCards,
+    discardedKitty: visibleDiscardedKitty(ctx),
     hand,
   });
   if (napStrongLeadHold && legal.some(c => c.id !== callCard.id)) {
@@ -2084,10 +2190,21 @@ export function getPrunedLegalForMCTS(ctx: Partial<GameCtx>): Card[] {
   const highBidNapSide = !!ctx?.contract && ctx.contract.num >= 17 && onNapSideForPrune;
 
   if (trick.length > 0 && ctx?.contract && legal.length > 1) {
-    const curWin = getCurrentWinner(ctx);
+    const ledSuitPrune = trick[0].card.suit;
+    const hasLedForPrune = legal.some(c => c.suit === ledSuitPrune);
+    const rawCurWin = getCurrentWinner(ctx);
+    const curWin = (rawCurWin && !hasLedForPrune && rawCurWin.card.rank === '2' && rawCurWin.card.suit === ledSuitPrune && trickNo > 0)
+      ? trick.reduce((best, x) =>
+          cardPowerLocal(ctx.contract, trickNo, x.card, trick, false) >
+          cardPowerLocal(ctx.contract, trickNo, best.card, trick, false)
+            ? x
+            : best,
+          trick[0],
+        )
+      : rawCurWin;
     const avoidTakeAll = isNapAllTakeRisk(ctx);
     if (curWin) {
-      const winPow = cardPowerLocal(ctx.contract, trickNo, curWin.card, trick, trick.length >= 4);
+      const winPow = cardPowerLocal(ctx.contract, trickNo, curWin.card, trick, hasLedForPrune);
       const allyWin = isKnownTeammate(seatForPrune, curWin.seat, ctx.contract, hand);
       const confirmedEnemyWin =
         curWin.seat === ctx.contract.nap ||

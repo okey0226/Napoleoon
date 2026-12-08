@@ -3,7 +3,7 @@
 import { defaultStrategy } from './constants.ts';
 import type { BidSuit, StrategyParams } from './constants.ts';
 
-export const AI_RULE_VERSION = 13;
+export const AI_RULE_VERSION = 14;
 
 export const INTERNAL_SELF_LEARN_CONFIG = {
   enabled: true,

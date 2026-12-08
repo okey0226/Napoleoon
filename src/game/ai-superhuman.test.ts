@@ -3978,6 +3978,183 @@ test('8. Active Alliance 10/J/Q Lead & Early Contest/Feed: beats passive opposit
   assert.ok(trick0StepUp.id === '♦10' || trick0StepUp.id === '♦J', `Trick 0 Alliance before Nap must contest with ♦10/♦J (got ${trick0StepUp.id})`);
 });
 
+test('9. Live Same-2 Alliance Feeding (2nd-4th seats, pre-reveal & revealed) & Anti-Self-Destruct Counter-Guards', () => {
+  const revContract: Contract = {
+    nap: 0,
+    deputy: 1,
+    solo: false,
+    suit: '♠',
+    num: 14,
+    call: cardById('♠A'),
+    revealedCall: true,
+  };
+  const handDiaFeed = cards(['♦Q', '♦10', '♦4', '♣5', '♣6', '♥4', '♥7', '♠4']);
+  const diaLegal = legalCardsFor(handDiaFeed, [{ seat: 2, card: cardById('♦2') }], 2);
+
+  // 1) 2nd-seat Alliance on ally's live ♦2 (Trick 2) -> feeds ♦10 across GM slow/fast, chooseCardToPlay, decidePlayFromTrickAnalysis, and MCTS!
+  const trick2nd: TrickEntry[] = [{ seat: 2, card: cardById('♦2') }];
+  const gm2nd = grandmasterChooseCard(3, handDiaFeed, diaLegal, trick2nd, 2, revContract, [2, 0, 1, 0, 0], 0, [{}, {}, {}, {}, {}], null, new Set());
+  const fr2nd = grandmasterChooseCard(3, handDiaFeed, diaLegal, trick2nd, 2, revContract, [2, 0, 1, 0, 0], 0, [{}, {}, {}, {}, {}], null, new Set(), undefined, true);
+  const ta2nd = decidePlayFromTrickAnalysis({
+    seat: 3, hand: handDiaFeed, legal: diaLegal, trick: trick2nd, trickNo: 2, contract: revContract,
+    playedCards: [], discardedKitty: [], voids: [{}, {}, {}, {}, {}], points: [2, 0, 1, 0, 0], allianceKittyPoints: 0,
+  });
+  const tac2nd = chooseCardToPlay({
+    seat: 3, hand: handDiaFeed, legal: diaLegal, trick: trick2nd, trickNo: 2, contract: revContract,
+    playedCards: [], discardedKitty: [], voids: [{}, {}, {}, {}, {}], points: [2, 0, 1, 0, 0], allianceKittyPoints: 0, params: defaultStrategy(),
+  });
+  const mcts2nd = chooseCardWithMCTS({
+    seat: 3, hand: handDiaFeed, legal: diaLegal, trick: trick2nd, trickNo: 2, contract: revContract,
+    playedCards: [], discardedKitty: [], voids: [{}, {}, {}, {}, {}], points: [2, 0, 1, 0, 0], allianceKittyPoints: 0,
+    players: Array(5).fill({ handCount: 8 }), params: { ...defaultStrategy(), maxThinkTimeMs: 180 },
+  });
+  assert.equal(gm2nd.id, '♦10', `2nd-seat GM Alliance must feed ♦10 on ally ♦2 (got ${gm2nd.id})`);
+  assert.equal(fr2nd.id, '♦10', `2nd-seat fastRollout Alliance must feed ♦10 on ally ♦2 (got ${fr2nd.id})`);
+  assert.equal(ta2nd?.card?.id, '♦10', `2nd-seat trick-analysis Alliance must feed ♦10 on ally ♦2 (got ${ta2nd?.card?.id})`);
+  assert.equal(tac2nd?.id, '♦10', `2nd-seat tactics Alliance must feed ♦10 on ally ♦2 (got ${tac2nd?.id})`);
+  assert.ok(['♦10', '♦Q'].includes(mcts2nd?.id ?? ''), `2nd-seat MCTS Alliance must feed face card ♦10/♦Q on ally ♦2 (got ${mcts2nd?.id})`);
+
+  // 2) 3rd-seat and 4th-seat Alliance on ally's live ♦2 (with Napoleon still behind in seat 0!) holding [♦K, ♦4] with ♦A unseen -> feeds ♦K!
+  const kHand = cards(['♦K', '♦4', '♣5', '♣6', '♥4', '♥7', '♠4', '♠6']);
+  const kLegal = legalCardsFor(kHand, [{ seat: 2, card: cardById('♦2') }], 2);
+  const trick3rd: TrickEntry[] = [{ seat: 2, card: cardById('♦2') }, { seat: 3, card: cardById('♦5') }];
+  const gm3rdK = grandmasterChooseCard(4, kHand, kLegal, trick3rd, 2, revContract, [2, 0, 1, 0, 0], 0, [{}, {}, {}, {}, {}], null, new Set());
+  assert.equal(gm3rdK.id, '♦K', `3rd-seat Alliance holding non-master [♦K, ♦4] on ♦2 must attach ♦K (got ${gm3rdK.id})`);
+
+  // Counter-check: if ♦A WAS already seen, ♦K is promoted future master -> keep ♦K and play ♦4!
+  const gm3rdPromotedK = grandmasterChooseCard(4, kHand, kLegal, trick3rd, 2, revContract, [2, 0, 1, 0, 0], 0, [{}, {}, {}, {}, {}], null, new Set(['♦A']));
+  assert.equal(gm3rdPromotedK.id, '♦4', `Once ♦A is seen, promoted future master ♦K must be preserved (got ${gm3rdPromotedK.id})`);
+
+  // 3) Pre-reveal (revealedCall=false) with suspectedDeputyBehind=true on non-Napoleon ♦2 (depProbW=0.22): MUST feed ♦10!
+  const unrevContract: Contract = { ...revContract, revealedCall: false, call: cardById('♣A') };
+  const gmPreRevS2 = grandmasterChooseCard(
+    3, handDiaFeed, diaLegal, trick2nd, 2, unrevContract, [2, 0, 1, 0, 0], 0, [{}, {}, {}, {}, {}],
+    null, new Set(), [0, 0.20, 0.22, 0, 0.58],
+  );
+  const tacPreRevS2 = chooseCardToPlay({
+    seat: 3, hand: handDiaFeed, legal: diaLegal, trick: trick2nd, trickNo: 2, contract: unrevContract,
+    playedCards: [], discardedKitty: [], voids: [{}, {}, {}, {}, {}], points: [2, 0, 1, 0, 0], allianceKittyPoints: 0, params: defaultStrategy(),
+  });
+  assert.equal(gmPreRevS2.id, '♦10', `Pre-reveal Alliance on safe ♦2 (depProb=0.22) must feed ♦10 even if another seat has high depProb (got ${gmPreRevS2.id})`);
+  assert.equal(tacPreRevS2?.id, '♦10', `Pre-reveal tactics Alliance on safe ♦2 must feed ♦10 (got ${tacPreRevS2?.id})`);
+
+  // 4) Trump 10 feeding onto ally's 正J (♠J) or safe ♠2 (with ♠A/♠J accounted): feeds ♠10 instead of losing it to Napoleon!
+  const trumpTenHand = cards(['♠10', '♠4', '♦5', '♦6', '♣5', '♣6', '♥4', '♥7']);
+  const trumpTenLegal = cards(['♠10', '♠4']);
+  const trickAllyTrumpJ: TrickEntry[] = [{ seat: 2, card: cardById('♠J') }, { seat: 3, card: cardById('♠5') }];
+  const gmTrumpFeed = grandmasterChooseCard(4, trumpTenHand, trumpTenLegal, trickAllyTrumpJ, 2, revContract, [2, 0, 1, 0, 0], 0, [{}, {}, {}, {}, {}], null, new Set());
+  assert.equal(gmTrumpFeed.id, '♠10', `Alliance holding [♠10, ♠4] on ally's ♠J (正J) must attach ♠10 (got ${gmTrumpFeed.id})`);
+
+  // 5) Counter-guards:
+  // (a) Void follower (!hasLedSuit) on ally ♦2 breaks Same-2 -> must NOT feed ♥10!
+  const voidBreakHand = cards(['♥10', '♥4', '♣5', '♣6', '♠5', '♠6', '♣7', '♥7']);
+  const gmVoidBreak = grandmasterChooseCard(3, voidBreakHand, voidBreakHand, trick2nd, 2, revContract, [2, 0, 1, 0, 0], 0, [{}, {}, {}, { '♦': true }, {}], null, new Set());
+  assert.notEqual(gmVoidBreak.id, '♥10', `Void follower breaking ally ♦2 must NOT throw ♥10 (got ${gmVoidBreak.id})`);
+
+  // (b) Known void behind in ♦ -> must NOT feed ♦10 onto doomed ♦2!
+  const gmKnownVoidBehind = grandmasterChooseCard(3, handDiaFeed, diaLegal, trick2nd, 2, revContract, [2, 0, 1, 0, 0], 0, [{ '♦': true }, {}, {}, {}, {}], null, new Set());
+  assert.equal(gmKnownVoidBehind.id, '♦4', `When Nap behind is void in ♦ on ♦2, must withhold ♦10 (got ${gmKnownVoidBehind.id})`);
+
+  // (c) All-Take trap avoidance / Nap closeout check: never throw ♦10 when killer ♠A unseen behind on ♠2!
+  const spadeTwoHand = cards(['♠Q', '♠4', '♦5', '♦6', '♣5', '♣6', '♥4', '♥7']);
+  const spadeTwoTrick: TrickEntry[] = [{ seat: 2, card: cardById('♠2') }];
+  const gmSpadeKiller = grandmasterChooseCard(3, spadeTwoHand, cards(['♠Q', '♠4']), spadeTwoTrick, 2, revContract, [2, 0, 1, 0, 0], 0, [{}, {}, {}, {}, {}], null, new Set());
+  assert.equal(gmSpadeKiller.id, '♠4', `When ♠A is unseen behind on ally ♠2, must hold ♠Q and play ♠4 (got ${gmSpadeKiller.id})`);
+});
+
+test('10. Rollout/Tactics/Blunder Alliance Feeding: trump-10 on any ally win, pre-reveal K feed & promoted master preservation, Same-2 Guards 1 & 4', () => {
+  // 1) Alliance non-master trump 10 (♥10 when ♥ is trump!) feeds onto ally's safe ♥A (curWinPow = 5014 < 6000) across GM slow/fast, MCTS, and chooseCardToPlay!
+  const heartTrumpContract: Contract = {
+    nap: 0,
+    deputy: 1,
+    solo: false,
+    suit: '♥',
+    num: 14,
+    call: cardById('♠A'),
+    revealedCall: true,
+  };
+  const heartTenHand = cards(['♥10', '♥4', '♦5', '♦6', '♣5', '♣6', '♠5', '♠6']);
+  const heartTenLegal = cards(['♥10', '♥4']);
+  const heartAceTrick: TrickEntry[] = [{ seat: 2, card: cardById('♥A') }, { seat: 3, card: cardById('♥5') }];
+  const gmHeartTen = grandmasterChooseCard(4, heartTenHand, heartTenLegal, heartAceTrick, 2, heartTrumpContract, [2, 0, 1, 0, 0], 0, [{}, {}, {}, {}, {}], null, new Set());
+  const frHeartTen = grandmasterChooseCard(4, heartTenHand, heartTenLegal, heartAceTrick, 2, heartTrumpContract, [2, 0, 1, 0, 0], 0, [{}, {}, {}, {}, {}], null, new Set(), undefined, true);
+  const tacHeartTen = chooseCardToPlay({
+    seat: 4, hand: heartTenHand, legal: heartTenLegal, trick: heartAceTrick, trickNo: 2, contract: heartTrumpContract,
+    playedCards: [], discardedKitty: [], voids: [{}, {}, {}, {}, {}], points: [2, 0, 1, 0, 0], allianceKittyPoints: 0, params: defaultStrategy(),
+  });
+  const mctsHeartTen = chooseCardWithMCTS({
+    seat: 4, hand: heartTenHand, legal: heartTenLegal, trick: heartAceTrick, trickNo: 2, contract: heartTrumpContract,
+    playedCards: [], discardedKitty: [], voids: [{}, {}, {}, {}, {}], points: [2, 0, 1, 0, 0], allianceKittyPoints: 0,
+    players: Array(5).fill({ handCount: 8 }), params: { ...defaultStrategy(), maxThinkTimeMs: 160 },
+  });
+  assert.equal(gmHeartTen.id, '♥10', `GM must feed non-master trump ♥10 onto ally ♥A (got ${gmHeartTen.id})`);
+  assert.equal(frHeartTen.id, '♥10', `fastRollout must feed non-master trump ♥10 onto ally ♥A (got ${frHeartTen.id})`);
+  assert.equal(tacHeartTen?.id, '♥10', `chooseCardToPlay must feed non-master trump ♥10 onto ally ♥A (got ${tacHeartTen?.id})`);
+  assert.equal(mctsHeartTen?.id, '♥10', `MCTS must feed non-master trump ♥10 onto ally ♥A (got ${mctsHeartTen?.id})`);
+
+  // Counter: when ♥K, ♥Q, ♥J are already seen so ♥10 IS a promoted trump master, MUST preserve ♥10 and play ♥4!
+  const gmHeartTenMaster = grandmasterChooseCard(
+    4, heartTenHand, heartTenLegal, heartAceTrick, 2, heartTrumpContract, [2, 0, 1, 0, 0], 0, [{}, {}, {}, {}, {}],
+    null, new Set(['♥A', '♥K', '♥Q', '♥J']),
+  );
+  assert.equal(gmHeartTenMaster.id, '♥4', `Promoted master trump ♥10 must be preserved (got ${gmHeartTenMaster.id})`);
+
+  // 2) Pre-reveal Alliance follow in chooseColorAllianceFollow / chooseNTAllianceFollow after Napoleon played:
+  //    (a) non-master ♦K (♦A unseen) IS fed onto likely ally win;
+  //    (b) promoted master ♦Q (♦A and ♦K seen!) is PRESERVED and ♦4 is played!
+  const unrevSpade: Contract = {
+    nap: 0,
+    deputy: 1,
+    solo: false,
+    suit: '♠',
+    num: 14,
+    call: cardById('♠A'),
+    revealedCall: false,
+  };
+  const preRevKHand = cards(['♦K', '♦4', '♥4', '♥7', '♠4', '♠6']);
+  const preRevKTrick: TrickEntry[] = [{ seat: 0, card: cardById('♣5') }, { seat: 2, card: cardById('♣A') }];
+  const tacPreRevK = chooseCardToPlay({
+    seat: 3, hand: preRevKHand, legal: cards(['♦K', '♦4']), trick: preRevKTrick, trickNo: 2, contract: unrevSpade,
+    playedCards: [], discardedKitty: [], voids: [{}, {}, {}, { '♣': true }, {}], points: [2, 0, 1, 0, 0], allianceKittyPoints: 0,
+    deputyProbs: [0, 0.55, 0.18, 0, 0.27], params: defaultStrategy(),
+  });
+  assert.equal(tacPreRevK?.id, '♦K', `Pre-reveal Alliance holding non-master [♦K, ♦4] after Nap played on ♣A must feed ♦K (got ${tacPreRevK?.id})`);
+
+  const preRevMasterQHand = cards(['♦Q', '♦4', '♥4', '♥7', '♠4', '♠6']);
+  const preRevMasterQTrick: TrickEntry[] = [{ seat: 0, card: cardById('♣5') }, { seat: 2, card: cardById('♣A') }];
+  const tacPreRevMasterQ = chooseCardToPlay({
+    seat: 3, hand: preRevMasterQHand, legal: cards(['♦Q', '♦4']), trick: preRevMasterQTrick, trickNo: 3, contract: unrevSpade,
+    playedCards: cards(['♦A', '♦K']), discardedKitty: [], voids: [{}, {}, {}, { '♣': true }, {}], points: [2, 0, 1, 0, 0], allianceKittyPoints: 0,
+    deputyProbs: [0, 0.55, 0.18, 0, 0.27], params: defaultStrategy(),
+  });
+  assert.equal(tacPreRevMasterQ?.id, '♦4', `Pre-reveal Alliance holding promoted master ♦Q (♦A/♦K seen) must preserve ♦Q (got ${tacPreRevMasterQ?.id})`);
+
+  // 3) filterDominatedBlunders Same-2 Guard 1 & Guard 4 fixes:
+  //    (a) Guard 1: All confirmed enemies already played ([seat 0 (Nap) = ♠4, seat 1 (Deputy) = ♠5]), seat 2 (ally) = ♠2,
+  //        seat 3 (3rd/4th seat, NO behind void) holds [♠A, ♠10, ♠6] -> MUST strip ♠A overtaking ally's ♠2!
+  const revSpadeContract: Contract = { ...unrevSpade, call: cardById('♣A'), revealedCall: true };
+  const guard1Hand = cards(['♠A', '♠10', '♠6', '♦4', '♦5', '♣4', '♥4', '♥6']);
+  const guard1Legal = cards(['♠A', '♠10', '♠6']);
+  const guard1Trick: TrickEntry[] = [{ seat: 0, card: cardById('♠4') }, { seat: 1, card: cardById('♠5') }, { seat: 2, card: cardById('♠2') }];
+  const guard1Filtered = filterDominatedBlunders({
+    seat: 3, hand: guard1Hand, legal: guard1Legal, trick: guard1Trick, trickNo: 2, contract: revSpadeContract,
+    playedCards: [], discardedKitty: [], voids: [{}, {}, {}, {}, {}], points: [2, 0, 1, 0, 0], allianceKittyPoints: 0,
+  }, guard1Legal);
+  assert.ok(!guard1Filtered.some(c => c.id === '♠A'), `Guard 1 must strip ♠A overtaking ally ♠2 once all enemies played (kept: ${guard1Filtered.map(c => c.id).join(',')})`);
+  assert.ok(guard1Filtered.some(c => c.id === '♠10'), `Guard 1 must retain non-overtaking ♠10 onto ally ♠2`);
+
+  //    (b) Guard 4: 2nd seat on ally's live ♦2 when ♦A is ALREADY seen -> promoted master ♦K does NOT beat ♦2 and MUST be stripped (keeping ♦4)!
+  const guard4Hand = cards(['♦K', '♦4', '♣5', '♣6', '♥4', '♥7', '♠4', '♠6']);
+  const guard4Legal = cards(['♦K', '♦4']);
+  const guard4Filtered = filterDominatedBlunders({
+    seat: 3, hand: guard4Hand, legal: guard4Legal, trick: [{ seat: 2, card: cardById('♦2') }], trickNo: 3, contract: revSpadeContract,
+    playedCards: cards(['♦A']), discardedKitty: [], voids: [{}, {}, {}, {}, {}], points: [2, 0, 1, 0, 0], allianceKittyPoints: 0,
+  }, guard4Legal);
+  assert.deepEqual(guard4Filtered.map(c => c.id), ['♦4'], `Guard 4 must protect promoted master ♦K on ally ♦2 (got: ${guard4Filtered.map(c => c.id).join(',')})`);
+});
+
+
+
 
 
 
