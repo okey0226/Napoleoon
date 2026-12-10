@@ -18,6 +18,7 @@ import {
   type BidSuit,
   type Card,
   type Contract,
+  type Rank,
   type Suit,
   type TrickEntry,
 } from './constants.ts';
@@ -46,6 +47,52 @@ function isRoleCard(c: Card, contract: { suit?: string } | null | undefined): bo
   if (c.id === '♠A' || c.id === '♥Q') return true;
   if (!contract || !contract.suit || contract.suit === 'NT') return false;
   return c.rank === 'J' && (c.suit === contract.suit || isSameColorSuit(c.suit, contract.suit));
+}
+
+/**
+ * 全取り（20点取り切り負け）回避時に切るカードを選ぶ。
+ * 絵札（10〜A）を味方に付けて勝ちに行く選択肢と、ローカード（2〜4）で負けて全取りを狙う（回避する）
+ * 選択肢の両方を手札に残すため、非役札・非切札のミドルカード（7→6→8→5→9→4→3→2）を優先して切る。
+ */
+export function chooseAllTakeMiddleCard(
+  pool: Card[],
+  contract: { suit?: string } | null | undefined,
+  trickNo: number,
+  avoidSameTwoSpot = true,
+): Card | null {
+  if (!pool || pool.length === 0) return null;
+  if (pool.length === 1) return pool[0];
+
+  let best = pool[0];
+  let bestScore = Infinity;
+  for (let i = 0; i < pool.length; i++) {
+    const c = pool[i];
+    const role = isRoleCard(c, contract);
+    const trump = isTrump(contract, c);
+    const face = isFace(c);
+    const rIdx = RANK_IDX[c.rank] ?? 0; // '2'=0 .. '9'=7, '10'=8 .. 'A'=12
+
+    let sc = 0;
+    if (role) sc += 2000;
+    if (trump) sc += 400;
+    if (face) {
+      // 絵札しか残っていない場合はAを温存し、10→J→Q→Kの順に切る
+      sc += 800 + (c.rank === 'A' ? 250 : rIdx);
+    } else {
+      // スポット札（2〜9）は 7(rIdx=5) > 6(4) > 8(6) > 5(3) > 9(7) > 4(2) > 3(1) > 2(0) の優先度でミドルを切る
+      if (avoidSameTwoSpot && trickNo > 0 && c.rank === '2') {
+        sc += 120;
+      }
+      const distFromMid = Math.abs(rIdx - 5.0) + (rIdx >= 6 ? 0.05 : 0);
+      sc += distFromMid * 10;
+    }
+
+    if (sc < bestScore) {
+      bestScore = sc;
+      best = c;
+    }
+  }
+  return best;
 }
 
 function powerWithSameTwoMode(
@@ -832,10 +879,30 @@ export function evaluateColorTrumpVsSideTwo(params: {
       continue;
     }
 
+    const sameAceSeen = !holdsSameAce && !!seenIds?.has(`${s}A`);
+    const sameAceUnseen = !holdsSameAce && !sameAceSeen;
+    const holdsSameMaster = holdsSameAce || (holdsSameKing && sameAceSeen);
+
+    // Pattern 4b: Trap-Hold vs Lead for K+2 (when A is unseen and we hold >=2 cards in suit, trueR >= 10):
+    // Leading `2` exposes Same-2 so enemy `A` ducks (0pt), whereas holding `2` traps `A` and promotes `K` to master!
+    if (!params.isDeputy && mySuitLen >= 2 && holdsSameKing && sameAceUnseen && trueR >= 10) {
+      out[s] = {
+        suit: s,
+        pattern: 'TRAP_HOLD_OVER_LEAD',
+        trueRemainingInSuit: trueR,
+        allFollowProb,
+        killerThreat,
+        sideTwoLeadAdj: -18,
+        sameSuitAceTrick0Adj: 0,
+        trumpLeadAdj: 8,
+      };
+      continue;
+    }
+
     // Pattern 5: Napoleon Golden Window (Trick 1..3, pre-Round-2 discard cliff, trueR >= 11, zero killer, zero void)
     if (trickNo >= 1 && trickNo <= 3 && trumpsPlayed <= 5 && trueR >= 11) {
-      if (holdsSameAce) {
-        // GOLDEN A+2 SEQUENCE: fire `2` NOW (90.6%+ follow) -> pull trumps -> cash `A` later!
+      if (holdsSameMaster) {
+        // GOLDEN A+2 SEQUENCE: fire `2` NOW (90.6%+ follow) -> pull trumps -> cash `A` (or promoted `K`) later!
         out[s] = {
           suit: s,
           pattern: 'GOLDEN_WINDOW_A_PLUS_2',
@@ -880,9 +947,9 @@ export function evaluateColorTrumpVsSideTwo(params: {
       }
     }
 
-    // Pattern 6: Trap-Hold vs Lead (Napoleon only: `mySuitLen` is 2-3 low cards + `2`, NO Ace/King, `trueR` is 10-11):
+    // Pattern 6: Trap-Hold vs Lead (Napoleon only: `mySuitLen` is 2-3 cards + `2`, NO suit master, `trueR` is 10-11):
     // Leading `2` exposes Same-2 so enemies dodge with low cards (0-1pt), whereas holding `2` to ambush enemy A/K yields 2-4pts!
-    if (!params.isDeputy && mySuitLen >= 2 && !holdsSameAce && !holdsSameKing && trueR >= 10) {
+    if (!params.isDeputy && mySuitLen >= 2 && !holdsSameMaster && trueR >= 10) {
       out[s] = {
         suit: s,
         pattern: 'TRAP_HOLD_OVER_LEAD',
@@ -1190,6 +1257,96 @@ export function computeNearCriticalTrailingFaces(params: {
     allyPts,
     allyMargin,
     trailingRiskFaces,
+  };
+}
+
+export type ContractPlayTier = 'STANDARD' | 'SWEEP_18' | 'SWEEP_19' | 'ALL_OUT_20';
+
+export interface ContractPlayTierInfo {
+  tier: ContractPlayTier;
+  allyPts: number;
+  remainingFaceSlack: number;
+  /** True for 18, 19, 20 declarations */
+  isHighSweepContract: boolean;
+  /** True on Napoleon side when 0 face slack remains: 20, 19(1捨て), 18(2捨て), or after enemy took remaining slack */
+  isZeroSlackSweep: boolean;
+  /** True on Napoleon side for 18/19/20 when intentional CONCEDE_LOSERS / 0pt ducking must be suppressed */
+  disableIntentionalConcede: boolean;
+}
+
+/**
+ * Separates contract play behavior cleanly across tiers:
+ *  - <= 17 (STANDARD): normal tempo control (NT CONCEDE_LOSERS + 20pt bust avoidance)
+ *  - 18 (SWEEP_18, esp. 2-face kitty): 0-slack or 1-2 slack sweep; never intentionally give away enemy tempo
+ *  - 19 (SWEEP_19, esp. 1-face kitty): 0-slack or 1-slack sweep; never intentionally lose when 1 kitty face dropped
+ *  - 20 (ALL_OUT_20): all-out 20-point sweep; zero concessions allowed
+ */
+export function evaluateContractPlayTier(params: {
+  contract?: Contract | null;
+  seat?: number;
+  hand?: Card[];
+  points?: number[];
+  allianceKittyPoints?: number;
+  allyPts?: number;
+  onNapSide?: boolean;
+}): ContractPlayTierInfo {
+  const { contract, seat = -1, hand, points, allianceKittyPoints = 0 } = params;
+  if (!contract) {
+    return {
+      tier: 'STANDARD',
+      allyPts: allianceKittyPoints,
+      remainingFaceSlack: 20,
+      isHighSweepContract: false,
+      isZeroSlackSweep: false,
+      disableIntentionalConcede: false,
+    };
+  }
+
+  let onNapSide = params.onNapSide;
+  if (onNapSide === undefined) {
+    const nap = contract.nap;
+    const isSelfDep = !contract.solo && seat >= 0 && seat !== nap && (
+      (contract.revealedCall && seat === contract.deputy) ||
+      (contract.deputy >= 0 && seat === contract.deputy) ||
+      (!!contract.call && !!hand && hand.some(h => h.id === contract.call!.id))
+    );
+    onNapSide = seat === nap || isSelfDep;
+  }
+
+  let allyPts = params.allyPts;
+  if (allyPts === undefined) {
+    allyPts = allianceKittyPoints;
+    if (Array.isArray(points) && points.length === 5) {
+      const nap = contract.nap;
+      const dep = !contract.solo
+        ? (contract.deputy >= 0 ? contract.deputy : (seat >= 0 && seat !== nap && onNapSide ? seat : -1))
+        : -1;
+      for (let i = 0; i < 5; i++) {
+        if (i === nap) continue;
+        if (dep >= 0 && i === dep) continue;
+        allyPts += points[i] || 0;
+      }
+    }
+  }
+
+  const tier: ContractPlayTier =
+    contract.num >= 20 ? 'ALL_OUT_20' :
+    contract.num === 19 ? 'SWEEP_19' :
+    contract.num === 18 ? 'SWEEP_18' :
+    'STANDARD';
+
+  const remainingFaceSlack = Math.max(0, 20 - contract.num - allyPts);
+  const isHighSweepContract = contract.num >= 18;
+  const isZeroSlackSweep = !!onNapSide && (contract.num >= 20 || (isHighSweepContract && remainingFaceSlack === 0));
+  const disableIntentionalConcede = !!onNapSide && isHighSweepContract && (contract.num >= 20 || remainingFaceSlack <= 1 || allyPts >= 1 || contract.num === 18);
+
+  return {
+    tier,
+    allyPts,
+    remainingFaceSlack,
+    isHighSweepContract,
+    isZeroSlackSweep,
+    disableIntentionalConcede,
   };
 }
 
@@ -2157,3 +2314,302 @@ export function dealAuctionConditionedFourHands(
 
   return hands;
 }
+
+// ==========================================
+// 9. Alliance Endgame Stopper-Suit Assignment & Excess-Card Preservation
+// ==========================================
+
+export interface SuitGuardInfo {
+  suit: Suit;
+  length: number;
+  isGuardSuit: boolean;
+  isPrimaryGuard: boolean;
+  minKeepCount: number;
+  idealKeepCount: number;
+  bestStopperRank: Rank | null;
+  bestStopperHigherUnseen: number;
+  guardPriority: number;
+}
+
+export interface AllianceEndgameGuardPlan {
+  isActive: boolean;
+  hasAnyGuardSuit: boolean;
+  bySuit: Record<Suit, SuitGuardInfo>;
+  getShedPenalty: (
+    c: Card,
+    opts?: { isLead?: boolean; trickLedSuit?: Suit | null; isOffSuitDiscard?: boolean },
+  ) => number;
+}
+
+const EMPTY_SUIT_GUARD_INFO = (suit: Suit): SuitGuardInfo => ({
+  suit,
+  length: 0,
+  isGuardSuit: false,
+  isPrimaryGuard: false,
+  minKeepCount: 0,
+  idealKeepCount: 0,
+  bestStopperRank: null,
+  bestStopperHigherUnseen: 0,
+  guardPriority: 0,
+});
+
+const INACTIVE_GUARD_PLAN: AllianceEndgameGuardPlan = {
+  isActive: false,
+  hasAnyGuardSuit: false,
+  bySuit: {
+    '♣': EMPTY_SUIT_GUARD_INFO('♣'),
+    '♦': EMPTY_SUIT_GUARD_INFO('♦'),
+    '♥': EMPTY_SUIT_GUARD_INFO('♥'),
+    '♠': EMPTY_SUIT_GUARD_INFO('♠'),
+  },
+  getShedPenalty: () => 0,
+};
+
+/**
+ * Alliance Endgame High-Card Assignment ("担当スート") & Excess-Card Preservation:
+ * - Assigns which side suit(s) an Alliance player should guard into the endgame (e.g. keeping ♣4 alongside ♣K
+ *   so Napoleon running ♣A -> ♣Q cannot drop ♣K singleton and promote ♣Q).
+ * - Scores excess/losing cards so genuinely dead cards are shed first instead of stripping guards or
+ *   donating high-promotion potential faces (higherUnseen <= 2) on enemy-winning / passive plays.
+ * - Intended ONLY for non-feeding / losing / passive-lead choices so ally-winning face feeds remain unchanged.
+ */
+export function analyzeAllianceEndgameGuardPlan(params: {
+  seat: number;
+  hand: Card[];
+  contract: Contract | null | undefined;
+  trickNo: number;
+  voids?: Array<Record<string, boolean>>;
+  seenIds?: Set<string>;
+  trick?: TrickEntry[];
+}): AllianceEndgameGuardPlan {
+  const { seat, hand, contract, trickNo, voids, seenIds, trick } = params;
+  if (!contract || !hand || hand.length < 2) return INACTIVE_GUARD_PLAN;
+  if (seat === contract.nap) return INACTIVE_GUARD_PLAN;
+
+  const isDeputySide =
+    !contract.solo &&
+    ((contract.revealedCall && seat === contract.deputy) ||
+      (contract.deputy >= 0 && seat === contract.deputy) ||
+      (!!contract.call && hand.some(h => h.id === contract.call!.id)));
+  if (isDeputySide) return INACTIVE_GUARD_PLAN;
+
+  const isNT = contract.suit === 'NT';
+  const trump = isNT ? null : (contract.suit as Suit);
+  const sameColor = trump ? sameColorSuitOf(trump) : null;
+
+  const myMask = [0, 0, 0, 0];
+  const suitLen = [0, 0, 0, 0];
+  const nonRoleLen = [0, 0, 0, 0];
+  const nonRoleMask = [0, 0, 0, 0];
+  const seenOutMask = [0, 0, 0, 0];
+
+  const suitIndex = (s: Suit): number => (s === '♣' ? 0 : s === '♦' ? 1 : s === '♥' ? 2 : 3);
+  const mightyOut = !!seenIds?.has('♠A') || hand.some(h => h.id === '♠A') || !!trick?.some(t => t.card.id === '♠A');
+
+  for (let i = 0; i < hand.length; i++) {
+    const h = hand[i];
+    const si = suitIndex(h.suit);
+    const ri = RANK_IDX[h.rank] ?? 0;
+    suitLen[si]++;
+    myMask[si] |= 1 << ri;
+    const isRoleH =
+      h.id === '♠A' ||
+      (h.id === '♥Q' && !mightyOut) ||
+      (!isNT && h.rank === 'J' && (h.suit === trump || h.suit === sameColor));
+    if (!isRoleH) {
+      nonRoleLen[si]++;
+      nonRoleMask[si] |= 1 << ri;
+    }
+  }
+
+  for (let si = 0; si < 4; si++) {
+    const s = SUITS[si];
+    const ids = SUIT_RANK_IDS[s];
+    for (let r = 0; r < 13; r++) {
+      if ((myMask[si] & (1 << r)) !== 0) continue;
+      if (seenIds?.has(ids[r])) seenOutMask[si] |= 1 << r;
+    }
+  }
+  if (trick) {
+    for (let i = 0; i < trick.length; i++) {
+      const tc = trick[i].card;
+      const si = suitIndex(tc.suit);
+      const ri = RANK_IDX[tc.rank] ?? 0;
+      if ((myMask[si] & (1 << ri)) === 0) seenOutMask[si] |= 1 << ri;
+    }
+  }
+
+  const countHigherUnseen = (si: number, ri: number): number => {
+    let cnt = 0;
+    const known = myMask[si] | seenOutMask[si];
+    for (let r = ri + 1; r < 13; r++) {
+      if ((known & (1 << r)) === 0) cnt++;
+    }
+    return cnt;
+  };
+
+  const infoArr: SuitGuardInfo[] = [];
+  let primaryIdx = -1;
+  let bestPrio = 0;
+
+  for (let si = 0; si < 4; si++) {
+    const s = SUITS[si];
+    const napVoid = !!voids?.[contract.nap]?.[s];
+    const isTrumpSuit = !isNT && s === trump;
+    const info: SuitGuardInfo = {
+      suit: s,
+      length: suitLen[si],
+      isGuardSuit: false,
+      isPrimaryGuard: false,
+      minKeepCount: 0,
+      idealKeepCount: 0,
+      bestStopperRank: null,
+      bestStopperHigherUnseen: 0,
+      guardPriority: 0,
+    };
+
+    if (!isTrumpSuit && !napVoid && nonRoleLen[si] >= 1) {
+      // Inspect candidate stopper honors from K -> Q -> J -> 10
+      const hasK = (nonRoleMask[si] & (1 << 11)) !== 0;
+      const hasQ = (nonRoleMask[si] & (1 << 10)) !== 0;
+      const hasJ = (nonRoleMask[si] & (1 << 9)) !== 0;
+      const has10 = (nonRoleMask[si] & (1 << 8)) !== 0;
+
+      let chosenRi = -1;
+      let chosenHigher = 0;
+      let prio = 0;
+
+      if (hasK) {
+        const hu = countHigherUnseen(si, 11);
+        if (hu === 1) {
+          chosenRi = 11;
+          chosenHigher = 1;
+          prio = nonRoleLen[si] >= 2 ? 100 : 40;
+          info.minKeepCount = 2;
+          info.idealKeepCount = hasQ && nonRoleLen[si] >= 3 ? 3 : 2;
+        }
+      }
+      if (prio < 48 && hasQ) {
+        const hu = countHigherUnseen(si, 10);
+        if (hu >= 1 && hu <= 2) {
+          const qPrio = hu === 1 ? (nonRoleLen[si] >= 2 ? 90 : 34) : nonRoleLen[si] >= 3 ? 76 : nonRoleLen[si] >= 2 ? 64 : 25;
+          if (qPrio > prio) {
+            chosenRi = 10;
+            chosenHigher = hu;
+            prio = qPrio;
+            info.minKeepCount = 2;
+            info.idealKeepCount = hu === 2 ? 3 : 2;
+          }
+        }
+      }
+      if (prio < 48 && hasJ) {
+        const hu = countHigherUnseen(si, 9);
+        if (hu >= 1 && hu <= 2) {
+          const jPrio = hu === 1 ? (nonRoleLen[si] >= 2 ? 72 : 28) : nonRoleLen[si] >= 2 ? 54 : 18;
+          if (jPrio > prio) {
+            chosenRi = 9;
+            chosenHigher = hu;
+            prio = jPrio;
+            info.minKeepCount = 2;
+            info.idealKeepCount = Math.min(3, 1 + hu);
+          }
+        }
+      }
+      if (prio < 48 && has10) {
+        const hu = countHigherUnseen(si, 8);
+        if (hu >= 1 && hu <= 1 && nonRoleLen[si] >= 2) {
+          chosenRi = 8;
+          chosenHigher = hu;
+          prio = 48;
+          info.minKeepCount = 2;
+          info.idealKeepCount = 2;
+        }
+      }
+
+      if (chosenRi >= 0) {
+        info.bestStopperRank = RANKS[chosenRi];
+        info.bestStopperHigherUnseen = chosenHigher;
+        info.guardPriority = prio;
+        if (prio >= 48 && nonRoleLen[si] >= 2) {
+          info.isGuardSuit = true;
+          if (prio > bestPrio) {
+            bestPrio = prio;
+            primaryIdx = si;
+          }
+        }
+      }
+    }
+    infoArr.push(info);
+  }
+
+  if (primaryIdx >= 0) infoArr[primaryIdx].isPrimaryGuard = true;
+  const bySuit: Record<Suit, SuitGuardInfo> = {
+    '♣': infoArr[0],
+    '♦': infoArr[1],
+    '♥': infoArr[2],
+    '♠': infoArr[3],
+  };
+  const hasAnyGuardSuit = primaryIdx >= 0;
+
+  const getShedPenalty = (
+    c: Card,
+    opts?: { isLead?: boolean; trickLedSuit?: Suit | null; isOffSuitDiscard?: boolean },
+  ): number => {
+    if (c.id === '♠A' || c.id === '♥Q' || isRoleCard(c, contract)) return 0;
+    const isT = !isNT && c.suit === trump;
+    const si = suitIndex(c.suit);
+    const info = infoArr[si];
+    const face = isFace(c);
+    const ri = RANK_IDX[c.rank] ?? 0;
+
+    if (isT) {
+      if (!face) return 0;
+      if (c.rank === 'A') return 0;
+      const huT = countHigherUnseen(si, ri);
+      return huT <= 1 ? 85 : huT === 2 ? 40 : 0;
+    }
+
+    if (!face) {
+      if (!info.isGuardSuit) return 0;
+      const weight = info.isPrimaryGuard ? 1.25 : 1.0;
+      if (info.length <= info.minKeepCount) {
+        return Math.round(175 * weight);
+      }
+      if (info.length <= info.idealKeepCount) {
+        return Math.round(88 * weight);
+      }
+      const isMidOrLateGuard = trickNo >= 4 || hand.length <= 6;
+      return opts?.isLead ? Math.round((isMidOrLateGuard ? 72 : 12) * weight) : 16;
+    }
+
+    // Side-suit face card ('10' | 'J' | 'Q' | 'K' | 'A')
+    const napVoid = !!voids?.[contract.nap]?.[c.suit];
+    if (c.rank === 'A') return napVoid ? 0 : 25;
+
+    const hu = countHigherUnseen(si, ri);
+    let pen = 0;
+    if (hu === 0) {
+      pen = 185;
+    } else if (hu === 1) {
+      pen = (c.rank === 'K' ? 165 : 140) + (info.length >= 2 ? 25 : 0);
+    } else if (hu === 2) {
+      pen = (c.rank === 'Q' ? 85 : 68) + (info.length >= 2 ? 15 : 0);
+    } else if (hu === 3) {
+      pen = info.length >= 3 ? 24 : 12;
+    } else {
+      pen = 0;
+    }
+    if (!napVoid && hu <= 2) pen += 30;
+    if (napVoid && hu >= 1 && !isNT) pen = Math.max(0, pen - 20);
+    if (info.isGuardSuit && hu <= 2) pen += info.isPrimaryGuard ? 30 : 18;
+    return pen;
+  };
+
+  return {
+    isActive: true,
+    hasAnyGuardSuit,
+    bySuit,
+    getShedPenalty,
+  };
+}
+

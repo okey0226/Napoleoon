@@ -14,6 +14,7 @@ import {
   selectGuaranteedOrSafeEndgameMove,
   dealAuctionConditionedFourHands,
   evaluateSameTwoAllyFeed,
+  analyzeAllianceEndgameGuardPlan,
   type EndgameCandidateStats,
 } from './ai-precision.ts';
 import {
@@ -1353,5 +1354,93 @@ test('13. evaluateSameTwoAllyFeed: exact survival check across 2nd-5th seats, vo
   });
   assert.equal(rTrick0.isLiveSameTwoWin, false);
 });
+
+test('analyzeAllianceEndgameGuardPlan designates stopper suits, protects guard depth, ranks higher-promotion faces, and ignores Nap/Deputy', () => {
+  const heartContract: Contract = {
+    nap: 0,
+    deputy: 2,
+    solo: false,
+    suit: '♥',
+    num: 13,
+    call: c('♥J'),
+    revealedCall: true,
+  };
+
+  // 1) Ally holding ♣K, ♣4 (♣A unseen) designates ♣ as primary guard suit with minKeepCount=2
+  const kHand = ['♣K', '♣4', '♦7', '♠5'].map(c);
+  const kPlan = analyzeAllianceEndgameGuardPlan({
+    seat: 1,
+    hand: kHand,
+    contract: heartContract,
+    trickNo: 5,
+    voids: [{}, {}, {}, {}, {}],
+    seenIds: new Set(),
+  });
+  assert.equal(kPlan.isActive, true);
+  assert.equal(kPlan.hasAnyGuardSuit, true);
+  assert.equal(kPlan.bySuit['♣'].isGuardSuit, true);
+  assert.equal(kPlan.bySuit['♣'].isPrimaryGuard, true);
+  assert.equal(kPlan.bySuit['♣'].bestStopperRank, 'K');
+  assert.equal(kPlan.bySuit['♣'].minKeepCount, 2);
+  assert.ok(kPlan.getShedPenalty(c('♣4'), { isOffSuitDiscard: true }) > kPlan.getShedPenalty(c('♦7'), { isOffSuitDiscard: true }));
+  assert.equal(kPlan.getShedPenalty(c('♦7'), { isOffSuitDiscard: true }), 0);
+
+  // 2) Ally holding ♣Q, ♣7, ♣4 (♣A, ♣K unseen) sets idealKeepCount=3 and minKeepCount=2
+  const qHand = ['♣Q', '♣7', '♣4', '♦8', '♠6'].map(c);
+  const qPlan = analyzeAllianceEndgameGuardPlan({
+    seat: 3,
+    hand: qHand,
+    contract: heartContract,
+    trickNo: 4,
+    voids: [{}, {}, {}, {}, {}],
+    seenIds: new Set(),
+  });
+  assert.equal(qPlan.bySuit['♣'].isGuardSuit, true);
+  assert.equal(qPlan.bySuit['♣'].bestStopperRank, 'Q');
+  assert.equal(qPlan.bySuit['♣'].bestStopperHigherUnseen, 2);
+  assert.equal(qPlan.bySuit['♣'].minKeepCount, 2);
+  assert.equal(qPlan.bySuit['♣'].idealKeepCount, 3);
+
+  // 3) Promoted ♦J (♦A, ♦K already seen -> only ♦Q unseen) is protected strongly over hopeless ♥10/♠10
+  const promoHand = ['♦J', '♦5', '♠10', '♠4'].map(c);
+  const promoPlan = analyzeAllianceEndgameGuardPlan({
+    seat: 1,
+    hand: promoHand,
+    contract: { ...heartContract, suit: '♣', call: c('♣J') },
+    trickNo: 6,
+    voids: [{}, {}, {}, {}, {}],
+    seenIds: new Set(['♦A', '♦K']),
+  });
+  assert.equal(promoPlan.bySuit['♦'].isGuardSuit, true);
+  assert.equal(promoPlan.bySuit['♦'].bestStopperRank, 'J');
+  assert.equal(promoPlan.bySuit['♦'].bestStopperHigherUnseen, 1);
+  assert.ok(promoPlan.getShedPenalty(c('♦J')) > promoPlan.getShedPenalty(c('♠10')));
+
+  // 4) Napoleon and Deputy (even unrevealed holding call card) receive isActive=false
+  const napPlan = analyzeAllianceEndgameGuardPlan({
+    seat: 0,
+    hand: kHand,
+    contract: heartContract,
+    trickNo: 5,
+  });
+  assert.equal(napPlan.isActive, false);
+  const unrevealedDepContract: Contract = {
+    nap: 0,
+    deputy: -1,
+    solo: false,
+    suit: '♥',
+    num: 13,
+    call: c('♦A'),
+    revealedCall: false,
+  };
+  const depPlan = analyzeAllianceEndgameGuardPlan({
+    seat: 2,
+    hand: ['♦A', '♣K', '♣4', '♠5'].map(c),
+    contract: unrevealedDepContract,
+    trickNo: 5,
+  });
+  assert.equal(depPlan.isActive, false);
+});
+
 
 

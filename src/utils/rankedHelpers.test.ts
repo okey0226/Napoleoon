@@ -17,11 +17,24 @@ test('formatQueueDuration formats elapsed seconds cleanly as MM:SS', () => {
   assert.equal(formatQueueDuration(-12), '00:00');
 });
 
-test('isValidQuickStamp and findBankaraStamp validate versatile match stamps by id and text', () => {
-  assert.equal(BANKARA_STAMPS.length, 9);
+test('isValidQuickStamp and findBankaraStamp validate the 8 configured stamps cleanly and reject removed/arbitrary labels', () => {
+  assert.equal(BANKARA_STAMPS.length, 8);
   assert.equal(QUICK_STAMPS.length, BANKARA_STAMPS.length);
+  const expectedTexts = [
+    '2周ゥッッー！！',
+    'なら全部やん',
+    '被った！',
+    'お前誰？',
+    'よろめいた！',
+    'かっこいい',
+    '切れてます！',
+    'ラス前フォーメーション',
+  ];
+  assert.deepEqual(BANKARA_STAMPS.map(s => s.text), expectedTexts);
   assert.equal(findBankaraStamp('2周ゥッッー！！')?.id, 'nishuu');
-  assert.equal(isValidQuickStamp('2周ゥッッー！！'), true);
+  assert.equal(findBankaraStamp('ラス前フォーメーション')?.id, 'rasumaefo');
+  assert.equal(isValidQuickStamp('なら全部やん'), true);
+  assert.equal(isValidQuickStamp('よろしく！'), false);
   assert.ok(STAMP_COOLDOWN_MS >= 1000);
   for (const stamp of BANKARA_STAMPS) {
     assert.equal(isValidQuickStamp(stamp.text), true);

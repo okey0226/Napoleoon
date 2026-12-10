@@ -42,6 +42,7 @@ import {
   declareEarlyWin,
   isSoloForced,
   isValidAuctionBid,
+  computeAllLastSummary,
 } from '../game/engine.ts';
 import type { AllLastConfirmState, MatchState } from '../game/engine.ts';
 import {
@@ -1416,8 +1417,9 @@ export function GameTable({
 
   // Helper: Send action to COM engine OR Online WebSocket
   const sendAction = (action: any) => {
-    if (action.type === 'bid' && Date.now() < bidLockUntilMs) {
-      return;
+    if (action.type === 'bid') {
+      if (Date.now() < bidLockUntilMs) return;
+      if (viewState.phase === 'auction' && viewState.auction?.approved?.[mySeat]) return;
     }
     if (mode === 'online' && onlineSession) {
       if (action.type === 'play') {
@@ -1514,6 +1516,16 @@ export function GameTable({
   }, [mode, viewState.canDeclareWin, comState]);
 
   const forceSoloInCall = viewState.soloForced;
+  const auctionAllLastSummary = useMemo(() => {
+    if (viewState.round < 10) return null;
+    if (viewState.allLastConfirm?.summary && viewState.allLastConfirm.summary.mult === viewState.mult) {
+      return viewState.allLastConfirm.summary;
+    }
+    if (viewState.players.length === 5) {
+      return computeAllLastSummary(viewState.players.map(p => p.score), viewState.mult);
+    }
+    return null;
+  }, [viewState.round, viewState.allLastConfirm, viewState.players, viewState.mult]);
   const callCandidateId = `${callSuit}${callRank}`;
   const isCallDiscarded = viewState.discardedKitty.some(c => c.id === callCandidateId);
   const isCallOwn = viewState.myHand.some(c => c.id === callCandidateId);
@@ -1748,20 +1760,28 @@ export function GameTable({
             <ArrowLeft className="w-4 h-4" />
             <span className="hidden xs:inline sm:inline">メニュー</span>
           </button>
-          <div className="text-xs text-[#9cb0a5] flex items-center gap-1.5 sm:gap-2 whitespace-nowrap truncate">
-            <span className="font-mono-num font-bold text-white">
+          <div className="text-xs text-[#9cb0a5] flex items-center gap-1.5 sm:gap-2 min-w-0">
+            <span className="font-mono-num font-bold text-white shrink-0">
               第{viewState.round}局{viewState.playoff ? '（PO）' : viewState.round >= 10 ? '（AL）' : ''}
             </span>
-            <span className="text-[#567164]">·</span>
-            <span>{mode === 'online' ? (onlineSession?.mode === 'ranked' ? 'レート戦' : '友人戦') : 'COM戦'}</span>
             {viewState.mult > 1 && (
               <>
-                <span className="text-[#567164]">·</span>
-                <span className="font-mono-num text-[#f4d78e] font-bold">{viewState.mult}倍</span>
+                <span className="text-[#567164] shrink-0">·</span>
+                <span
+                  data-testid="table-header-mult"
+                  title={viewState.round < 10 ? '絵札なし（オールグリーン）による倍率' : 'オールグリーン再配り倍率'}
+                  className="font-mono-num text-[11px] sm:text-xs text-[#f4d78e] font-extrabold shrink-0 whitespace-nowrap"
+                >
+                  {viewState.round < 10 ? `オールグリーン${viewState.mult}倍` : `${viewState.mult}倍`}
+                </span>
               </>
             )}
-            <span className="hidden sm:inline text-[#567164]">·</span>
-            <span data-testid="table-header-rating" className="hidden sm:inline font-mono-num text-[#e1bc70]">
+            <span className={`text-[#567164] shrink-0 ${viewState.mult > 1 ? 'hidden sm:inline' : ''}`}>·</span>
+            <span className={`truncate min-w-0 ${viewState.mult > 1 ? 'hidden sm:inline' : ''}`}>
+              {mode === 'online' ? (onlineSession?.mode === 'ranked' ? 'レート戦' : '友人戦') : 'COM戦'}
+            </span>
+            <span className="hidden sm:inline text-[#567164] shrink-0">·</span>
+            <span data-testid="table-header-rating" className="hidden sm:inline font-mono-num text-[#e1bc70] shrink-0">
               {mode === 'com' ? `COM RATE ${effectiveComRating}` : `RATE ${profile?.rating ?? 1000}`}
             </span>
           </div>
@@ -2043,7 +2063,7 @@ export function GameTable({
         {/* Contextual Action Panels */}
         {viewState.phase === 'green-prompt' && viewState.activeSeat === mySeat && (
           <div className="absolute z-30 bottom-[14%] left-1/2 -translate-x-1/2 w-[min(400px,92%)] p-4 rounded-xl border border-[#e1bc70]/45 bg-[#091c17] text-center shadow-2xl">
-            <h3 className="text-sm font-bold text-[#f4d78e] mb-1">グリーン</h3>
+            <h3 className="text-sm font-bold text-[#f4d78e] mb-1">オールグリーン</h3>
             <p className="text-xs text-[#cedbd3] mb-3">絵札なし。配り直しますか？</p>
             <div className="flex gap-2 justify-center">
               <button type="button" onClick={() => sendAction({ type: 'green-redraw', accept: true })} className="min-h-[40px] px-4 py-2 rounded-lg bg-[#e1bc70] text-[#0c2019] font-bold text-xs">
@@ -2151,12 +2171,22 @@ export function GameTable({
                         </div>
                         <div className="mt-2">
                           {summary.normal.achievable ? (
-                            <div className="font-mono-num text-2xl sm:text-3xl font-extrabold text-[#f4d78e] leading-none">
-                              {summary.normal.minBid}
-                              <span className="text-xs font-bold text-[#cbd8d1] ml-0.5">枚〜</span>
+                            <div className="flex items-baseline justify-center gap-1 flex-wrap">
+                              <span className="font-mono-num text-2xl sm:text-3xl font-extrabold text-[#f4d78e] leading-none">
+                                {summary.normal.minBid}
+                                <span className="text-xs font-bold text-[#cbd8d1] ml-0.5">枚〜</span>
+                              </span>
+                              {summary.normal.isPlayoff && (
+                                <span className="px-1.5 py-0.5 rounded bg-[#f59e0b]/25 border border-[#f59e0b]/60 text-[#fcd34d] text-[10px] font-extrabold leading-none">
+                                  PO
+                                </span>
+                              )}
                             </div>
                           ) : (
-                            <div className="text-sm font-extrabold text-[#ff9e82]">達成不可</div>
+                            <div>
+                              <div className="text-sm font-extrabold text-[#ff9e82]">達成不可</div>
+                              <div className="text-[10px] text-[#ffb5a1] mt-0.5">20超え</div>
+                            </div>
                           )}
                         </div>
                       </div>
@@ -2170,14 +2200,21 @@ export function GameTable({
                         </div>
                         <div className="mt-2">
                           {summary.teamed.achievable ? (
-                            <div className="font-mono-num text-2xl sm:text-3xl font-extrabold text-[#83e3b4] leading-none">
-                              {summary.teamed.minBid}
-                              <span className="text-xs font-bold text-[#cbd8d1] ml-0.5">枚〜</span>
+                            <div className="flex items-baseline justify-center gap-1 flex-wrap">
+                              <span className="font-mono-num text-2xl sm:text-3xl font-extrabold text-[#83e3b4] leading-none">
+                                {summary.teamed.minBid}
+                                <span className="text-xs font-bold text-[#cbd8d1] ml-0.5">枚〜</span>
+                              </span>
+                              {summary.teamed.isPlayoff && (
+                                <span className="px-1.5 py-0.5 rounded bg-[#f59e0b]/25 border border-[#f59e0b]/60 text-[#fcd34d] text-[10px] font-extrabold leading-none">
+                                  PO
+                                </span>
+                              )}
                             </div>
                           ) : (
                             <div>
-                              <div className="text-sm font-extrabold text-[#ff9e82]">独り立ち</div>
-                              <div className="text-[10px] text-[#ffb5a1] mt-0.5">20超え・組めず</div>
+                              <div className="text-sm font-extrabold text-[#ff9e82]">4位と組めず</div>
+                              <div className="text-[10px] text-[#ffb5a1] mt-0.5">20超え</div>
                             </div>
                           )}
                         </div>
@@ -2192,9 +2229,16 @@ export function GameTable({
                         </div>
                         <div className="mt-2">
                           {summary.reverse.achievable ? (
-                            <div className="font-mono-num text-2xl sm:text-3xl font-extrabold text-[#83bdff] leading-none">
-                              {summary.reverse.minBid}
-                              <span className="text-xs font-bold text-[#cbd8d1] ml-0.5">枚〜</span>
+                            <div className="flex items-baseline justify-center gap-1 flex-wrap">
+                              <span className="font-mono-num text-2xl sm:text-3xl font-extrabold text-[#83bdff] leading-none">
+                                {summary.reverse.minBid}
+                                <span className="text-xs font-bold text-[#cbd8d1] ml-0.5">枚〜</span>
+                              </span>
+                              {summary.reverse.isPlayoff && (
+                                <span className="px-1.5 py-0.5 rounded bg-[#f59e0b]/25 border border-[#f59e0b]/60 text-[#fcd34d] text-[10px] font-extrabold leading-none">
+                                  PO
+                                </span>
+                              )}
                             </div>
                           ) : (
                             <div>
@@ -2205,6 +2249,16 @@ export function GameTable({
                         </div>
                       </div>
                     </div>
+                    {!summary.normal.achievable && !summary.teamed.achievable && summary.soloMin && (
+                      <div className="mt-2 rounded-lg border border-[#ff9e82]/45 bg-[#361611]/85 px-3 py-1.5 text-[11px] text-[#ffd4c7] flex items-center justify-between gap-2">
+                        <span className="font-bold">他家と組む条件が20超えのため強制ひとり立ち</span>
+                        <span className="font-mono-num font-extrabold text-[#ffe39c] shrink-0">
+                          {summary.soloMin.achievable
+                            ? `最低 ${summary.soloMin.minBid}枚〜${summary.soloMin.isPlayoff ? ' (PO)' : ''}`
+                            : '達成不可'}
+                        </span>
+                      </div>
+                    )}
                   </div>
 
                   {/* Appeal eligibility status */}
@@ -2216,7 +2270,7 @@ export function GameTable({
                   ) : (
                     <div className="rounded-xl border border-[#f59e0b]/45 bg-[#2a1d0b]/80 px-3.5 py-2.5 text-xs text-[#fde68a] leading-relaxed">
                       <span className="font-extrabold text-[#fbbf24] mr-1.5">アピール不可</span>
-                      {summary.appealDisabledReason || `通常と組んだらの最低宣言枚数が同じ（${summary.normal.minBid}枚）のためアピール不可`}。全員の確認後、そのまま競りを開始します。
+                      {summary.appealDisabledReason || `通常と組んだらの最低宣言枚数が同じ（${summary.normal.minBid}枚${summary.normal.isPlayoff ? ' PO' : ''}）のためアピール不可`}。全員の確認後、そのまま競りを開始します。
                     </div>
                   )}
 
@@ -2348,6 +2402,7 @@ export function GameTable({
               const isAppealSubBid = bidKind === 'signal';
               const canPlaceBid =
                 isEligible &&
+                !myApproved &&
                 !waitingForcedSeat &&
                 !isBidCoolingDown &&
                 bidKind !== 'invalid';
@@ -2414,6 +2469,58 @@ export function GameTable({
                     </div>
                   )}
 
+                  {/* Live All-Last Conditions Strip during Auction */}
+                  {auctionAllLastSummary && (() => {
+                    const s = auctionAllLastSummary;
+                    const fmtScore = (v: number) => (v > 0 ? `+${v}` : `${v}`);
+                    const bName = viewState.players[s.bottomSeat]?.name || `P${s.bottomSeat + 1}`;
+                    const fName = viewState.players[s.fourthSeat]?.name || `P${s.fourthSeat + 1}`;
+                    const fmtCase = (c: { achievable: boolean; minBid: number; isPlayoff?: boolean }) =>
+                      c.achievable ? `${c.minBid}枚〜${c.isPlayoff ? '(PO)' : ''}` : '不可';
+                    const forcedSoloOnly = !s.normal.achievable && !s.teamed.achievable;
+                    return (
+                      <div
+                        data-testid="auction-all-last-conditions"
+                        aria-label="オーラス宣言条件"
+                        className="mb-2 px-2 py-1.5 rounded-lg border border-[#e1bc70]/35 bg-[#0c261f] text-left"
+                      >
+                        <div className="flex items-center justify-between gap-2 text-[10px] mb-1">
+                          <span className="font-bold text-[#e1bc70]">
+                            オーラス条件（×{s.mult * 2}）
+                          </span>
+                          <span className="font-mono-num text-[#b5c7bd] truncate">
+                            {s.bottomRank ?? 5}位 {bName}({fmtScore(s.bottomScore)}) / {s.fourthRank ?? 4}位 {fName}({fmtScore(s.fourthScore)})
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-3 gap-1 text-[10px] text-center font-mono-num">
+                          <div className="rounded px-1 py-0.5 bg-white/5 border border-white/10">
+                            <span className="text-[#9bb3a7] mr-1">通常</span>
+                            <strong className={s.normal.achievable ? 'text-[#f4d78e]' : 'text-[#ff9e82]'}>
+                              {s.normal.achievable ? fmtCase(s.normal) : '不可'}
+                            </strong>
+                          </div>
+                          <div className="rounded px-1 py-0.5 bg-white/5 border border-white/10">
+                            <span className="text-[#9bb3a7] mr-1">組む</span>
+                            <strong className={s.teamed.achievable ? 'text-[#83e3b4]' : 'text-[#ff9e82]'}>
+                              {fmtCase(s.teamed)}
+                            </strong>
+                          </div>
+                          <div className="rounded px-1 py-0.5 bg-white/5 border border-white/10">
+                            <span className="text-[#9bb3a7] mr-1">逆組</span>
+                            <strong className={s.reverse.achievable ? 'text-[#83bdff]' : 'text-[#ff9e82]'}>
+                              {fmtCase(s.reverse)}
+                            </strong>
+                          </div>
+                        </div>
+                        {forcedSoloOnly && s.soloMin && (
+                          <div className="mt-1 text-[10px] font-bold text-[#ffb5a1] font-mono-num text-center">
+                            ※5位は強制ひとり立ち（{s.soloMin.achievable ? `${s.soloMin.minBid}枚〜${s.soloMin.isPlayoff ? '(PO)' : ''}` : '達成不可'}）
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+
                   {/* Full Round Bidding Timeline */}
                   <div
                     aria-label="この局の立ち履歴"
@@ -2479,14 +2586,21 @@ export function GameTable({
                         </div>
                       )}
 
+                      {myApproved && (
+                        <div className="text-[11px] text-[#f4b393] mb-1.5">
+                          承認中 · 立つ・宣言するには「検討中」に切り替えてください
+                        </div>
+                      )}
+
                       {/* Suit selector */}
                       <div className="flex justify-center gap-1.5 mb-1.5">
                         {(['♣', '♦', '♥', '♠', 'NT'] as BidSuit[]).map(s => (
                           <button
                             key={s}
                             type="button"
+                            disabled={myApproved}
                             onClick={() => setBidSuit(s)}
-                            className={`min-h-[34px] sm:min-h-[38px] min-w-[44px] px-2.5 py-1 rounded-md border text-xs font-bold transition-colors cursor-pointer ${
+                            className={`min-h-[34px] sm:min-h-[38px] min-w-[44px] px-2.5 py-1 rounded-md border text-xs font-bold transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                               bidSuit === s
                                 ? 'border-[#e1bc70] bg-[#e1bc70]/20 text-[#f4d78e]'
                                 : 'border-white/15 bg-[#112e26] text-white'
@@ -2501,24 +2615,30 @@ export function GameTable({
                       <div className="flex items-center justify-center gap-3 mb-2">
                         <button
                           type="button"
+                          disabled={myApproved}
                           onClick={() => setBidNum(n => Math.max(auc.minBid || 13, n - 1))}
-                          className="w-9 h-9 rounded border border-white/15 bg-[#112e26] text-white font-bold text-base cursor-pointer"
+                          className="w-9 h-9 rounded border border-white/15 bg-[#112e26] text-white font-bold text-base cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                         >
                           -
                         </button>
-                        <span className="font-mono-num text-lg sm:text-xl font-bold text-[#f4d78e] w-16">
+                        <span
+                          className={`font-mono-num text-lg sm:text-xl font-bold w-16 ${
+                            myApproved ? 'text-[#f4d78e]/45' : 'text-[#f4d78e]'
+                          }`}
+                        >
                           {bidNum}{bidSuit}
                         </span>
                         <button
                           type="button"
+                          disabled={myApproved}
                           onClick={() => setBidNum(n => Math.min(20, n + 1))}
-                          className="w-9 h-9 rounded border border-white/15 bg-[#112e26] text-white font-bold text-base cursor-pointer"
+                          className="w-9 h-9 rounded border border-white/15 bg-[#112e26] text-white font-bold text-base cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                         >
                           +
                         </button>
                       </div>
 
-                      {isAppealSubBid && (
+                      {!myApproved && isAppealSubBid && (
                         <div className="text-[10px] text-[#83e3b4] mb-1.5">
                           ※現在の立ち（{auc.high.num}{auc.high.suit}）は有効のまま、所持スートをアピールします
                         </div>
@@ -2530,17 +2650,19 @@ export function GameTable({
                           data-testid="auction-bid-submit"
                           disabled={!canPlaceBid}
                           onClick={() => sendAction({ type: 'bid', num: bidNum, suit: bidSuit, solo: false })}
-                          className={`min-h-[40px] sm:min-h-[44px] flex-1 sm:flex-initial px-4 py-2 rounded-lg disabled:opacity-40 font-bold text-xs whitespace-nowrap cursor-pointer ${
-                            isAppealSubBid
+                          className={`min-h-[40px] sm:min-h-[44px] flex-1 sm:flex-initial px-4 py-2 rounded-lg disabled:opacity-40 disabled:cursor-not-allowed font-bold text-xs whitespace-nowrap cursor-pointer ${
+                            !myApproved && isAppealSubBid
                               ? 'bg-[#255946] hover:bg-[#2e6b54] border border-[#83e3b4]/60 text-[#e4fbf0]'
                               : 'bg-[#e1bc70] hover:bg-[#edd08b] text-[#0c2019]'
                           }`}
                         >
-                          {isBidCoolingDown
-                            ? '他家宣言直後（1秒待機）'
-                            : isAppealSubBid
-                              ? `${bidNum}${bidSuit} を宣言（アピール）`
-                              : `${bidNum}${bidSuit} を宣言`}
+                          {myApproved
+                            ? '承認中（検討中で宣言可）'
+                            : isBidCoolingDown
+                              ? '他家宣言直後（1秒待機）'
+                              : isAppealSubBid
+                                ? `${bidNum}${bidSuit} を宣言（アピール）`
+                                : `${bidNum}${bidSuit} を宣言`}
                         </button>
                         <div
                           role="group"
@@ -2956,6 +3078,19 @@ export function GameTable({
                 {viewState.result.bid}{viewState.result.suit}
                 {viewState.result.solo ? '（ひとり立ち）' : ''} · {viewState.result.points}点
                 {viewState.result.allianceKittyPoints ? ` · 捨て札 ${viewState.result.allianceKittyPoints}点` : ''}
+                {(() => {
+                  const roundMult = Number(viewState.result.mult ?? viewState.mult ?? 1);
+                  const isAllLast = viewState.result.round >= 10;
+                  if (roundMult <= 1 && !isAllLast) return null;
+                  const totalMult = roundMult * (isAllLast ? 2 : 1);
+                  return (
+                    <>
+                      {roundMult > 1 ? ` · オールグリーン${roundMult}倍` : ''}
+                      {isAllLast ? ' · オーラス2倍' : ''}
+                      <span className="text-[#f4d78e] font-bold">{`（得点${totalMult}倍）`}</span>
+                    </>
+                  );
+                })()}
               </p>
               {viewState.result.made && !viewState.result.allTakeLoss && (viewState.result.solo ? viewState.result.bid >= 15 : viewState.result.bid >= 16) && (() => {
                 if (viewState.result.solo) {
@@ -3536,7 +3671,7 @@ export function GameTable({
             role="dialog"
             aria-label="スタンプ"
             data-testid="bankara-stamp-menu"
-            className="absolute bottom-full left-1 mb-2 z-40 w-[min(380px,94vw)] p-2.5 rounded-xl border border-[#e1bc70]/50 bg-[#071813]/98 shadow-[0_20px_50px_rgba(0,0,0,0.75)] backdrop-blur-md"
+            className="absolute bottom-full left-1 mb-2 z-40 w-[min(440px,95vw)] p-2.5 rounded-xl border border-[#e1bc70]/50 bg-[#071813]/98 shadow-[0_20px_50px_rgba(0,0,0,0.75)] backdrop-blur-md"
           >
             <div className="grid grid-cols-2 gap-1.5">
               {BANKARA_STAMPS.map((stamp, idx) => {
@@ -3549,18 +3684,18 @@ export function GameTable({
                     disabled={onCooldown}
                     data-testid={`bankara-stamp-option-${stamp.id}`}
                     onClick={() => handleSendStamp(stamp)}
-                    className={`group min-h-[42px] px-2.5 py-1.5 rounded-lg border border-white/12 bg-[#0e2a22] hover:border-[#e1bc70]/70 hover:bg-[#14392e] disabled:opacity-45 text-left flex items-center gap-2 transition-colors cursor-pointer ${
+                    className={`group min-h-[42px] px-2 py-1.5 rounded-lg border border-white/12 bg-[#0e2a22] hover:border-[#e1bc70]/70 hover:bg-[#14392e] disabled:opacity-45 text-left flex items-center gap-1.5 transition-colors cursor-pointer ${
                       spanFull ? 'col-span-2 justify-center' : ''
                     }`}
                   >
                     <span
-                      className="w-7 h-7 rounded border flex items-center justify-center font-display text-[10px] font-extrabold shrink-0 bg-[#2d1212] text-[#ffe5c0]"
+                      className="w-6 h-6 rounded border flex items-center justify-center font-display text-[10px] font-extrabold shrink-0 bg-[#2d1212] text-[#ffe5c0]"
                       style={{ borderColor: `${stamp.accentHex}99` }}
                     >
                       {stamp.seal}
                     </span>
                     <span
-                      className="text-[11px] font-extrabold leading-tight truncate"
+                      className="text-[10.5px] sm:text-[11px] font-extrabold leading-tight whitespace-nowrap"
                       style={{ color: stamp.accentHex }}
                     >
                       {stamp.text}

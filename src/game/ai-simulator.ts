@@ -167,12 +167,16 @@ function finalAuctionRuleLocal(scores: number[], mult = 1) {
   const ranked = scores.map((score, seat) => ({ score, seat })).sort((a, b) => a.score - b.score || a.seat - b.seat);
   const cutoff = ranked[1]?.score ?? 0;
   const gap = Math.max(0, (ranked[1]?.score ?? 0) - (ranked[0]?.score ?? 0));
-  const rawMin = 13 + Math.floor(gap / (6 * Math.max(1, mult)));
+  const m = Math.max(1, mult);
+  const swing = 6 * m;
+  const rawNormal = gap === 0 ? 13 : (12 + Math.ceil(gap / swing));
+  const soloRaw = gap === 0 ? 13 : (12 + Math.ceil(gap / (10 * m)));
+  const effectiveRaw = rawNormal <= 20 ? rawNormal : soloRaw;
   return {
     eligible: ranked.filter(x => x.score <= cutoff).map(x => x.seat),
     bottomSeat: ranked[0]?.seat ?? 0,
     fourthSeat: ranked[1]?.seat ?? 1,
-    minBid: Math.min(20, rawMin),
+    minBid: Math.min(20, effectiveRaw),
   };
 }
 
@@ -798,8 +802,11 @@ function simRound(
   }
   for (let i = 0; i < 5; i++) matchScores[i] += sc[i];
 
-  const finalRule = round >= 10 ? finalAuctionRuleLocal(matchScores, 1) : null;
-  const replayAllLast = !!(finalRule && sc[finalRule.bottomSeat] > 0 && matchScores[finalRule.bottomSeat] === matchScores[finalRule.fourthSeat]);
+  const finalRule = round >= 10 ? finalAuctionRuleLocal(matchScores, mult) : null;
+  const lowestScoreAfter = finalRule ? matchScores[finalRule.bottomSeat] : 0;
+  const isBottomTiedAfter = !!(finalRule && lowestScoreAfter === matchScores[finalRule.fourthSeat]);
+  const bottomTieHasRiser = isBottomTiedAfter && matchScores.some((val, idx) => val === lowestScoreAfter && sc[idx] > 0);
+  const replayAllLast = !!(round >= 10 && isBottomTiedAfter && bottomTieHasRiser);
 
   if (high.player >= 0 && winningBidTacticId) {
     queues.bidTacticExp.push({
@@ -936,6 +943,10 @@ export async function runSelfPlayBatch(adapter: SimulatorStorageAdapter, matchCo
     for (let r = 1; r <= 10; r++) {
       contracts.push(simRound(hands, r, matchScores, seatParams, matchBidHistory, generation, matchId, queues));
     }
+    await new Promise<void>(resolve => {
+      if (typeof setImmediate === 'function') setImmediate(resolve);
+      else setTimeout(resolve, 0);
+    });
 
     let lastResult = contracts[contracts.length - 1];
     let playoffIter = 0;

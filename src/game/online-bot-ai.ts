@@ -2,7 +2,7 @@ import type { Card } from './constants.ts';
 import { chooseCardToPlay, chooseCardWithMCTS, evaluatePlayShard } from './ai-tactics.ts';
 import { mergePlayShardResults, type PlayShardResult } from './ai-superhuman.ts';
 import { normalizeBotStrategy } from './ai-self-learn.ts';
-import { computeTeamMinBid } from './engine.ts';
+import { computeAllLastSummary } from './engine.ts';
 
 export interface OnlineMultiShardOptions {
   shards?: number;
@@ -21,13 +21,9 @@ export function isOnlineSoloForced(
   napSeat: number,
 ): boolean {
   if (round < 10 || !Array.isArray(matchScores) || matchScores.length !== 5) return false;
-  const ranked = matchScores.map((s, i) => ({ s, i })).sort((a, b) => a.s - b.s || a.i - b.i);
-  const bottomSeat = ranked[0]?.i ?? -1;
-  if (napSeat !== bottomSeat) return false;
-  const fourthSeat = ranked[1]?.i ?? -1;
-  if (fourthSeat < 0) return false;
-  const r = computeTeamMinBid(matchScores, mult, bottomSeat, fourthSeat);
-  return r?.soloRequired === true;
+  const summary = computeAllLastSummary(matchScores, mult);
+  if (napSeat !== summary.bottomSeat) return false;
+  return !summary.normal.achievable && !summary.teamed.achievable;
 }
 
 const yieldEventLoop = (): Promise<void> =>

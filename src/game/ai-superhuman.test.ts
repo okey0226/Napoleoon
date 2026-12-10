@@ -28,12 +28,14 @@ import {
 import {
   decidePlayFromTrickAnalysis,
   analyzeNapStrongSuits,
+  analyzeNTMightyPlan,
   evaluateNapoleonPlayStyleLead,
   isCurrentWinnerLocked,
   shouldDeputyRevealCalledCard17Plus,
   getPrunedLegalForMCTS,
   pickWeakestNonCovering,
   evaluateDeputyMightyEscapeOnAllyWin,
+  evaluateDeputyMightyOnNapShadow,
 } from './trick-analysis.ts';
 import {
   evaluateDeputyExpectation,
@@ -41,7 +43,13 @@ import {
   evaluateDeputyCallForBid,
   analyzeHandForBid,
 } from './bid-strategy.ts';
-import { visibleDiscardedKitty, removeRealisticUnseenKittyFromPool, evaluateColorTrumpVsSideTwo } from './ai-precision.ts';
+import {
+  visibleDiscardedKitty,
+  removeRealisticUnseenKittyFromPool,
+  evaluateColorTrumpVsSideTwo,
+  chooseAllTakeMiddleCard,
+  evaluateContractPlayTier,
+} from './ai-precision.ts';
 import { classifySituation } from './situation.ts';
 
 function cards(ids: string[]): Card[] {
@@ -2766,15 +2774,60 @@ test('34. Kitai (Deputy Expectation) optimizes discards, deputy call selection, 
   );
 
   // 4) Play Order optimization (切り順):
-  // 4a) Color Nap calling ♠J unrevealed while holding 裏J (♣J) + ♠9 must NOT crash ♣J into Deputy's ♠J on Trick 0!
-  const avoidCrashHand = cards(['♠A', '♠2', '♣J', '♠9', '♠6', '♦A', '♦K', '♥7', '♣5', '♣4']);
-  const avoidCrashContract: Contract = {
+  // 4a) Spade contract Trick 0 MUST lead ♠A (Mighty) as a principle;
+  //     Non-Spade contract (♥) calling ♥J unrevealed while holding 裏J (♦J) + ♥9 must NOT crash ♦J into Deputy's ♥J on Trick 0!
+  const spadeTrick0Hand = cards(['♠A', '♠2', '♣J', '♠9', '♠6', '♦A', '♦K', '♥7', '♣5', '♣4']);
+  const spadeTrick0Contract: Contract = {
     nap: 0,
     deputy: -1,
     solo: false,
     suit: '♠',
     num: 15,
     call: cardById('♠J'),
+    revealedCall: false,
+  };
+  const spadeStyle = evaluateNapoleonPlayStyleLead({
+    seat: 0,
+    hand: spadeTrick0Hand,
+    legal: spadeTrick0Hand,
+    trick: [],
+    trickNo: 0,
+    contract: spadeTrick0Contract,
+    playedCards: [],
+    discardedKitty: [],
+  });
+  assert.equal(
+    spadeStyle?.card?.id,
+    '♠A',
+    `Spade contract Trick 0 must lead ♠A (got ${spadeStyle?.card?.id})`,
+  );
+  const gmSpadeTrick0 = grandmasterChooseCard(
+    0,
+    spadeTrick0Hand,
+    spadeTrick0Hand,
+    [],
+    0,
+    spadeTrick0Contract,
+    [0, 0, 0, 0, 0],
+    0,
+    [{}, {}, {}, {}, {}],
+    null,
+    new Set<string>(),
+  );
+  assert.equal(
+    gmSpadeTrick0.id,
+    '♠A',
+    `Grandmaster Spade contract Trick 0 must lead ♠A (got ${gmSpadeTrick0.id})`,
+  );
+
+  const avoidCrashHand = cards(['♥2', '♦J', '♥9', '♥6', '♣A', '♣K', '♦7', '♠5', '♠4', '♣4']);
+  const avoidCrashContract: Contract = {
+    nap: 0,
+    deputy: -1,
+    solo: false,
+    suit: '♥',
+    num: 15,
+    call: cardById('♥J'),
     revealedCall: false,
   };
   const crashStyle = evaluateNapoleonPlayStyleLead({
@@ -2788,8 +2841,8 @@ test('34. Kitai (Deputy Expectation) optimizes discards, deputy call selection, 
     discardedKitty: [],
   });
   assert.ok(
-    crashStyle && crashStyle.style === 'trump_pull_for_deputy_j' && crashStyle.card.id !== '♣J',
-    `When calling ♠J unrevealed and holding ♣J+♠9+♠2, evaluateNapoleonPlayStyleLead must pull with ♠9/♠6 rather than ♣J (got ${crashStyle?.card?.id})`,
+    crashStyle && crashStyle.style === 'trump_pull_for_deputy_j' && crashStyle.card.id !== '♦J',
+    `When calling ♥J unrevealed and holding ♦J+♥9+♥2, evaluateNapoleonPlayStyleLead must pull with ♥9/♥6 rather than ♦J (got ${crashStyle?.card?.id})`,
   );
   const gmAvoidCrash = grandmasterChooseCard(
     0,
@@ -2805,8 +2858,8 @@ test('34. Kitai (Deputy Expectation) optimizes discards, deputy call selection, 
     new Set<string>(),
   );
   assert.ok(
-    gmAvoidCrash.suit === '♠' && gmAvoidCrash.id !== '♣J' && gmAvoidCrash.id !== '♠2',
-    `Grandmaster Color Nap calling ♠J unrevealed must lead ♠ spot/safe-A (not ♣J collision!) on Trick 0 (got ${gmAvoidCrash.id})`,
+    gmAvoidCrash.suit === '♥' && gmAvoidCrash.id !== '♦J' && gmAvoidCrash.id !== '♥2',
+    `Grandmaster Color Nap calling ♥J unrevealed must lead ♥ spot (not ♦J collision!) on Trick 0 (got ${gmAvoidCrash.id})`,
   );
 
   // 4b) K+Q pull for unrevealed Side Ace Deputy on a normal 14NT bid
@@ -3114,7 +3167,8 @@ test('COM Audit Regression: Kitty secrecy, blunder thresholds, 17+ reveal safety
     'On 18♥ Round 2+ of ♦, Deputy holding ♦A+♦5 must pass ♦A when enemy seat 3 behind is known void in ♦ with trumps remaining',
   );
 
-  // 4) Color Napoleon Trick 0 calling ♠J unrevealed with ♠A + ♠9 + ♣J -> chooseCardToPlay picks spot ♠9 (not ♣J or ♠A)
+  // 4) Spade Trick-0 Mighty lead & non-Spade 正J/裏J anti-collision pull:
+  // 4a) Color Napoleon Trick 0 on Spade contract holding ♠A MUST lead ♠A as a principle
   const pullJHand = cards(['♠A', '♠9', '♣J', '♦A', '♦K', '♥7', '♣5', '♣4', '♥3', '♦4']);
   const pullJContract: Contract = {
     nap: 0,
@@ -3139,7 +3193,34 @@ test('COM Audit Regression: Kitty secrecy, blunder thresholds, 17+ reveal safety
     allianceKittyPoints: 0,
     params: { ...defaultStrategy(), enableEndgameSearch: false },
   });
-  assert.equal(pullJPlay?.id, '♠9', `Trick-0 Color Nap calling ♠J holding ♠A+♣J+♠9 must pull with ♠9 so ♠A wins Trick 1 (got ${pullJPlay?.id})`);
+  assert.equal(pullJPlay?.id, '♠A', `Trick-0 Spade Nap holding ♠A must lead ♠A as a principle (got ${pullJPlay?.id})`);
+
+  // 4b) Non-Spade (♥) Trick 0 calling ♥J unrevealed holding ♥9 + ♦J -> chooseCardToPlay picks ♥9 (not ♦J collision!)
+  const heartPullJHand = cards(['♥9', '♦J', '♣A', '♣K', '♠7', '♦5', '♦4', '♣3', '♠4', '♥2']);
+  const heartPullJContract: Contract = {
+    nap: 0,
+    deputy: -1,
+    solo: false,
+    suit: '♥',
+    num: 15,
+    call: cardById('♥J'),
+    revealedCall: false,
+  };
+  const heartPullPlay = chooseCardToPlay({
+    seat: 0,
+    hand: heartPullJHand,
+    legal: heartPullJHand,
+    trick: [],
+    trickNo: 0,
+    contract: heartPullJContract,
+    playedCards: [],
+    discardedKitty: [],
+    voids: [{}, {}, {}, {}, {}],
+    points: [0, 0, 0, 0, 0],
+    allianceKittyPoints: 0,
+    params: { ...defaultStrategy(), enableEndgameSearch: false },
+  });
+  assert.equal(heartPullPlay?.id, '♥9', `Trick-0 ♥ Nap calling ♥J holding ♦J+♥9 must pull with ♥9 rather than ♦J (got ${heartPullPlay?.id})`);
 
   // 5) chooseDeputyCall forwards bidNum (18♠ missing ♥Q while holding ♠A+♠J+♣J picks ♥Q)
   const call18Hand = cards(['♠A', '♠J', '♣J', '♠K', '♠Q', '♠9', '♦A', '♦K', '♣A', '♥K']);
@@ -4153,9 +4234,544 @@ test('10. Rollout/Tactics/Blunder Alliance Feeding: trump-10 on any ally win, pr
   assert.deepEqual(guard4Filtered.map(c => c.id), ['♦4'], `Guard 4 must protect promoted master ♦K on ally ♦2 (got: ${guard4Filtered.map(c => c.id).join(',')})`);
 });
 
+test('11. Grandmaster (slow/fast) & BlunderFilter: NT ♠-led Napoleon ♥Q rescue with ♠A, plus enemy/already-winning/20pt/safe-♠K guards', () => {
+  const ntRevContract: Contract = {
+    nap: 0,
+    deputy: 2,
+    solo: false,
+    suit: 'NT',
+    num: 15,
+    call: cardById('♠A'),
+    revealedCall: true,
+  };
+  const ntUnrevContract: Contract = {
+    ...ntRevContract,
+    revealedCall: false,
+  };
 
+  // 1) NT ♠-led, enemy leads ♠K, Napoleon (seat 0) discards ♥Q (currently losing to ♠K!).
+  //    Deputy (seat 2) holds [♠A, ♠5, ...]. Both revealed & unrevealed, both slow & fastRollout MUST play ♠A!
+  const depHand = cards(['♠A', '♠5', '♥8', '♥4', '♦7', '♦3', '♣9', '♣4']);
+  const depLegal = cards(['♠A', '♠5']);
+  const trickNapShadow: TrickEntry[] = [
+    { seat: 1, card: cardById('♠K') },
+    { seat: 0, card: cardById('♥Q') },
+  ];
+  const seen = new Set(['♦A', '♦K', '♣A', '♣K', '♥A', '♥K']);
 
+  const blunderKept = filterDominatedBlunders({
+    seat: 2, hand: depHand, legal: depLegal, trick: trickNapShadow, trickNo: 2, contract: ntRevContract,
+    playedCards: cards([...seen]), discardedKitty: [], voids: [{}, {}, {}, {}, {}], points: [3, 1, 0, 1, 0], allianceKittyPoints: 0,
+  }, depLegal);
+  assert.ok(blunderKept.some(c => c.id === '♠A'), `filterDominatedBlunders must retain ♠A to rescue Nap's losing ♥Q in NT ♠-led trick`);
 
+  const gmRevSlow = grandmasterChooseCard(2, depHand, depLegal, trickNapShadow, 2, ntRevContract, [3, 1, 0, 1, 0], 0, [{}, {}, {}, {}, {}], null, seen, undefined, false);
+  const gmRevFast = grandmasterChooseCard(2, depHand, depLegal, trickNapShadow, 2, ntRevContract, [3, 1, 0, 1, 0], 0, [{}, {}, {}, {}, {}], null, seen, undefined, true);
+  assert.equal(gmRevSlow.id, '♠A', `GM slow must activate ♠A onto Nap's losing ♥Q in NT ♠-led trick (got ${gmRevSlow.id})`);
+  assert.equal(gmRevFast.id, '♠A', `GM fastRollout must activate ♠A onto Nap's losing ♥Q in NT ♠-led trick (got ${gmRevFast.id})`);
 
+  const gmUnrevSlow = grandmasterChooseCard(2, depHand, depLegal, trickNapShadow, 2, ntUnrevContract, [3, 1, 0, 1, 0], 0, [{}, {}, {}, {}, {}], null, seen, undefined, false);
+  const gmUnrevFast = grandmasterChooseCard(2, depHand, depLegal, trickNapShadow, 2, ntUnrevContract, [3, 1, 0, 1, 0], 0, [{}, {}, {}, {}, {}], null, seen, undefined, true);
+  assert.equal(gmUnrevSlow.id, '♠A', `Unrevealed Deputy GM slow must reveal/activate ♠A on Nap ♥Q (got ${gmUnrevSlow.id})`);
+  assert.equal(gmUnrevFast.id, '♠A', `Unrevealed Deputy GM fast must reveal/activate ♠A on Nap ♥Q (got ${gmUnrevFast.id})`);
+
+  // 2) Enemy (seat 1) played ♥Q on NT ♠-led -> filterDominatedBlunders strips ♠A and GM slow/fast play ♠5!
+  const trickEnemyShadow: TrickEntry[] = [
+    { seat: 3, card: cardById('♠K') },
+    { seat: 1, card: cardById('♥Q') },
+  ];
+  const blunderEnemyShadow = filterDominatedBlunders({
+    seat: 2, hand: depHand, legal: depLegal, trick: trickEnemyShadow, trickNo: 2, contract: ntRevContract,
+    playedCards: cards([...seen]), discardedKitty: [], voids: [{}, {}, {}, {}, {}], points: [3, 1, 0, 1, 0], allianceKittyPoints: 0,
+  }, depLegal);
+  assert.deepEqual(blunderEnemyShadow.map(c => c.id), ['♠5'], 'filterDominatedBlunders must strip ♠A on enemy ♥Q');
+
+  const gmEnemySlow = grandmasterChooseCard(2, depHand, depLegal, trickEnemyShadow, 2, ntRevContract, [3, 1, 0, 1, 0], 0, [{}, {}, {}, {}, {}], null, seen, undefined, false);
+  const gmEnemyFast = grandmasterChooseCard(2, depHand, depLegal, trickEnemyShadow, 2, ntRevContract, [3, 1, 0, 1, 0], 0, [{}, {}, {}, {}, {}], null, seen, undefined, true);
+  assert.equal(gmEnemySlow.id, '♠5', `GM slow must NOT play ♠A onto enemy ♥Q (got ${gmEnemySlow.id})`);
+  assert.equal(gmEnemyFast.id, '♠5', `GM fast must NOT play ♠A onto enemy ♥Q (got ${gmEnemyFast.id})`);
+
+  // 3) Napoleon's ♥Q is ALREADY winning (♥6 led, Nap ♥Q winning) -> Deputy void in ♥ holding [♠A, ♦3] discards ♦3!
+  const trickAlreadyWinning: TrickEntry[] = [
+    { seat: 1, card: cardById('♥6') },
+    { seat: 0, card: cardById('♥Q') },
+  ];
+  const voidHand = cards(['♠A', '♦3', '♣4', '♣2']);
+  const voidLegal = cards(['♦3', '♠A']);
+  const gmAlreadySlow = grandmasterChooseCard(2, voidHand, voidLegal, trickAlreadyWinning, 4, ntRevContract, [3, 1, 0, 1, 0], 0, [{}, {}, { '♥': true }, {}, {}], null, seen, undefined, false);
+  const gmAlreadyFast = grandmasterChooseCard(2, voidHand, voidLegal, trickAlreadyWinning, 4, ntRevContract, [3, 1, 0, 1, 0], 0, [{}, {}, { '♥': true }, {}, {}], null, seen, undefined, true);
+  assert.equal(gmAlreadySlow.id, '♦3', `GM slow must NOT waste ♠A on already-winning Nap ♥Q (got ${gmAlreadySlow.id})`);
+  assert.equal(gmAlreadyFast.id, '♦3', `GM fast must NOT waste ♠A on already-winning Nap ♥Q (got ${gmAlreadyFast.id})`);
+
+  // 4) 20pt all-take risk -> GM slow & fast must refuse ♠A even when Nap ♥Q loses to ♠K in NT!
+  const gmBustSlow = grandmasterChooseCard(2, depHand, depLegal, trickNapShadow, 2, ntRevContract, [16, 0, 1, 0, 0], 0, [{}, {}, {}, {}, {}], null, seen, undefined, false);
+  const gmBustFast = grandmasterChooseCard(2, depHand, depLegal, trickNapShadow, 2, ntRevContract, [16, 0, 1, 0, 0], 0, [{}, {}, {}, {}, {}], null, seen, undefined, true);
+  assert.equal(gmBustSlow.id, '♠5', `GM slow must refuse ♠A under 20pt all-take risk (got ${gmBustSlow.id})`);
+  assert.equal(gmBustFast.id, '♠5', `GM fast must refuse ♠A under 20pt all-take risk (got ${gmBustFast.id})`);
+
+  // 5) Deputy holds [♠A, ♠K, ♠4] on NT ♠10-led + Nap ♥Q -> ♠K safely wins so invincible ♠A is saved!
+  const kingHand = cards(['♠A', '♠K', '♠4', '♥8', '♦7', '♣9']);
+  const kingLegal = cards(['♠A', '♠K', '♠4']);
+  const trickTenShadow: TrickEntry[] = [
+    { seat: 1, card: cardById('♠10') },
+    { seat: 0, card: cardById('♥Q') },
+  ];
+  assert.equal(
+    evaluateDeputyMightyOnNapShadow({
+      seat: 2, hand: kingHand, legal: kingLegal, trick: trickTenShadow, trickNo: 2, contract: ntRevContract,
+      playedCards: cards([...seen]), discardedKitty: [], voids: [{}, {}, {}, {}, {}], points: [3, 1, 0, 1, 0], allianceKittyPoints: 0,
+    }).hasSafeNonMightyWin,
+    true,
+  );
+  const gmKingSlow = grandmasterChooseCard(2, kingHand, kingLegal, trickTenShadow, 2, ntRevContract, [3, 1, 0, 1, 0], 0, [{}, {}, {}, {}, {}], null, seen, undefined, false);
+  const gmKingFast = grandmasterChooseCard(2, kingHand, kingLegal, trickTenShadow, 2, ntRevContract, [3, 1, 0, 1, 0], 0, [{}, {}, {}, {}, {}], null, seen, undefined, true);
+  assert.equal(gmKingSlow.id, '♠K', `GM slow must play safe ♠K and save invincible ♠A when holding both (got ${gmKingSlow.id})`);
+  assert.equal(gmKingFast.id, '♠K', `GM fast must play safe ♠K and save invincible ♠A when holding both (got ${gmKingFast.id})`);
+});
+
+test('12. Grandmaster/BlunderFilter/MCTS: aggressive Deputy->Napoleon feeding & cheapest guaranteed winner (NT/trump master < 裏J < 正J < ♠A)', () => {
+  // ---- A. Aggressive Deputy -> Napoleon Feeding ----
+  const heartRev: Contract = {
+    nap: 0,
+    deputy: 2,
+    solo: false,
+    suit: '♥',
+    num: 15,
+    call: cardById('♠A'),
+    revealedCall: true,
+  };
+  const heartUnrev: Contract = { ...heartRev, revealedCall: false };
+
+  // 1) 2nd-seat void Deputy holding ♠A + disposable ♣J on Nap's master ♠K (♠2 seen) -> feeds ♣J cleanly while protecting ♦J (裏J)!
+  const depVoidOnSpadeK = cards(['♠A', '♣J', '♦J', '♦4', '♣5', '♥5', '♥6', '♣9']);
+  const depVoidLegal = depVoidOnSpadeK.slice();
+  const seenSpadeAK = new Set(['♠2', '♣A', '♥A']);
+  const trickNapSpadeK: TrickEntry[] = [{ seat: 0, card: cardById('♠K') }];
+  const gmFeed2ndSlow = grandmasterChooseCard(2, depVoidOnSpadeK, depVoidLegal, trickNapSpadeK, 2, heartUnrev, [3, 1, 0, 1, 0], 0, [{}, {}, { '♠': true }, {}, {}], null, seenSpadeAK, undefined, false);
+  const gmFeed2ndFast = grandmasterChooseCard(2, depVoidOnSpadeK, depVoidLegal, trickNapSpadeK, 2, heartUnrev, [3, 1, 0, 1, 0], 0, [{}, {}, { '♠': true }, {}, {}], null, seenSpadeAK, undefined, true);
+  assert.equal(gmFeed2ndSlow.id, '♣J', `2nd-seat unrevealed void Deputy must feed disposable ♣J onto Nap's master ♠K (got ${gmFeed2ndSlow.id})`);
+  assert.equal(gmFeed2ndFast.id, '♣J', `2nd-seat fast void Deputy must feed disposable ♣J onto Nap's master ♠K (got ${gmFeed2ndFast.id})`);
+
+  // 2) 3rd-seat Deputy following on Nap's ♦Q (trick.length === 2, ♦A/♦K unseen) holding [♦10, ♦4] -> feeds ♦10!
+  const dep3rdHand = cards(['♦10', '♦4', '♣6', '♣3', '♥5', '♥4', '♠4', '♠3']);
+  const dep3rdLegal = cards(['♦10', '♦4']);
+  const trickNapDiaQ: TrickEntry[] = [{ seat: 4, card: cardById('♦5') }, { seat: 0, card: cardById('♦Q') }];
+  const gmFeed3rdSlow = grandmasterChooseCard(2, dep3rdHand, dep3rdLegal, trickNapDiaQ, 2, heartRev, [3, 1, 0, 1, 0], 0, [{}, {}, {}, {}, {}], null, new Set(), undefined, false);
+  const gmFeed3rdFast = grandmasterChooseCard(2, dep3rdHand, dep3rdLegal, trickNapDiaQ, 2, heartRev, [3, 1, 0, 1, 0], 0, [{}, {}, {}, {}, {}], null, new Set(), undefined, true);
+  assert.equal(gmFeed3rdSlow.id, '♦10', `3rd-seat Deputy must feed ♦10 onto Nap's ♦Q (got ${gmFeed3rdSlow.id})`);
+  assert.equal(gmFeed3rdFast.id, '♦10', `3rd-seat fast Deputy must feed ♦10 onto Nap's ♦Q (got ${gmFeed3rdFast.id})`);
+
+  // 3) 2nd-seat Deputy void in trump ♥ on Nap's trump ♥K -> feeds disposable ♦Q onto Nap's ♥K!
+  const depTrumpVoidHand = cards(['♦Q', '♦3', '♣7', '♣3', '♠4', '♠3']);
+  const trickNapTrumpK: TrickEntry[] = [{ seat: 0, card: cardById('♥K') }];
+  const gmFeedTrumpKSlow = grandmasterChooseCard(2, depTrumpVoidHand, depTrumpVoidHand, trickNapTrumpK, 3, heartRev, [4, 1, 1, 0, 0], 0, [{}, {}, { '♥': true }, {}, {}], null, new Set(), undefined, false);
+  const gmFeedTrumpKFast = grandmasterChooseCard(2, depTrumpVoidHand, depTrumpVoidHand, trickNapTrumpK, 3, heartRev, [4, 1, 1, 0, 0], 0, [{}, {}, { '♥': true }, {}, {}], null, new Set(), undefined, true);
+  assert.equal(gmFeedTrumpKSlow.id, '♦Q', `2nd-seat void Deputy must feed ♦Q onto Nap's ♥K (got ${gmFeedTrumpKSlow.id})`);
+  assert.equal(gmFeedTrumpKFast.id, '♦Q', `2nd-seat fast void Deputy must feed ♦Q onto Nap's ♥K (got ${gmFeedTrumpKFast.id})`);
+
+  // ---- B. Cheapest Guaranteed Winner on Critical Tricks (Napoleon & Deputy) ----
+  const spadeRev: Contract = { ...heartRev, suit: '♠', deputy: 2 };
+  // 1) Color critical defeat: Deputy holds [♠J(正J), ♣J(裏J), ♠7], trump='♠', enemy ♠Q leading (5 ally pts -> 1pt trick critical!)
+  //    Must pick ♣J (裏J guaranteed because ♠J in hand), NOT ♠J (正J) and NOT fragile ♠7!
+  const critJackHand = cards(['♠J', '♣J', '♠7', '♦4', '♣3']);
+  const critJackLegal = cards(['♠J', '♣J', '♠7']);
+  const trickEnemySpadeQ: TrickEntry[] = [{ seat: 1, card: cardById('♠Q') }, { seat: 0, card: cardById('♠8') }];
+  const seenCrit = new Set(['♠2', '♦A', '♦K', '♥A', '♥K', '♣A', '♣K']);
+  const gmCritJackSlow = grandmasterChooseCard(2, critJackHand, critJackLegal, trickEnemySpadeQ, 5, spadeRev, [9, 3, 1, 2, 0], 0, [{}, {}, {}, {}, {}], null, seenCrit, undefined, false);
+  const gmCritJackFast = grandmasterChooseCard(2, critJackHand, critJackLegal, trickEnemySpadeQ, 5, spadeRev, [9, 3, 1, 2, 0], 0, [{}, {}, {}, {}, {}], null, seenCrit, undefined, true);
+  const blunderCritJack = filterDominatedBlunders({
+    seat: 2, hand: critJackHand, legal: critJackLegal, trick: trickEnemySpadeQ, trickNo: 5, contract: spadeRev,
+    playedCards: cards([...seenCrit]), discardedKitty: [], voids: [{}, {}, {}, {}, {}], points: [9, 3, 1, 2, 0], allianceKittyPoints: 0,
+  }, critJackLegal);
+  assert.equal(gmCritJackSlow.id, '♣J', `GM slow must pick ♣J (cheapest guaranteed) over ♠J (got ${gmCritJackSlow.id})`);
+  assert.equal(gmCritJackFast.id, '♣J', `GM fast must pick ♣J (cheapest guaranteed) over ♠J (got ${gmCritJackFast.id})`);
+  assert.deepEqual(blunderCritJack.map(c => c.id), ['♣J'], `BlunderFilter must narrow critical [♠J, ♣J, ♠7] to ♣J (got ${blunderCritJack.map(c => c.id).join(',')})`);
+
+  // 2) Napoleon on critical trick holding [♠J, ♣J, ♠K, ♠4] with ♠A & ♠2 seen -> MUST pick ♠K (guaranteed trump master < 裏J < 正J)!
+  const napCritKHand = cards(['♠J', '♣J', '♠K', '♠4', '♦3']);
+  const napCritKLegal = cards(['♠J', '♣J', '♠K', '♠4']);
+  const seenWithAce = new Set(['♠A', '♠2', '♦A', '♦K', '♥A', '♥K', '♣A', '♣K']);
+  const trickNapCritEnemyQ: TrickEntry[] = [{ seat: 1, card: cardById('♠Q') }];
+  const gmNapKSlow = grandmasterChooseCard(0, napCritKHand, napCritKLegal, trickNapCritEnemyQ, 5, spadeRev, [9, 3, 1, 2, 0], 0, [{}, {}, {}, {}, {}], null, seenWithAce, undefined, false);
+  const gmNapKFast = grandmasterChooseCard(0, napCritKHand, napCritKLegal, trickNapCritEnemyQ, 5, spadeRev, [9, 3, 1, 2, 0], 0, [{}, {}, {}, {}, {}], null, seenWithAce, undefined, true);
+  const blunderNapK = filterDominatedBlunders({
+    seat: 0, hand: napCritKHand, legal: napCritKLegal, trick: trickNapCritEnemyQ, trickNo: 5, contract: spadeRev,
+    playedCards: cards([...seenWithAce]), discardedKitty: [], voids: [{}, {}, {}, {}, {}], points: [9, 3, 1, 2, 0], allianceKittyPoints: 0,
+  }, napCritKLegal);
+  assert.equal(gmNapKSlow.id, '♠K', `GM slow Napoleon must pick guaranteed trump master ♠K over ♣J/♠J (got ${gmNapKSlow.id})`);
+  assert.equal(gmNapKFast.id, '♠K', `GM fast Napoleon must pick guaranteed trump master ♠K over ♣J/♠J (got ${gmNapKFast.id})`);
+  assert.deepEqual(blunderNapK.map(c => c.id), ['♠K'], `BlunderFilter must narrow Napoleon critical [♠J, ♣J, ♠K, ♠4] to ♠K (got ${blunderNapK.map(c => c.id).join(',')})`);
+
+  // 3) NT critical trick (NO ♥Q in trick): Deputy holds [♠A, ♠K, ♠4], ♠2 seen -> BlunderFilter & GM MUST NOT strip ♠K in favor of ♠A!
+  const ntRev: Contract = { ...spadeRev, suit: 'NT' };
+  const ntCritHand = cards(['♠A', '♠K', '♠4', '♦5', '♣3']);
+  const ntCritLegal = cards(['♠A', '♠K', '♠4']);
+  const trickNtEnemyQ: TrickEntry[] = [{ seat: 1, card: cardById('♠Q') }];
+  const gmNtKSlow = grandmasterChooseCard(2, ntCritHand, ntCritLegal, trickNtEnemyQ, 5, ntRev, [9, 3, 1, 2, 0], 0, [{}, {}, {}, {}, {}], null, seenCrit, undefined, false);
+  const gmNtKFast = grandmasterChooseCard(2, ntCritHand, ntCritLegal, trickNtEnemyQ, 5, ntRev, [9, 3, 1, 2, 0], 0, [{}, {}, {}, {}, {}], null, seenCrit, undefined, true);
+  const blunderNtK = filterDominatedBlunders({
+    seat: 2, hand: ntCritHand, legal: ntCritLegal, trick: trickNtEnemyQ, trickNo: 5, contract: ntRev,
+    playedCards: cards([...seenCrit]), discardedKitty: [], voids: [{}, {}, {}, {}, {}], points: [9, 3, 1, 2, 0], allianceKittyPoints: 0,
+  }, ntCritLegal);
+  const mctsNtK = chooseCardWithMCTS({
+    seat: 2, hand: ntCritHand, legal: ntCritLegal, trick: trickNtEnemyQ, trickNo: 5, contract: ntRev,
+    playedCards: cards([...seenCrit]), discardedKitty: [], voids: [{}, {}, {}, {}, {}], points: [9, 3, 1, 2, 0], allianceKittyPoints: 0,
+    players: Array(5).fill({ handCount: 5 }), params: { ...defaultStrategy(), maxThinkTimeMs: 140 },
+  });
+  assert.equal(gmNtKSlow.id, '♠K', `GM slow NT critical must pick safe ♠K over ♠A (got ${gmNtKSlow.id})`);
+  assert.equal(gmNtKFast.id, '♠K', `GM fast NT critical must pick safe ♠K over ♠A (got ${gmNtKFast.id})`);
+  assert.deepEqual(blunderNtK.map(c => c.id), ['♠K'], `BlunderFilter NT critical must keep ♠K and NOT force ♠A (got ${blunderNtK.map(c => c.id).join(',')})`);
+  assert.equal(mctsNtK?.id, '♠K', `MCTS NT critical must pick safe ♠K over ♠A (got ${mctsNtK?.id})`);
+});
+
+test('All-Take avoidance cuts middle spot cards (6/7/8) to preserve both face cards and low cards', () => {
+  const contractAllTake: Contract = {
+    nap: 0,
+    deputy: 2,
+    solo: false,
+    suit: '♠',
+    num: 15,
+    call: cardById('♠J'),
+    revealedCall: true,
+  };
+  const mixedPool = cards(['♣K', '♣10', '♣7', '♣3', '♣2']);
+  const picked = chooseAllTakeMiddleCard(mixedPool, contractAllTake, 6);
+  assert.equal(picked?.id, '♣7', `chooseAllTakeMiddleCard must select ♣7 over ♣K/♣10 and ♣3/♣2 (got ${picked?.id})`);
+
+  const gmLeadAllTake = grandmasterChooseCard(
+    0,
+    mixedPool,
+    mixedPool,
+    [],
+    6,
+    contractAllTake,
+    [17, 0, 0, 0, 0],
+    0,
+    [{}, {}, {}, {}, {}],
+    null,
+    new Set<string>(),
+  );
+  assert.equal(
+    gmLeadAllTake.id,
+    '♣7',
+    `grandmasterChooseCard under avoidAllTake must cut middle card ♣7 to keep both faces (K/10) and low cards (3/2) (got ${gmLeadAllTake.id})`,
+  );
+});
+
+test('Alliance preserves stopper-suit guard (e.g. ♣K + ♣4) on off-suit discards and passive leads while keeping ally face feeding intact', () => {
+  const heartContract: Contract = {
+    nap: 0,
+    deputy: 2,
+    solo: false,
+    suit: '♥',
+    num: 13,
+    call: cardById('♥J'),
+    revealedCall: true,
+  };
+  const ntContract: Contract = {
+    nap: 0,
+    deputy: 2,
+    solo: false,
+    suit: 'NT',
+    num: 13,
+    call: cardById('♠K'),
+    revealedCall: true,
+  };
+  const voidsNone: Partial<Record<Suit, boolean>>[] = [{}, {}, {}, {}, {}];
+
+  // 1) Endgame off-suit discard on enemy-winning trick:
+  // Seat 1 (Alliance) holds ♣K, ♣4 (♣A unseen in Nap's endgame), ♦6 (dead) while Nap wins trick on ♠A.
+  // Must shed ♦6 and NEVER strip ♣4 so ♣K cannot drop singleton under Nap's ♣A -> ♣Q!
+  const discardHand = cards(['♣K', '♣4', '♦6']);
+  const trickEnemyWin: TrickEntry[] = [{ seat: 0, card: cardById('♠A') }];
+  const seenDiscard = new Set<string>(['♠A', '♠K', '♠Q', '♠J', '♠10', '♦A', '♦K', '♦Q']);
+
+  const pickWeak = pickWeakestNonCovering({
+    seat: 1,
+    hand: discardHand,
+    legal: discardHand,
+    contract: heartContract,
+    trick: trickEnemyWin,
+    trickNo: 7,
+    voids: voidsNone,
+    playedCards: cards([...seenDiscard]),
+    discardedKitty: [],
+  });
+  assert.equal(pickWeak?.id, '♦6', `pickWeakestNonCovering must pitch dead ♦6 instead of stripping ♣4 guard (got ${pickWeak?.id})`);
+
+  const gmDiscardSlow = grandmasterChooseCard(1, discardHand, discardHand, trickEnemyWin, 7, heartContract, [8, 3, 2, 1, 0], 0, voidsNone, null, seenDiscard, undefined, false);
+  const gmDiscardFast = grandmasterChooseCard(1, discardHand, discardHand, trickEnemyWin, 7, heartContract, [8, 3, 2, 1, 0], 0, voidsNone, null, seenDiscard, undefined, true);
+  const blunderDiscard = filterDominatedBlunders({
+    seat: 1, hand: discardHand, legal: discardHand, trick: trickEnemyWin, trickNo: 7, contract: heartContract,
+    playedCards: cards([...seenDiscard]), discardedKitty: [], voids: voidsNone, points: [8, 3, 2, 1, 0], allianceKittyPoints: 0,
+  }, discardHand);
+  assert.equal(gmDiscardSlow.id, '♦6', `GM slow discard must pitch ♦6 to protect ♣K+♣4 guard (got ${gmDiscardSlow.id})`);
+  assert.equal(gmDiscardFast.id, '♦6', `GM fast discard must pitch ♦6 to protect ♣K+♣4 guard (got ${gmDiscardFast.id})`);
+  assert.equal(blunderDiscard.some(c => c.id === '♣4'), false, `Blunder filter must protect guard ♣4 when dead ♦6 exists (kept ${blunderDiscard.map(c => c.id).join(',')})`);
+
+  // 2) Passive Alliance lead in Color (trump ♥):
+  // Holding ♣K, ♣8, ♣4, ♣3 (opposite color!) + dead ♦8, ♦4 -> must lead dead ♦4 instead of stripping ♣ guard length!
+  const leadHand = cards(['♣K', '♣8', '♣4', '♣3', '♦8', '♦4']);
+  const gmLeadColorSlow = grandmasterChooseCard(1, leadHand, leadHand, [], 6, heartContract, [6, 3, 2, 1, 1], 0, voidsNone, null, new Set(), undefined, false);
+  const gmLeadColorFast = grandmasterChooseCard(1, leadHand, leadHand, [], 6, heartContract, [6, 3, 2, 1, 1], 0, voidsNone, null, new Set(), undefined, true);
+  assert.equal(gmLeadColorSlow.suit, '♦', `GM slow Color Alliance lead must open dead ♦ rather than stripping ♣K guard suit (got ${gmLeadColorSlow.id})`);
+  assert.equal(gmLeadColorFast.suit, '♦', `GM fast Color Alliance lead must open dead ♦ rather than stripping ♣K guard suit (got ${gmLeadColorFast.id})`);
+
+  const gmLeadNtSlow = grandmasterChooseCard(1, leadHand, leadHand, [], 6, ntContract, [6, 3, 2, 1, 1], 0, voidsNone, null, new Set(), undefined, false);
+  const gmLeadNtFast = grandmasterChooseCard(1, leadHand, leadHand, [], 6, ntContract, [6, 3, 2, 1, 1], 0, voidsNone, null, new Set(), undefined, true);
+  assert.equal(gmLeadNtSlow.suit, '♦', `GM slow NT Alliance lead must open dead ♦ rather than stripping ♣K guard suit (got ${gmLeadNtSlow.id})`);
+  assert.equal(gmLeadNtFast.suit, '♦', `GM fast NT Alliance lead must open dead ♦ rather than stripping ♣K guard suit (got ${gmLeadNtFast.id})`);
+
+  // 3) Forced face discard on enemy-winning trick:
+  // Seat 1 must pitch a face from ♦J (promoted: ♦A, ♦K seen, only ♦Q unseen!) vs ♠10 (♠A, ♠K, ♠Q, ♠J unseen!).
+  // Must sacrifice hopeless ♠10 and keep high-promotion ♦J!
+  const forcedFaceHand = cards(['♦J', '♠10']);
+  const seenPromo = new Set<string>(['♦A', '♦K']);
+  const pickWeakFace = pickWeakestNonCovering({
+    seat: 1,
+    hand: forcedFaceHand,
+    legal: forcedFaceHand,
+    contract: heartContract,
+    trick: trickEnemyWin,
+    trickNo: 8,
+    voids: voidsNone,
+    playedCards: cards([...seenPromo]),
+    discardedKitty: [],
+  });
+  assert.equal(pickWeakFace?.id, '♠10', `pickWeakestNonCovering must sacrifice hopeless ♠10 before high-promotion ♦J (got ${pickWeakFace?.id})`);
+  const gmFaceDiscard = grandmasterChooseCard(1, forcedFaceHand, forcedFaceHand, trickEnemyWin, 8, heartContract, [8, 4, 2, 1, 0], 0, voidsNone, null, seenPromo, undefined, false);
+  assert.equal(gmFaceDiscard.id, '♠10', `GM forced face discard must sacrifice hopeless ♠10 before ♦J (got ${gmFaceDiscard.id})`);
+
+  // 4) Regression check: ally-winning face feeding MUST remain intact!
+  // Seat 3 (confirmed ally) already played ♦A on ♦ lead and Seat 4 is 5th seat.
+  // Seat 4 holds ♦Q, ♦4 (♦K unseen -> ♦Q is NOT a master, even though guardPlan values ♦Q's promotion!).
+  // Must still feed ♦Q onto ally's ♦A!
+  const allyTrick: TrickEntry[] = [
+    { seat: 0, card: cardById('♦7') },
+    { seat: 1, card: cardById('♦5') },
+    { seat: 2, card: cardById('♦3') },
+    { seat: 3, card: cardById('♦A') },
+  ];
+  const feedHand = cards(['♦Q', '♦4', '♣8']);
+  const feedLegal = cards(['♦Q', '♦4']);
+  const gmAllyFeed = grandmasterChooseCard(4, feedHand, feedLegal, allyTrick, 5, heartContract, [6, 3, 2, 2, 0], 0, voidsNone, null, new Set(['♦A', '♦7', '♦5', '♦3']), undefined, false);
+  assert.equal(gmAllyFeed.id, '♦Q', `Ally-winning face feed regression: must still feed ♦Q onto confirmed ally's ♦A (got ${gmAllyFeed.id})`);
+});
+
+test('Sweep Tier Separation: 18(2枚捨て), 19(1枚捨て), 20(全勝) suppress intentional losing while <=17 keeps tempo duck', () => {
+  const mkNt = (num: number): Contract => ({
+    nap: 0,
+    deputy: 2,
+    solo: false,
+    suit: 'NT',
+    num,
+    call: cardById('♥A'),
+    revealedCall: true,
+  });
+
+  const t17 = evaluateContractPlayTier({ contract: mkNt(17), seat: 0, allianceKittyPoints: 0, points: [8, 0, 0, 0, 0] });
+  const t18 = evaluateContractPlayTier({ contract: mkNt(18), seat: 0, allianceKittyPoints: 2, points: [8, 0, 0, 0, 0] });
+  const t19 = evaluateContractPlayTier({ contract: mkNt(19), seat: 0, allianceKittyPoints: 1, points: [8, 0, 0, 0, 0] });
+  const t20 = evaluateContractPlayTier({ contract: mkNt(20), seat: 0, allianceKittyPoints: 0, points: [8, 0, 0, 0, 0] });
+
+  assert.equal(t17.tier, 'STANDARD');
+  assert.equal(t17.isZeroSlackSweep, false);
+  assert.equal(t17.disableIntentionalConcede, false);
+
+  assert.equal(t18.tier, 'SWEEP_18');
+  assert.equal(t18.isZeroSlackSweep, true);
+  assert.equal(t18.disableIntentionalConcede, true);
+
+  assert.equal(t19.tier, 'SWEEP_19');
+  assert.equal(t19.isZeroSlackSweep, true);
+  assert.equal(t19.disableIntentionalConcede, true);
+
+  assert.equal(t20.tier, 'ALL_OUT_20');
+  assert.equal(t20.isZeroSlackSweep, true);
+  assert.equal(t20.disableIntentionalConcede, true);
+
+  // NT Mighty plan: 20NT with side losers must reclaim & runout (never CONCEDE_LOSERS),
+  // while 16NT with 1 ally point still enters CONCEDE_LOSERS cleanly.
+  const mightyHand = cards(['♠A', '♦K', '♦Q', '♦10', '♣8', '♣6']);
+  const plan20 = analyzeNTMightyPlan({
+    hand: mightyHand,
+    contract: mkNt(20),
+    trickNo: 4,
+    playedCards: [],
+    allianceKittyPoints: 0,
+    points: [8, 0, 0, 0, 0],
+  });
+  const plan16 = analyzeNTMightyPlan({
+    hand: mightyHand,
+    contract: mkNt(16),
+    trickNo: 4,
+    playedCards: [],
+    allianceKittyPoints: 1,
+    points: [8, 0, 1, 0, 0],
+  });
+  assert.equal(plan20.phase, 'RECLAIM_AND_RUNOUT');
+  assert.equal(plan16.phase, 'CONCEDE_LOSERS');
+
+  // 19NT (1-face kitty) 5th-seat follow over a 0-point trick: must NOT duck 0-pt trick when zero-slack!
+  const followHand = cards(['♦A', '♦3', '♣7', '♥4']);
+  const followLegal = cards(['♦A', '♦3']);
+  const zeroPtTrick: TrickEntry[] = [
+    { seat: 1, card: cardById('♦5') },
+    { seat: 2, card: cardById('♦6') },
+    { seat: 3, card: cardById('♦8') },
+    { seat: 4, card: cardById('♦9') },
+  ];
+  const voidsNone: Array<Record<string, boolean>> = [{}, {}, {}, {}, {}];
+  const gm19Zero = grandmasterChooseCard(0, followHand, followLegal, zeroPtTrick, 6, mkNt(19), [12, 0, 2, 0, 0], 1, voidsNone, null, new Set(), undefined, false);
+  const gm19ZeroFast = grandmasterChooseCard(0, followHand, followLegal, zeroPtTrick, 6, mkNt(19), [12, 0, 2, 0, 0], 1, voidsNone, null, new Set(), undefined, true);
+  assert.equal(gm19Zero.id, '♦A', `19(1捨て) zero-slack sweep must win 0-pt trick instead of losing tempo (got ${gm19Zero.id})`);
+  assert.equal(gm19ZeroFast.id, '♦A', `19(1捨て) fast rollout must win 0-pt trick instead of losing tempo (got ${gm19ZeroFast.id})`);
+});
+
+test('NT Deputy Suit Inference: distinguishes 13 ROLE_APPEAL vs genuine stands, kept openKitty faces, and safe Mighty ♠A return', () => {
+  // 1) Auction: Nap bid 13♣ (ROLE_APPEAL) -> 16♥ (STEP) -> 18NT (STEP), Deputy holds ♣/♥/♦
+  // Must ignore 13♣ Jack appeal and choose ♥!
+  const multiBid = analyzeNapStrongSuits({
+    seat: 2,
+    hand: cards(['♣7', '♣4', '♥6', '♥5', '♦6', '♦5']),
+    trick: [],
+    trickNo: 1,
+    contract: { nap: 0, deputy: 2, solo: false, suit: 'NT', num: 18, call: cardById('♠A'), revealedCall: true },
+    voids: [{}, {}, {}, {}, {}],
+    playedCards: [
+      { ...cardById('♠3'), seat: 0 },
+      { ...cardById('♠4'), seat: 1 },
+      { ...cardById('♠A'), seat: 2 },
+      { ...cardById('♠5'), seat: 3 },
+      { ...cardById('♠6'), seat: 4 },
+    ] as any[],
+    discardedKitty: [],
+    openKitty: [],
+    allianceKittyPoints: 2,
+    bidHistory: [
+      { seat: 0, num: 13, suit: '♣', round: 1, action: 'bid', intent: 'ROLE_APPEAL' },
+      { seat: 0, num: 16, suit: '♥', round: 1, action: 'bid', intent: 'STEP' },
+      { seat: 0, num: 18, suit: 'NT', round: 1, action: 'bid', intent: 'STEP' },
+    ],
+  });
+  assert.equal(multiBid.strongestSuit, '♥', `Must infer genuine 16♥ stand over 13♣ ROLE_APPEAL (got ${multiBid.strongestSuit})`);
+
+  const depPlay = chooseCardToPlay({
+    seat: 2,
+    hand: cards(['♣7', '♣4', '♥6', '♥5', '♦6', '♦5']),
+    legal: cards(['♣7', '♣4', '♥6', '♥5', '♦6', '♦5']),
+    trick: [],
+    trickNo: 1,
+    contract: { nap: 0, deputy: 2, solo: false, suit: 'NT', num: 18, call: cardById('♠A'), revealedCall: true },
+    playedCards: [
+      { ...cardById('♠3'), seat: 0 },
+      { ...cardById('♠4'), seat: 1 },
+      { ...cardById('♠A'), seat: 2 },
+      { ...cardById('♠5'), seat: 3 },
+      { ...cardById('♠6'), seat: 4 },
+    ] as any[],
+    discardedKitty: [],
+    openKitty: [],
+    allianceKittyPoints: 2,
+    bidHistory: [
+      { seat: 0, num: 13, suit: '♣', round: 1, action: 'bid', intent: 'ROLE_APPEAL' },
+      { seat: 0, num: 16, suit: '♥', round: 1, action: 'bid', intent: 'STEP' },
+      { seat: 0, num: 18, suit: 'NT', round: 1, action: 'bid', intent: 'STEP' },
+    ],
+    voids: [{}, {}, {}, {}, {}],
+    points: [2, 0, 2, 0, 0],
+  });
+  assert.equal(depPlay?.suit, '♥', `NT Deputy tactical return must lead ♥ (got ${depPlay?.id})`);
+
+  // 2) 20NT with openKitty [♦Q, ♣4] and allianceKittyPoints=0 -> Nap 100% kept ♦Q -> return ♦!
+  const open20 = analyzeNapStrongSuits({
+    seat: 3,
+    hand: cards(['♣7', '♣4', '♦8', '♦5', '♥9', '♥6']),
+    trick: [],
+    trickNo: 1,
+    contract: { nap: 0, deputy: 3, solo: false, suit: 'NT', num: 20, call: cardById('♠A'), revealedCall: true },
+    voids: [{}, {}, {}, {}, {}],
+    playedCards: [
+      { ...cardById('♠3'), seat: 0 },
+      { ...cardById('♠4'), seat: 1 },
+      { ...cardById('♠5'), seat: 2 },
+      { ...cardById('♠A'), seat: 3 },
+      { ...cardById('♠6'), seat: 4 },
+    ] as any[],
+    discardedKitty: [],
+    openKitty: cards(['♦Q', '♣4']),
+    allianceKittyPoints: 0,
+    bidHistory: [{ seat: 0, num: 20, suit: 'NT', round: 1, action: 'bid' }],
+  });
+  assert.equal(open20.strongestSuit, '♦', `20NT openKitty [♦Q, ♣4] must deduce Nap kept ♦Q and return ♦ (got ${open20.strongestSuit})`);
+
+  // 3) 15NT where Nap led spot ♥4 on T0 to pull Deputy's ♥A while ♥2 is still lurking and ♠A (Mighty) is unseen -> return safe ♠!
+  const safeMightyReturn = analyzeNapStrongSuits({
+    seat: 1,
+    hand: cards(['♠8', '♠7', '♥9', '♥6', '♣8', '♣4', '♦A', '♦9', '♦5']),
+    trick: [],
+    trickNo: 1,
+    contract: { nap: 4, deputy: 1, solo: false, suit: 'NT', num: 15, call: cardById('♥A'), revealedCall: true },
+    voids: [{}, {}, {}, {}, {}],
+    playedCards: [
+      { ...cardById('♥4'), seat: 4 },
+      { ...cardById('♥10'), seat: 0 },
+      { ...cardById('♥A'), seat: 1 },
+      { ...cardById('♥8'), seat: 2 },
+      { ...cardById('♥5'), seat: 3 },
+    ] as any[],
+    discardedKitty: [],
+    openKitty: cards(['♣3', '♥J']),
+    allianceKittyPoints: 0,
+    bidHistory: [
+      { seat: 2, num: 13, suit: '♦', round: 1, action: 'bid', intent: 'OPEN' },
+      { seat: 4, num: 15, suit: 'NT', round: 1, action: 'bid', intent: 'POWER_JUMP' },
+    ],
+  });
+  assert.equal(safeMightyReturn.strongestSuit, '♠', `Must avoid walking into unseen ♥2 after spot call-pull and safely return into Mighty ♠A (got ${safeMightyReturn.strongestSuit})`);
+});
+
+test('Same-2 conservation, masterTrumpCard (裏J/♣Q) trump hunt, and 15+ powerhouse jump bidding', () => {
+  // 1) Color Nap (♣ trump) holds side void (no ♥) + 3 trumps including promoted master ♣Q (♠J, ♣J, ♣A, ♣K seen, 1 enemy trump left).
+  // Must pull the last enemy trump with master ♣Q instead of preserving or walking into a ruff with ♦10 / ♦2!
+  const trumpMasterHand = cards(['♣Q', '♣6', '♣4', '♦10', '♦2', '♠9']);
+  const trumpMasterSeen = cards(['♠J', '♣J', '♣A', '♣K', '♣10', '♣9', '♣8', '♣5', '♣3', '♣2']);
+  const trumpMasterContract: Contract = {
+    nap: 0,
+    deputy: 2,
+    solo: false,
+    suit: '♣',
+    num: 15,
+    call: cardById('♠A'),
+    revealedCall: true,
+  };
+  const gmSlowLead = grandmasterChooseCard(0, trumpMasterHand, trumpMasterHand, [], 4, trumpMasterContract, [6, 1, 2, 0, 0], 0, [{}, {}, {}, {}, {}], null, new Set(trumpMasterSeen.map(c => c.id)), undefined, false);
+  const gmFastLead = grandmasterChooseCard(0, trumpMasterHand, trumpMasterHand, [], 4, trumpMasterContract, [6, 1, 2, 0, 0], 0, [{}, {}, {}, {}, {}], null, new Set(trumpMasterSeen.map(c => c.id)), undefined, true);
+  assert.equal(gmSlowLead.suit, '♣', `Color Nap with master ♣Q and enemy trump out must pull trump instead of leading side ♦2/♦10 (got ${gmSlowLead.id})`);
+  assert.equal(gmFastLead.suit, '♣', `Fast Color Nap with master ♣Q and enemy trump out must pull trump (got ${gmFastLead.id})`);
+
+  // 2) Early trap-hold for naked '2': non-Deputy holding ♦9, ♦2 without ♦A/♦K on trickNo 2 should hold ♦2 instead of leading it blind
+  const nakedTwoHand = cards(['♦9', '♦2', '♠7', '♠5', '♥8', '♣6', '♣4', '♣3']);
+  const ntC: Contract = { nap: 0, deputy: 4, solo: false, suit: 'NT', num: 14, call: cardById('♠A'), revealedCall: true };
+  const gmTrapSlow = grandmasterChooseCard(1, nakedTwoHand, nakedTwoHand, [], 2, ntC, [4, 0, 0, 0, 0], 0, [{}, {}, {}, {}, {}], null, new Set(), undefined, false);
+  const gmTrapFast = grandmasterChooseCard(1, nakedTwoHand, nakedTwoHand, [], 2, ntC, [4, 0, 0, 0, 0], 0, [{}, {}, {}, {}, {}], null, new Set(), undefined, true);
+  assert.notEqual(gmTrapSlow.id, '♦2', `Early trap-hold must conserve naked ♦2 without ♦A/♦K (got ${gmTrapSlow.id})`);
+  assert.notEqual(gmTrapFast.id, '♦2', `Fast early trap-hold must conserve naked ♦2 without ♦A/♦K (got ${gmTrapFast.id})`);
+
+  // 3) Powerhouse 15+ bidding: Monster ♠ hand with visible openKitty steps/jumps to >=15 instead of stalling at 13-14
+  const monsterHand = cards(['♠J', '♣J', '♠A', '♠K', '♠Q', '♠9', '♠4', '♦A', '♥A', '♣A']);
+  const openKitty = cards(['♠8', '♦5']);
+  const bidParams = { ...defaultStrategy(), bidTimeBudgetMs: 900 };
+  const role = determineRole(monsterHand, bidParams, openKitty);
+  const bidDec = decideNextBid(monsterHand, { num: 12, suit: '', player: -1 }, role, bidParams, [], {
+    mySeat: 0,
+    openKitty,
+    matchScores: [0, 0, 0, 0, 0],
+    round: 1,
+    minBid: 13,
+  });
+  assert.equal(bidDec.type, 'BID');
+  assert.ok((bidDec.num ?? 0) >= 15, `Expected powerhouse hand to declare >= 15 (or properBid >= 16), got ${bidDec.num}${bidDec.suit}`);
+});
 
 

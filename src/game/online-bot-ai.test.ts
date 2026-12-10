@@ -56,6 +56,11 @@ test('normalizeBotStrategy restores degraded persisted weights to full search & 
 });
 
 test('isOnlineSoloForced matches engine isSoloForced parity in All-Last', () => {
+  // Case A (5th+4th) > 20 BUT Case C (5th+1st/2nd/3rd, gap 50 -> min 21? No, gap 40 -> 19) IS achievable -> solo NOT forced!
+  const teamCapableScores = [-120, -80, 50, 75, 75];
+  assert.equal(isOnlineSoloForced(teamCapableScores, 1, 10, 0), false);
+
+  // Both Case A and Case C exceed 20 (gap between 5th and 4th = 50 -> 12+ceil(50/6)=21 > 20) -> solo forced!
   const scores = [-60, -10, 20, 25, 25];
   assert.equal(isOnlineSoloForced(scores, 1, 10, 0), true);
   assert.equal(isOnlineSoloForced(scores, 1, 9, 0), false);
@@ -77,6 +82,10 @@ test('isOnlineSoloForced matches engine isSoloForced parity in All-Last', () => 
     },
   };
   assert.equal(isOnlineSoloForced(scores, 1, 10, 0), isSoloForced(s10));
+
+  const s10TeamOk = { ...s10, matchScores: teamCapableScores };
+  assert.equal(isSoloForced(s10TeamOk), false);
+  assert.equal(isOnlineSoloForced(teamCapableScores, 1, 10, 0), isSoloForced(s10TeamOk));
 });
 
 test('evaluateOnlinePlayMultiShard runs multi-shard search ignoring stale experience cache', async () => {

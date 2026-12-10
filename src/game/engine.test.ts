@@ -140,9 +140,10 @@ test('green redraws increment mult monotonically (1->2->3->4->5->6) up to 5 redr
     st = applyGreenRedraw(st, true, allNonFaceDeck());
     assert.equal(st.mult, expectedMult);
   }
-  // After 5 redraws, cap prevents further redraws
+  // After 5 redraws, cap prevents further redraws and auction notice preserves GL multiplier
   assert.equal(st.greenRedraws, 5);
   assert.equal(st.phase, 'auction');
+  assert.ok(st.notice.includes('オールグリーン') && st.notice.includes('6倍'), `Expected オールグリーン notice, got: ${st.notice}`);
 });
 
 test('auction is simultaneous (out-of-order bids & approvals + resume), play proceeds clockwise, discard points go ONLY to allianceKittyPoints, and deputy stays secret pre-reveal', () => {
@@ -469,47 +470,114 @@ test('bidder who pre-approves their own bid advances immediately once the last r
 
 test('computeAllLastSummary calculates 通常 / 組んだら / 逆組み minimum bids accurately and enforces appeal restriction when 通常 === 組んだら', () => {
   // Different 通常 vs 組んだら: S5=-14, S4=-4, S3=6 (mult=1)
-  // 通常: 13 + floor(10/6) = 14
-  // 組んだら: max(13 + floor(20/6)=16, 13 + floor(10/4)=15) = 16
-  // 逆組み: max(13 + floor(10/6)=14, 13 + floor(20/4)=18, 13 + floor(10/2)=18) = 18
+  // 通常 (Case C): gap=10, 6m=6 -> 12 + ceil(10/6) = 14 (no PO)
+  // 組んだら (Case A): max(14, 12 + ceil(10/4)=15) = 16 (S3-S5=20 -> 12+ceil(20/6)=16)
+  // 逆組み (Case B): max(12+ceil(10/6)=14, 12+ceil(20/4)=17) = 17 (S3-S5=20 divisible by 4 -> Playoff!)
   const diff = computeAllLastSummary([-14, -4, 6, 6, 6], 1);
   assert.equal(diff.bottomSeat, 0);
   assert.equal(diff.fourthSeat, 1);
   assert.equal(diff.thirdSeat, 2);
   assert.equal(diff.normal.minBid, 14);
+  assert.equal(diff.normal.isPlayoff, false);
   assert.equal(diff.teamed.minBid, 16);
-  assert.equal(diff.reverse.minBid, 18);
+  assert.equal(diff.teamed.isPlayoff, false);
+  assert.equal(diff.reverse.minBid, 17);
+  assert.equal(diff.reverse.isPlayoff, true);
   assert.equal(diff.canAppeal, true);
   assert.equal(diff.appealDisabledReason, '');
 
-  // Same 通常 and 組んだら (both 13): S5=-4, S4=-1, S3=0 (mult=1) -> appeal MUST be disallowed
+  // Exact 6-point gap on All-Last: 13 wins makes 5th tie 4th -> MUST display 13 (Playoff), NEVER 14!
+  const tie6 = computeAllLastSummary([-6, 0, 2, 2, 2], 1);
+  assert.equal(tie6.normal.minBid, 13);
+  assert.equal(tie6.normal.isPlayoff, true);
+  assert.equal(tie6.teamed.minBid, 14);
+  assert.equal(tie6.teamed.isPlayoff, false);
+  assert.equal(tie6.canAppeal, true);
+
+  // Same 通常 and 組んだら (both 13, no PO): S5=-4, S4=-1, S3=0 (mult=1) -> appeal MUST be disallowed
   const same13 = computeAllLastSummary([-4, -1, 0, 2, 3], 1);
   assert.equal(same13.normal.minBid, 13);
+  assert.equal(same13.normal.isPlayoff, false);
   assert.equal(same13.teamed.minBid, 13);
-  assert.equal(same13.reverse.minBid, 14);
+  assert.equal(same13.reverse.minBid, 13);
   assert.equal(same13.canAppeal, false);
   assert.ok(same13.appealDisabledReason.includes('13'));
 
-  // Same 通常 and 組んだら (both 14): S5=-10, S4=-4, S3=-4 (tied 3rd/4th) -> appeal MUST be disallowed
+  // Same 通常 and 組んだら (both 13 PO): S5=-6, S4=0, S3=0 -> appeal MUST be disallowed
   const same14 = computeAllLastSummary([-10, -4, -4, 9, 9], 1);
-  assert.equal(same14.normal.minBid, 14);
-  assert.equal(same14.teamed.minBid, 14);
+  assert.equal(same14.normal.minBid, 13);
+  assert.equal(same14.normal.isPlayoff, true);
+  assert.equal(same14.teamed.minBid, 13);
+  assert.equal(same14.teamed.isPlayoff, true);
   assert.equal(same14.canAppeal, false);
 
   // Multiplier scales gaps down: mult=2 on [-14, -4, 6, 6, 6]
-  // 通常: 13 + floor(10/12)=13; 組んだら: max(13+floor(20/12)=14, 13+floor(10/8)=14)=14; 逆組み: max(13, 15, 15)=15
+  // 通常: 12+ceil(10/12)=13; 組んだら: max(12+ceil(20/12)=14, 12+ceil(10/8)=14)=14; 逆組み: max(13, 12+ceil(20/8)=15)=15
   const mult2 = computeAllLastSummary([-14, -4, 6, 6, 6], 2);
   assert.equal(mult2.normal.minBid, 13);
   assert.equal(mult2.teamed.minBid, 14);
   assert.equal(mult2.reverse.minBid, 15);
   assert.equal(mult2.canAppeal, true);
 
-  // Huge gap forces solo on 組んだら (rawMin > 20)
-  const extreme = computeAllLastSummary([-120, -110, 50, 90, 90], 1);
-  assert.equal(extreme.normal.minBid, 14);
-  assert.equal(extreme.teamed.achievable, false);
-  assert.equal(extreme.teamed.soloRequired, true);
-  assert.equal(extreme.reverse.achievable, false);
+  // Huge gap with 4th only (Case C normal IS achievable=14, Case A teamed is NOT achievable) -> solo NOT forced!
+  const extremeTeamedOnly = computeAllLastSummary([-120, -110, 50, 90, 90], 1);
+  assert.equal(extremeTeamedOnly.normal.minBid, 14);
+  assert.equal(extremeTeamedOnly.normal.achievable, true);
+  assert.equal(extremeTeamedOnly.teamed.achievable, false);
+  assert.equal(extremeTeamedOnly.teamed.soloRequired, true);
+  assert.equal(extremeTeamedOnly.reverse.achievable, false);
+
+  // Case D (4th + top player) always remains 13
+  const caseD = computeTeamMinBid([-120, -110, 50, 90, 90], 1, 1, 2);
+  assert.equal(caseD?.achievable, true);
+  assert.equal(caseD?.minBid, 13);
+
+  const stNormalOk = {
+    ...createMatchState(['A', 'B', 'C', 'D', 'E'], [false, true, true, true, true]),
+    round: 10,
+    mult: 1,
+    matchScores: [-120, -110, 50, 90, 90],
+    contract: { nap: 0, suit: '♠' as const, num: 14, call: null, solo: false, deputy: -1, revealedCall: false },
+  };
+  assert.equal(computeAllLastSummary(stNormalOk.matchScores, 1).normal.achievable, true);
+  // Regression check: isSoloForced must be false when Case C (通常) is achievable even if teamed (Case A) > 20
+  assert.equal(enterPrepOrAuction({ ...stNormalOk, contract: null }).auction?.minBid, 14);
+});
+
+test('All-Last Playoff triggers cleanly even when a tied 3rd-place seat has a smaller index than rising 4th/5th seat', () => {
+  const base = createMatchState(['P0', 'P1', 'P2', 'P3', 'P4'], [false, true, true, true, true]);
+  // Seat 2 starts tied at -4 with Seat 3; Seats 2 (-4) vs Seat 1 (-6)? Say Seat 0=+8, Seat 1=+6, Seat 2=-4, Seat 3=-4, Seat 4=+20 -> wait, use Seat 4=-10, Seat 3=-4, Seat 0=-4, Seat 1=+9, Seat 2=+9
+  // Wait: Seat 4 (-10) is 5th (bottomSeat=4), Seat 3 (-4) is 4th, Seat 0 (-4) is 3rd (lower seat index!).
+  // If Seat 4 calls Seat 3 (13 bid): both get +2/+4? With 13 (u=1): Nap(Seat 4) +4 -> -6, Dep(Seat 3) +2 -> -2, Allies (0,1,2) -2 -> Seat 0 becomes -6!
+  // Then lowest score after round is -6 shared by Seat 0 (-6, sc=-2) and Seat 4 (-6, sc=+4)!
+  // Seat 4 rose from -10 to -6 and tied Seat 0 at -6 -> MUST trigger Playoff!
+  const st = {
+    ...base,
+    round: 10,
+    mult: 1,
+    playoff: false,
+    playoffCount: 0,
+    matchScores: [-4, 9, 9, -4, -10],
+    contract: {
+      nap: 4,
+      suit: '♠' as const,
+      num: 13,
+      call: c('♣J'),
+      solo: false,
+      deputy: 3,
+      revealedCall: true,
+    },
+    players: base.players.map((p, idx) => ({
+      ...p,
+      points: idx === 4 ? 13 : idx === 1 ? 7 : 0,
+    })),
+    allianceKittyPoints: 0,
+  };
+  const finished = finishRound(st);
+  assert.equal(finished.phase, 'round-result');
+  assert.equal(finished.playoff, true);
+  assert.equal(finished.matchScores[4], -6);
+  assert.equal(finished.matchScores[0], -6);
 });
 
 test('All-Last pre-auction confirmation gate requires all human seats to confirm before advancing, and skips appeal when 通常 === 組んだら', () => {
@@ -525,7 +593,8 @@ test('All-Last pre-auction confirmation gate requires all human seats to confirm
   assert.deepEqual(st.allLastConfirm?.confirmed, [false, false, true, true, true]);
   assert.equal(st.allLastConfirm?.summary.normal.minBid, 14);
   assert.equal(st.allLastConfirm?.summary.teamed.minBid, 16);
-  assert.equal(st.allLastConfirm?.summary.reverse.minBid, 18);
+  assert.equal(st.allLastConfirm?.summary.reverse.minBid, 17);
+  assert.equal(st.allLastConfirm?.summary.reverse.isPlayoff, true);
   assert.equal(st.allLastConfirm?.summary.canAppeal, true);
 
   // Confirming only Seat 0 must NOT advance yet
@@ -641,11 +710,17 @@ test('13-level appeal sub-bid keeps effective standing high bid unchanged while 
   assert.equal(st.auction?.high.num, 13);
   assert.equal(st.auction?.high.suit, '♠');
 
-  // Seat 2 approves, then at t0 + 1200ms Seat 2 declares 13♣ as an appeal!
+  // Seat 2 approves; attempting to bid while approved is ignored until returning to 検討中
   st = applyAuctionAction(st, 2, { type: 'approve' }, t0 + 500);
   assert.equal(st.auction?.approved[2], true);
 
-  st = applyAuctionAction(st, 2, { type: 'bid', num: 13, suit: '♣' }, t0 + 1200);
+  const blockedWhileApproved = applyAuctionAction(st, 2, { type: 'bid', num: 13, suit: '♣' }, t0 + 1200);
+  assert.equal(blockedWhileApproved, st);
+
+  // Returning to 検討中 unlocks declaring 13♣ as an appeal signal
+  st = applyAuctionAction(st, 2, { type: 'resume-auction' }, t0 + 1250);
+  assert.equal(st.auction?.approved[2], false);
+  st = applyAuctionAction(st, 2, { type: 'bid', num: 13, suit: '♣' }, t0 + 1300);
   // Effective high bid MUST stay Seat 1 13♠!
   assert.equal(st.auction?.high.player, 1);
   assert.equal(st.auction?.high.num, 13);
@@ -666,6 +741,40 @@ test('13-level appeal sub-bid keeps effective standing high bid unchanged while 
   assert.equal(st.contract?.nap, 1);
   assert.equal(st.contract?.num, 13);
   assert.equal(st.contract?.suit, '♠');
+});
+
+test('approved seat cannot stand/raise until switching back to 検討中 (resume-auction)', () => {
+  let st = createMatchState(['P0', 'P1', 'P2', 'P3', 'P4'], [false, false, false, false, false]);
+  if (st.phase === 'green-prompt') st = applyGreenRedraw(st, false);
+
+  const t0 = 300_000;
+  // Seat 0 approves without standing
+  st = applyAuctionAction(st, 0, { type: 'approve' }, t0);
+  assert.equal(st.auction?.approved[0], true);
+
+  // Trying to stand 13♠ while approved is ignored completely
+  const blockedStand = applyAuctionAction(st, 0, { type: 'bid', num: 13, suit: '♠' }, t0 + 1500);
+  assert.equal(blockedStand, st);
+  assert.equal(blockedStand.auction?.high.num, 12);
+
+  // Switch back to 検討中 -> standing 13♠ succeeds
+  st = applyAuctionAction(st, 0, { type: 'resume-auction' }, t0 + 1600);
+  assert.equal(st.auction?.approved[0], false);
+  st = applyAuctionAction(st, 0, { type: 'bid', num: 13, suit: '♠' }, t0 + 1700);
+  assert.equal(st.auction?.high.player, 0);
+  assert.equal(st.auction?.high.num, 13);
+  assert.equal(st.auction?.high.suit, '♠');
+
+  // Seat 0 pre-approves own 13♠ -> trying to raise to 14♠ while approved is ignored until resume-auction
+  st = applyAuctionAction(st, 0, { type: 'approve' }, t0 + 1800);
+  assert.equal(st.auction?.approved[0], true);
+  const blockedRaise = applyAuctionAction(st, 0, { type: 'bid', num: 14, suit: '♠' }, t0 + 3000);
+  assert.equal(blockedRaise, st);
+  assert.equal(blockedRaise.auction?.high.num, 13);
+
+  st = applyAuctionAction(st, 0, { type: 'resume-auction' }, t0 + 3100);
+  st = applyAuctionAction(st, 0, { type: 'bid', num: 14, suit: '♠' }, t0 + 3200);
+  assert.equal(st.auction?.high.num, 14);
 });
 
 test('returnToDiscard and returnToAuction preserve all 52 cards, hide discarded kitty during call, and allow re-bidding', () => {

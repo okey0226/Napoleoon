@@ -9,6 +9,7 @@ import {
 } from 'firebase/auth';
 import {
   getFirestore,
+  initializeFirestore,
   doc,
   getDoc,
   getDocFromServer,
@@ -22,6 +23,7 @@ import {
   limit,
   onSnapshot,
   serverTimestamp,
+  type Firestore,
   type Unsubscribe,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
@@ -61,7 +63,21 @@ export interface FirestoreErrorInfo {
 }
 
 export const firebaseApp = initializeApp(firebaseConfig);
-export const db = getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
+function createFirestoreInstance(): Firestore {
+  if (typeof window !== 'undefined') {
+    try {
+      return initializeFirestore(
+        firebaseApp,
+        { experimentalForceLongPolling: true },
+        firebaseConfig.firestoreDatabaseId,
+      );
+    } catch {
+      return getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
+    }
+  }
+  return getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
+}
+export const db = createFirestoreInstance();
 export const auth = getAuth(firebaseApp);
 
 const googleProvider = new GoogleAuthProvider();
@@ -94,10 +110,29 @@ export function handleFirestoreError(
 }
 
 async function testConnection() {
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
+  if (typeof window !== 'undefined' && typeof navigator !== 'undefined' && navigator.onLine === false) {
+    await new Promise<void>(resolve => {
+      const onOnline = () => {
+        window.removeEventListener('online', onOnline);
+        resolve();
+      };
+      window.addEventListener('online', onOnline, { once: true });
+    });
+  }
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await getDocFromServer(doc(db, 'test', 'connection'));
+      return;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (!msg.includes('the client is offline')) {
+        return;
+      }
+      if (attempt === 0) {
+        await new Promise(resolve => setTimeout(resolve, 2500));
+        continue;
+      }
       console.error('Please check your Firebase configuration.');
     }
   }

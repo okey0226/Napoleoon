@@ -4,7 +4,7 @@ import { cardById, defaultStrategy, legalCardsFor } from './constants.ts';
 import type { BidSuit, Card, Contract, TrickEntry } from './constants.ts';
 import { determineRole, decideNextBid, extractReceivedSignals, extractAuctionRoleAppeals, chooseCardWithMCTS, chooseCardToPlay, chooseDeputyCall, getMCTSStats } from './ai-tactics.ts';
 import { evaluateDeputyCallForBid } from './bid-strategy.ts';
-import { decidePlayFromTrickAnalysis, getPrunedLegalForMCTS, analyzeNTMightyPlan, shouldDeputyRevealCalledCard17Plus, hasSuitBeenLedPrior } from './trick-analysis.ts';
+import { decidePlayFromTrickAnalysis, getPrunedLegalForMCTS, analyzeNTMightyPlan, shouldDeputyRevealCalledCard17Plus, hasSuitBeenLedPrior, evaluateDeputyMightyOnNapShadow } from './trick-analysis.ts';
 import { evaluateSecretDeputyRevealCost, isNapStrongLeadHold } from './ai-precision.ts';
 import { createMatchState, dealRound, enterPrepOrAuction, applyAuctionAction } from './engine.ts';
 import { grandmasterChooseCard } from './ai-superhuman.ts';
@@ -1631,5 +1631,260 @@ test('Trick-0 ♠K regression: when Napoleon plays ♠K on Trick 0, Deputy holdi
   assert.equal(shouldDeputyRevealCalledCard17Plus(ctxNapLowLead, legalSpade)?.id, '♠A');
 });
 
+test('NT ♠-led + Napoleon ♥Q (よろめき): Deputy activates Mighty ♠A to turn ♥Q into 勝ち周, while forbidding all invalid patterns', () => {
+  const ntUnrevContract: Contract = {
+    nap: 0,
+    deputy: 2,
+    solo: false,
+    suit: 'NT',
+    num: 15,
+    call: c('♠A'),
+    revealedCall: false,
+  };
+  const ntRevContract: Contract = {
+    ...ntUnrevContract,
+    revealedCall: true,
+  };
 
+  // Case 1: NT ♠-led (seat 1 led ♠K, seat 0 Nap discarded ♥Q -> ♥Q losing to ♠K).
+  // Even though bid is 15 (<17) and Deputy has another loser (plannedLoserCount > 0),
+  // Deputy MUST activate ♠A onto Nap's losing ♥Q so ♥Q becomes 10000 (勝ち周)!
+  const depHandLoseSpade = ['♠A', '♠5', '♥8', '♥4', '♦7', '♦3', '♣9', '♣4', '♣2'].map(c);
+  const legalSpade = ['♠A', '♠5'].map(c);
+  const trickNtSpadeNapShadow: TrickEntry[] = [
+    { seat: 1, card: c('♠K') },
+    { seat: 0, card: c('♥Q') },
+  ];
+  const baseCtx = {
+    seat: 2,
+    hand: depHandLoseSpade,
+    legal: legalSpade,
+    trick: trickNtSpadeNapShadow,
+    trickNo: 2,
+    contract: ntUnrevContract,
+    playedCards: ['♦A', '♦K', '♣A', '♣K', '♥A', '♥K'].map(c),
+    discardedKitty: [],
+    roundTricks: [{ leadSuit: '♦' as const, trickNo: 0 }, { leadSuit: '♣' as const, trickNo: 1 }],
+    voids: [{}, {}, {}, {}, {}],
+    points: [3, 1, 0, 1, 0],
+    allianceKittyPoints: 0,
+    players: Array(5).fill({ handCount: 8 }),
+    params: { ...defaultStrategy(), maxThinkTimeMs: 140 },
+  };
 
+  const evalRescue = evaluateDeputyMightyOnNapShadow(baseCtx);
+  assert.equal(evalRescue.napPlayedShadow, true);
+  assert.equal(evalRescue.allowCandidate, true);
+  assert.equal(evalRescue.shouldActivateNow, true);
+  assert.equal(evalRescue.hasSafeNonMightyWin, false);
+
+  const ntPlan = analyzeNTMightyPlan(baseCtx);
+  assert.equal(ntPlan?.phase, 'EMERGENCY');
+  assert.equal(ntPlan?.shouldHoldMighty, false);
+  assert.equal(ntPlan?.shouldReclaimWithMighty, true);
+
+  assert.equal(shouldDeputyRevealCalledCard17Plus(baseCtx, legalSpade)?.id, '♠A');
+  assert.ok(getPrunedLegalForMCTS(baseCtx).some(x => x.id === '♠A'));
+  assert.equal(decidePlayFromTrickAnalysis(baseCtx)?.card?.id, '♠A');
+  assert.equal(chooseCardToPlay(baseCtx)?.id, '♠A');
+  assert.equal(chooseCardWithMCTS(baseCtx)?.id, '♠A');
+  assert.equal(chooseCardToPlay({ ...baseCtx, contract: ntRevContract })?.id, '♠A');
+  assert.equal(chooseCardWithMCTS({ ...baseCtx, contract: ntRevContract })?.id, '♠A');
+
+  // Case 2: Enemy (seat 1) played ♥Q on NT ♠-led (seat 3 led ♠K, seat 1 played ♥Q).
+  // Deputy MUST NOT play ♠A onto an enemy's ♥Q!
+  const trickEnemyShadow: TrickEntry[] = [
+    { seat: 3, card: c('♠K') },
+    { seat: 1, card: c('♥Q') },
+  ];
+  const ctxEnemyShadow = { ...baseCtx, trick: trickEnemyShadow, contract: ntRevContract };
+  const evalEnemy = evaluateDeputyMightyOnNapShadow(ctxEnemyShadow);
+  assert.equal(evalEnemy.allowCandidate, false);
+  assert.equal(evalEnemy.shouldActivateNow, false);
+  assert.equal(shouldDeputyRevealCalledCard17Plus({ ...baseCtx, trick: trickEnemyShadow }, legalSpade), null);
+  assert.ok(!getPrunedLegalForMCTS(ctxEnemyShadow).some(x => x.id === '♠A'));
+  assert.equal(chooseCardToPlay(ctxEnemyShadow)?.id, '♠5');
+  assert.equal(chooseCardWithMCTS(ctxEnemyShadow)?.id, '♠5');
+
+  // Case 3: ♥-led, Napoleon played ♥Q which is ALREADY winning (♥Q > ♥6). Deputy is void in ♥ holding [♠A, ♦3].
+  // Must NOT waste ♠A onto Nap's already-winning ♥Q!
+  const trickHeartNapWinning: TrickEntry[] = [
+    { seat: 1, card: c('♥6') },
+    { seat: 0, card: c('♥Q') },
+  ];
+  const legalVoidHeart = ['♦3', '♠A'].map(c);
+  const ctxNapAlreadyWinning = {
+    ...baseCtx,
+    hand: ['♠A', '♦3', '♣4', '♣2'].map(c),
+    legal: legalVoidHeart,
+    trick: trickHeartNapWinning,
+    trickNo: 4,
+    contract: ntRevContract,
+    voids: [{}, {}, { '♥': true }, {}, {}] as Array<Record<string, boolean>>,
+  };
+  const evalAlreadyWin = evaluateDeputyMightyOnNapShadow(ctxNapAlreadyWinning);
+  assert.equal(evalAlreadyWin.napPlayedShadow, true);
+  assert.equal(evalAlreadyWin.allowCandidate, false);
+  assert.equal(evalAlreadyWin.shouldActivateNow, false);
+  assert.ok(!getPrunedLegalForMCTS(ctxNapAlreadyWinning).some(x => x.id === '♠A'));
+  assert.equal(chooseCardToPlay(ctxNapAlreadyWinning)?.id, '♦3');
+  assert.equal(chooseCardWithMCTS(ctxNapAlreadyWinning)?.id, '♦3');
+
+  // Case 4: 20pt all-take bust risk -> MUST refuse ♠A even on NT ♠-led + Nap ♥Q!
+  const ctxAllTakeBust = {
+    ...baseCtx,
+    contract: ntRevContract, // num: 15
+    points: [16, 0, 1, 0, 0],
+    allianceKittyPoints: 0,
+  };
+  const evalAllTake = evaluateDeputyMightyOnNapShadow(ctxAllTakeBust);
+  assert.equal(evalAllTake.allowCandidate, false);
+  assert.equal(evalAllTake.shouldActivateNow, false);
+  assert.ok(!getPrunedLegalForMCTS(ctxAllTakeBust).some(x => x.id === '♠A'));
+  assert.equal(chooseCardToPlay(ctxAllTakeBust)?.id, '♠5');
+  assert.equal(chooseCardWithMCTS(ctxAllTakeBust)?.id, '♠5');
+
+  // Case 5: Deputy holds [♠A, ♠K, ♠4] on NT ♠10-led + Nap ♥Q -> ♠K wins safely, keeping ♠A!
+  const ctxHoldKingAndMighty = {
+    ...baseCtx,
+    hand: ['♠A', '♠K', '♠4', '♥8', '♦7', '♣9'].map(c),
+    legal: ['♠A', '♠K', '♠4'].map(c),
+    trick: [{ seat: 1, card: c('♠10') }, { seat: 0, card: c('♥Q') }],
+    contract: ntRevContract,
+  };
+  const evalWithKing = evaluateDeputyMightyOnNapShadow(ctxHoldKingAndMighty);
+  assert.equal(evalWithKing.allowCandidate, true);
+  assert.equal(evalWithKing.hasSafeNonMightyWin, true);
+  assert.equal(evalWithKing.shouldActivateNow, false);
+  assert.equal(chooseCardToPlay(ctxHoldKingAndMighty)?.id, '♠K');
+  assert.equal(chooseCardWithMCTS(ctxHoldKingAndMighty)?.id, '♠K');
+});
+
+test('Deputy aggressive feeding to Napoleon & cheapest guaranteed-winner selection across all AI engines', () => {
+  // 1) Deputy 2nd seat (trick.length === 1, bid 15 unrevealed) feeds ♦10 onto Nap's ♦A (instead of ♦4)
+  const colUnrevContract: Contract = {
+    nap: 0,
+    deputy: 1,
+    solo: false,
+    suit: '♥',
+    num: 15,
+    call: c('♥Q'),
+    revealedCall: false,
+  };
+  const depDiaHand = ['♦10', '♦4', '♣8', '♣3', '♥Q', '♥4', '♠5', '♠3'].map(c);
+  const depDiaLegal = ['♦10', '♦4'].map(c);
+  const ctxDepFeed2nd = {
+    seat: 1,
+    hand: depDiaHand,
+    legal: depDiaLegal,
+    trick: [{ seat: 0, card: c('♦A') }],
+    trickNo: 2,
+    contract: colUnrevContract,
+    playedCards: ['♥A', '♥K'].map(c),
+    discardedKitty: [],
+    voids: [{}, {}, {}, {}, {}],
+    points: [2, 0, 1, 0, 0],
+    allianceKittyPoints: 0,
+    players: Array(5).fill({ handCount: 8 }),
+    params: { ...defaultStrategy(), maxThinkTimeMs: 140 },
+  };
+  assert.equal(decidePlayFromTrickAnalysis(ctxDepFeed2nd)?.card?.id, '♦10');
+  assert.equal(chooseCardToPlay(ctxDepFeed2nd)?.id, '♦10');
+  assert.equal(chooseCardWithMCTS(ctxDepFeed2nd)?.id, '♦10');
+  assert.equal(grandmasterChooseCard(1, depDiaHand, depDiaLegal, ctxDepFeed2nd.trick, 2, colUnrevContract, [2, 0, 1, 0, 0], 0, ctxDepFeed2nd.voids, null, new Set(['♥A', '♥K']), undefined, false).id, '♦10');
+  assert.equal(grandmasterChooseCard(1, depDiaHand, depDiaLegal, ctxDepFeed2nd.trick, 2, colUnrevContract, [2, 0, 1, 0, 0], 0, ctxDepFeed2nd.voids, null, new Set(['♥A', '♥K']), undefined, true).id, '♦10');
+
+  // 2) Promoted master ♦K (when ♦A in trick) IS still protected while ♦4 exists
+  const depMasterKHand = ['♦K', '♦4', '♣8', '♣3', '♥Q', '♥4', '♠5', '♠3'].map(c);
+  const depMasterKLegal = ['♦K', '♦4'].map(c);
+  const ctxMasterK = { ...ctxDepFeed2nd, hand: depMasterKHand, legal: depMasterKLegal };
+  assert.notEqual(decidePlayFromTrickAnalysis(ctxMasterK)?.card?.id, '♦K');
+  assert.equal(chooseCardToPlay(ctxMasterK)?.id, '♦4');
+  assert.equal(chooseCardWithMCTS(ctxMasterK)?.id, '♦4');
+
+  // 3) 20pt all-take guard: Deputy holds back ♦10 when near 20pt bust
+  const ctxBustDepFeed = { ...ctxDepFeed2nd, points: [18, 0, 0, 0, 0] };
+  assert.notEqual(decidePlayFromTrickAnalysis(ctxBustDepFeed)?.card?.id, '♦10');
+  assert.equal(chooseCardToPlay(ctxBustDepFeed)?.id, '♦4');
+  assert.equal(chooseCardWithMCTS(ctxBustDepFeed)?.id, '♦4');
+
+  // 4) Critical-defeat Color trick: holding [♠J (正J), ♣J (裏J), ♠7], trump='♠', enemy winning with ♠Q -> MUST play ♣J (cheapest guaranteed winner, NOT ♠J)
+  const spadeContract: Contract = {
+    nap: 0,
+    deputy: 2,
+    solo: false,
+    suit: '♠',
+    num: 15,
+    call: c('♠A'),
+    revealedCall: true,
+  };
+  const handTwoJacks = ['♠J', '♣J', '♠7', '♦4', '♣3'].map(c);
+  const legalTwoJacks = ['♠J', '♣J', '♠7'].map(c);
+  const trickCritEnemy = [{ seat: 1, card: c('♠Q') }, { seat: 0, card: c('♠8') }];
+  const ctxCritTwoJacks = {
+    seat: 2,
+    hand: handTwoJacks,
+    legal: legalTwoJacks,
+    trick: trickCritEnemy,
+    trickNo: 5,
+    contract: spadeContract,
+    playedCards: ['♠2', '♦A', '♦K', '♥A', '♥K', '♣A', '♣K'].map(c),
+    discardedKitty: [],
+    voids: [{}, {}, {}, {}, {}],
+    points: [9, 2, 1, 2, 2], // alliance already has 6 pts = 20 - 15 + 1? Wait: num=15 => allyMargin = 5 -> at 5 ally pts + trickPts(1 >= 1) => mustWinCritical!
+    allianceKittyPoints: 0,
+    players: Array(5).fill({ handCount: 5 }),
+    params: { ...defaultStrategy(), maxThinkTimeMs: 140 },
+  };
+  // Set ally points to exact critical margin: allyPts = 5 (20 - 15 = 5), trick has ♠Q (1pt) => losing gives ally 6 >= 6 (defeat!)
+  ctxCritTwoJacks.points = [9, 3, 1, 2, 0];
+  assert.equal(decidePlayFromTrickAnalysis(ctxCritTwoJacks)?.card?.id, '♣J');
+  assert.equal(chooseCardToPlay(ctxCritTwoJacks)?.id, '♣J');
+  assert.equal(chooseCardWithMCTS(ctxCritTwoJacks)?.id, '♣J');
+
+  // 5) Same critical trick holding [♠J, ♣J, ♠K, ♠4] with ♠A & ♠2 seen -> Napoleon MUST play ♠K (guaranteed trump master < 裏J < 正J!)
+  const handNapK = ['♠J', '♣J', '♠K', '♠4', '♦3'].map(c);
+  const legalNapK = ['♠J', '♣J', '♠K', '♠4'].map(c);
+  const ctxNapCritK = {
+    ...ctxCritTwoJacks,
+    seat: 0,
+    hand: handNapK,
+    legal: legalNapK,
+    trick: [{ seat: 1, card: c('♠Q') }],
+    playedCards: ['♠A', '♠2', '♦A', '♦K', '♥A', '♥K', '♣A', '♣K'].map(c),
+  };
+  assert.equal(decidePlayFromTrickAnalysis(ctxNapCritK)?.card?.id, '♠K');
+  assert.equal(chooseCardToPlay(ctxNapCritK)?.id, '♠K');
+  assert.equal(chooseCardWithMCTS(ctxNapCritK)?.id, '♠K');
+
+  // 6) NT follow holding [♦A, ♦K, ♦Q] with ♦2 seen, enemy leading ♦8 -> Napoleon plays ♦Q (cheapest guaranteed winner!)
+  const ntContract: Contract = {
+    nap: 0,
+    deputy: 2,
+    solo: false,
+    suit: 'NT',
+    num: 14,
+    call: c('♣A'),
+    revealedCall: true,
+  };
+  const handAKQ = ['♦A', '♦K', '♦Q', '♥3'].map(c);
+  const legalAKQ = ['♦A', '♦K', '♦Q'].map(c);
+  const ctxNtAKQ = {
+    seat: 0,
+    hand: handAKQ,
+    legal: legalAKQ,
+    trick: [{ seat: 1, card: c('♦8') }],
+    trickNo: 6,
+    contract: ntContract,
+    playedCards: ['♦2', '♦J', '♦10', '♥A', '♣A', '♠K'].map(c),
+    discardedKitty: [],
+    voids: [{}, {}, {}, {}, {}],
+    points: [9, 3, 2, 2, 1], // allyPts = 6 == 20 - 14
+    allianceKittyPoints: 0,
+    players: Array(5).fill({ handCount: 4 }),
+    params: { ...defaultStrategy(), maxThinkTimeMs: 140 },
+  };
+  assert.equal(decidePlayFromTrickAnalysis(ctxNtAKQ)?.card?.id, '♦Q');
+  assert.equal(chooseCardToPlay(ctxNtAKQ)?.id, '♦Q');
+  assert.equal(chooseCardWithMCTS(ctxNtAKQ)?.id, '♦Q');
+});

@@ -43,6 +43,7 @@ import {
   shouldDeputyRevealCalledCard17Plus,
   evaluateNapoleonPlayStyleLead,
   evaluateDeputyMightyEscapeOnAllyWin,
+  evaluateDeputyMightyOnNapShadow,
   hasSuitBeenLedPrior,
   getPriorLedSuitsSet,
 } from './trick-analysis.ts';
@@ -73,6 +74,9 @@ import {
   computeNearCriticalTrailingFaces,
   isNapStrongLeadHold,
   evaluateSameTwoAllyFeed,
+  chooseAllTakeMiddleCard,
+  analyzeAllianceEndgameGuardPlan,
+  evaluateContractPlayTier,
 } from './ai-precision.ts';
 import { AI_RULE_VERSION } from './ai-self-learn.ts';
 import { classifyAuctionBid } from './online-room-utils.ts';
@@ -1076,7 +1080,7 @@ export function analyzeDiscardOptions(hand: Card[], trump: BidSuit, context: any
       else if (c.rank === 'J') score += 2500;
       else if (c.rank === '2') {
         const hasAceSame = hand.some(h => h.suit === c.suit && h.rank === 'A');
-        score += hasAceSame ? 2200 : 1400;
+        score += hasAceSame ? 4100 : 3100;
       } else score += RANKS.indexOf(c.rank) * 100;
       if (isIsolatedFaceCard(c, hand, trump)) score -= 1500;
       if (suitInfo[c.suit].count <= 2 && c.suit !== trump) score -= 500;
@@ -1204,11 +1208,26 @@ function findTwoBeforeAceLead(ctx: any): Card | null {
   const isNT = !contract || contract.suit === 'NT';
   const sameColor = isNT ? '' : sameColorSuitOf(contract.suit);
 
+  const isColorNap = !isNT && contract?.nap === seat;
+  let colorEnemyTrumpsRemaining = 0;
+  let hasNonTwoTrumpPull = false;
+  if (isColorNap) {
+    const myTrumps = hand.filter((c: Card) => c.suit === contract.suit);
+    let seenTrumps = 0;
+    for (const r of RANKS) {
+      const id = `${contract.suit}${r}`;
+      if (seenIds.has(id) && !myTrumps.some((mc: Card) => mc.id === id)) seenTrumps++;
+    }
+    colorEnemyTrumpsRemaining = Math.max(0, 13 - seenTrumps - myTrumps.length);
+    hasNonTwoTrumpPull = myTrumps.some((c: Card) => c.rank !== '2' && legal.some((lc: Card) => lc.id === c.id));
+  }
+
   let bestTwo: Card | null = null;
   let bestScore = -1;
   for (const suit of SUITS) {
     if (!isNT && suit === contract?.suit) continue;
     if (!isNT && voids?.[contract?.nap]?.[suit]) continue;
+    if (isColorNap && colorEnemyTrumpsRemaining >= 1 && hasNonTwoTrumpPull) continue;
     const hasAce = hand.some((c: Card) => c.suit === suit && c.rank === 'A' && c.id !== '♠A');
     const twoCard = legal.find((c: Card) => c.suit === suit && c.rank === '2');
     if (!hasAce || !twoCard) continue;
@@ -1221,7 +1240,8 @@ function findTwoBeforeAceLead(ctx: any): Card | null {
       const id = `${suit}${r}`;
       if (!hand.some((c: Card) => c.id === id) && !seenIds.has(id)) unseenInSuit++;
     }
-    if (voidCount === 0 && unseenInSuit >= 4) {
+    const minUnseen = trickNo >= 5 ? 4 : 5;
+    if (voidCount === 0 && unseenInSuit >= minUnseen) {
       const score = unseenInSuit * 10;
       if (score > bestScore) {
         bestScore = score;
@@ -1578,8 +1598,9 @@ function shouldLeadSameTwo(ctx: any, rng: () => number): Card | null {
     const mySuitCards = hand.filter(c => c.suit === suit);
     const hasA = mySuitCards.some(c => c.rank === 'A');
     const hasK = mySuitCards.some(c => c.rank === 'K');
-    // Trap-Hold conservation: holding 2+ cards in suit without A/K and >=9 cards outside -> hold '2' to ambush A/K instead of blindly leading it!
-    if (!isDep && mySuitCards.length >= 2 && !hasA && !hasK && unseenInSuit >= 9 && (ctx.trickNo ?? 0) <= 3) continue;
+    const hasMasterInSuit = hasA || (hasK && seenIds.has(`${suit}A`));
+    // Conserve naked '2' without same-suit master (except Deputy Step 1 or endgame) so we don't donate opponent's A!
+    if (!isDep && !hasMasterInSuit && (ctx.trickNo ?? 0) <= 6) continue;
     if (unseenInSuit >= 6 && unseenFaces >= 1 && (rng ? rng() : 0.5) < (ctx.params?.sameTwoAggressiveLeadChance ?? 0.7)) {
       return two;
     }
@@ -1651,21 +1672,70 @@ function buildSeenSetFromCtx(ctx: any): Set<string> {
 }
 
 function isAbsoluteWinner(card: Card, contract: Contract, trick: TrickEntry[], playedCards: Card[], ctx?: any): boolean {
-  if (trick.some(e => e.card.id === '♠A') && card.id === '♥Q') return true;
-  if (card.id === '♠A' && !trick.some(e => e.card.id === '♥Q')) return true;
-  if (isTrumpJ(card, contract)) return true;
-  if (isSameColorJ(card, contract) && !trick.some(e => isTrumpJ(e.card, contract))) return true;
-  if (card.rank === 'A') {
-    if (ctx && isAceVulnerableToSameTwo(card, ctx.seat ?? 0, ctx.hand || [], trick, ctx.trickNo ?? 0, ctx.voids, buildSeenSetFromCtx(ctx)).vulnerable) {
-      return false;
+  const trickHasMighty = trick.some(e => e.card.id === '♠A');
+  const trickHasShadow = trick.some(e => e.card.id === '♥Q');
+  const hand: Card[] = ctx?.hand || [];
+  const trickNo: number = ctx?.trickNo ?? 0;
+  const seen = buildSeenSetFromCtx(ctx || { playedCards, trick });
+  for (const h of hand) seen.add(h.id);
+  const remSeats: number[] = ctx ? getRemainingSeats(ctx) : [];
+  const isLast = trick.length >= 4;
+  const hqSafe = !trickHasShadow && (
+    seen.has('♥Q') ||
+    isLast ||
+    (!!ctx?.voids && remSeats.length > 0 && remSeats.every(s => !!ctx.voids[s]?.['♥']))
+  );
+  if (trickHasMighty && card.id === '♥Q') return !trickHasShadow;
+  if (card.id === '♠A') {
+    if (trickHasShadow) {
+      const mSave = evaluateDeputyMightyOnNapShadow({ ...(ctx || {}), contract, trick, trickNo, hand, seenIds: seen });
+      return mSave.allowCandidate;
     }
-    const twoSeen = (playedCards || []).some(c => c.id === `${card.suit}2`) || visibleDiscardedKitty(ctx).some((c: Card) => c.id === `${card.suit}2`);
-    const suitPlayed = (playedCards || []).filter(c => c.suit === card.suit).length;
-    if (twoSeen || suitPlayed >= 5) return true;
-    const ledSuit = trick.length > 0 ? trick[0].card.suit : card.suit;
-    if (trick.length > 0 && !trick.every(e => e.card.suit === ledSuit)) return true;
+    return hqSafe;
   }
-  return false;
+  if (isTrumpJ(card, contract)) return true;
+  if (isSameColorJ(card, contract)) {
+    if (trick.some(e => isTrumpJ(e.card, contract))) return false;
+    return seen.has(`${contract.suit}J`);
+  }
+  if (card.rank === '2') return false;
+  if (card.id === '♥Q' && !seen.has('♠A') && !isLast) {
+    if (!ctx?.voids || !remSeats.every(s => !!ctx.voids[s]?.['♠'])) return false;
+  }
+  // Must be highest unseen card in its own suit (excluding cards in our own hand & seen cards)
+  const rIdx = RANKS.indexOf(card.rank);
+  for (let r = rIdx + 1; r < RANKS.length; r++) {
+    if (!seen.has(`${card.suit}${RANKS[r]}`)) return false;
+  }
+  const ledSuit = trick.length > 0 ? trick[0].card.suit : card.suit;
+  if (trick.length > 0 && card.suit !== ledSuit && (contract.suit === 'NT' || card.suit !== contract.suit)) {
+    return false;
+  }
+  const isNT = contract.suit === 'NT';
+  const trump = isNT ? null : (contract.suit as Suit);
+  const sameColor = trump ? sameColorSuitOf(trump) : null;
+  if (!isNT && trump) {
+    const trumpJOut = seen.has(`${trump}J`);
+    const sameJOut = !!sameColor && seen.has(`${sameColor}J`);
+    if (card.suit === trump) {
+      if (!trumpJOut || !sameJOut) return false;
+    } else {
+      let unseenTrumps = 0;
+      for (const r of RANKS) {
+        if (!seen.has(`${trump}${r}`)) unseenTrumps++;
+      }
+      const remAllVoidTrump = !!ctx?.voids && remSeats.length > 0 && remSeats.every(s => !!ctx.voids[s]?.[trump]);
+      const remAllVoidSameJ = sameJOut || (!!sameColor && !!ctx?.voids && remSeats.length > 0 && remSeats.every(s => !!ctx.voids[s]?.[sameColor]));
+      if (!remAllVoidSameJ) return false;
+      if (unseenTrumps > 0 && !remAllVoidTrump) return false;
+    }
+  }
+  // Same-2 vulnerability guard
+  const trickAllSame = trick.length === 0 ? true : trick.every(e => e.card.suit === ledSuit);
+  if (trickNo > 0 && trickAllSame && !isLast && card.suit === ledSuit) {
+    if (!seen.has(`${card.suit}2`)) return false;
+  }
+  return true;
 }
 
 function countNTControlCards(hand: Card[], playedCards: Card[]): number {
@@ -1723,8 +1793,20 @@ function keepValue(c: Card, ctx: any): number {
       isStrongestInSuit = false; break;
     }
   }
-  if (isStrongestInSuit) return 1000;
-  return FACE.includes(c.rank) ? 100 + RANKS.indexOf(c.rank) : RANKS.indexOf(c.rank);
+  const guardPlanKV = analyzeAllianceEndgameGuardPlan({
+    seat: ctx.seat ?? 0,
+    hand,
+    contract,
+    trickNo,
+    voids: ctx.voids,
+    seenIds: playedIds,
+    trick: ctx.trick,
+  });
+  const ledSuitKV = ctx.trick?.[0]?.card?.suit ?? null;
+  const offSuitKV = !!ledSuitKV && Array.isArray(hand) && hand.every((h: Card) => h.suit !== ledSuitKV);
+  const guardPenKV = guardPlanKV.getShedPenalty(c, { trickLedSuit: ledSuitKV, isOffSuitDiscard: offSuitKV });
+  if (isStrongestInSuit) return 1000 + guardPenKV;
+  return (FACE.includes(c.rank) ? 100 + RANKS.indexOf(c.rank) : RANKS.indexOf(c.rank)) + guardPenKV;
 }
 
 function lowX(ctx: any, cards: Card[]): Card | null {
@@ -1845,13 +1927,21 @@ function followWhenTeamWinning(legal: Card[], contract: Contract, call: Card | n
         ? sameTwoFeedT.safeToFeedKingOnSameTwo
         : sameTwoFeedT.safeToFeedOnSameTwo
     );
+    const depFeedToNapT = onNapTactics && lockInfo.winnerEntry?.seat === contract.nap && ctx.seat !== contract.nap;
+    const hasLedFeedT = !!ledSuitT && legal.some(c => c.suit === ledSuitT);
     const safeToFeed =
       trick.length >= 4 ||
       lockInfo.locked ||
       (sameTwoFeedTOK && (
         sameTwoFeedT.safeToFeedOnSameTwo ||
         (winnerPower >= 7000) ||
-        (winnerPower >= 5000 && (!napBehind || trick.length >= 3 || highBidNapSide || (!onNapTactics && !napMayRuffT))) ||
+        (winnerPower >= 5000 && (!napBehind || trick.length >= 3 || highBidNapSide || depFeedToNapT || (!onNapTactics && !napMayRuffT))) ||
+        (depFeedToNapT && (
+          curWTIsMaster ||
+          (trick.length >= 2 && winnerPower >= 3010) ||
+          (trick.length === 1 && winnerPower >= 3012 && !hasLedFeedT) ||
+          (trick.length >= 3 && winnerPower >= 3008)
+        )) ||
         (highBidNapSide && trick.length >= 2 && winnerPower >= 3011) ||
         (!onNapTactics && !napMayRuffT && (
           curWTIsMaster ||
@@ -1915,10 +2005,11 @@ function chooseNTNapoleonLead(ctx: any): Card | null {
   if (!rawLegal || !rawLegal.length) return null;
   const legal = enforceLeadRule(ctx, rawLegal);
   const rng = getCtxRng(ctx);
+  const tierInfo = evaluateContractPlayTier(ctx);
 
   if (predictAllTakeRisk(ctx)) {
-    const offLow = legal.filter(c => c.id !== '♠A' && c.rank !== 'A' && !isRoleJ(c, ctx.contract));
-    if (offLow.length) return offLow.sort((a, b) => RANKS.indexOf(a.rank) - RANKS.indexOf(b.rank))[0];
+    const mid = chooseAllTakeMiddleCard(legal, ctx.contract, trickNo);
+    if (mid) return mid;
   }
 
   const seenIds = buildSeenSetFromCtx(ctx);
@@ -1980,7 +2071,7 @@ function chooseNTNapoleonLead(ctx: any): Card | null {
   const twoBeforeAce = findTwoBeforeAceLead(ctx);
   if (twoBeforeAce) return twoBeforeAce;
 
-  if (trickNo > 0 && trickNo <= 5) {
+  if (!tierInfo.disableIntentionalConcede && trickNo > 0 && trickNo <= 5) {
     const suitsWithAce = SUITS.filter(s => hand.some((c: Card) => c.suit === s && c.rank === 'A') && !hand.some((c: Card) => c.suit === s && c.rank === '2'));
     for (const suit of suitsWithAce) {
       const playedInSuit = playedCards.filter((c: Card) => c.suit === suit).length;
@@ -2029,7 +2120,9 @@ function chooseNTNapoleonLead(ctx: any): Card | null {
   const sameTwo = shouldLeadSameTwo(ctx, rng);
   if (sameTwo && effLeadPool.some(c => c.id === sameTwo.id)) return sameTwo;
   if (trickNo >= 6) {
-    const sureWinners = leadPool.filter(c => isAbsoluteWinner(c, ctx.contract, [], playedCards, ctx));
+    const sureWinners = leadPool
+      .filter(c => isAbsoluteWinner(c, ctx.contract, [], playedCards, ctx))
+      .sort((a, b) => cardPower(ctx.contract, trickNo, a, []) - cardPower(ctx.contract, trickNo, b, []));
     if (sureWinners.length) return sureWinners[0];
   }
   const mightyOutNT = seenIds.has('♠A') || hand.some((h: Card) => h.id === '♠A');
@@ -2046,7 +2139,9 @@ function chooseNTNapoleonLead(ctx: any): Card | null {
     const hasK = sCards.some((h: Card) => h.rank === 'K');
     const hasQ = sCards.some((h: Card) => h.rank === 'Q');
     const hasJ = sCards.some((h: Card) => h.rank === 'J');
-    suitScoreNT[s] = (hasA ? 18 : 0) + (hasK && hasQ ? 12 : hasK ? 6 : 0) + (hasQ && hasJ ? 6 : 0) + sCards.length * 3;
+    const has10 = sCards.some((h: Card) => h.rank === '10');
+    const weakSweepPenalty = (tierInfo.disableIntentionalConcede && !hasA && !hasK && !hasQ) ? -10 : 0;
+    suitScoreNT[s] = (hasA ? 18 : 0) + (hasK && hasQ ? 14 : hasK && hasJ && has10 ? 11 : hasK ? 6 : 0) + (hasQ && hasJ ? 7 : hasQ ? 2 : 0) + sCards.length * 3 + weakSweepPenalty;
   }
   return finalPool.slice().sort((a, b) => {
     const twoA = a.rank === '2' && trickNo < 8 ? 1 : 0;
@@ -2066,6 +2161,8 @@ function chooseNTNapoleonFollow(ctx: any): Card | null {
     const safeLegal = legal.filter(c => c.id !== '♠A');
     if (safeLegal.length > 0) legal = safeLegal;
   }
+  const tierInfo = evaluateContractPlayTier(ctx);
+  const avoidAllTake = predictAllTakeRisk(ctx);
   const current = winningEntry(contract, trickNo, trick, trick.length < 5);
   const isTeamWinning = current && isTeamNap(current.seat, contract);
   const pointsInTrick = trick.filter((e: TrickEntry) => isFace(e.card)).length;
@@ -2075,20 +2172,20 @@ function chooseNTNapoleonFollow(ctx: any): Card | null {
   const remainingTricks = Math.max(1, 10 - trickNo - (trick.length >= 4 ? 1 : 0));
   if (isTeamWinning) return followWhenTeamWinning(legal, contract, ctx.call, trick, trickNo, lowX, ctx);
 
-  if (predictAllTakeRisk(ctx)) {
+  if (avoidAllTake) {
     const nonWinning = legal.filter(c => !winningCards.includes(c));
-    if (nonWinning.length) return lowX(ctx, nonWinning);
+    if (nonWinning.length) return chooseAllTakeMiddleCard(nonWinning, contract, trickNo) || nonWinning[0];
   }
 
   // NT Mighty tempo-control on follow:
-  // - If all planned losers are gone (RECLAIM_AND_RUNOUT) or emergency, reclaim lead with ♠A now!
-  // - If planned losers remain (CONCEDE_LOSERS), do NOT burn ♠A on cheap tricks; duck a planned loser instead!
+  // - If all planned losers are gone (RECLAIM_AND_RUNOUT) or emergency (or 18/19/20 zero-slack sweep), reclaim lead with ♠A now!
+  // - If planned losers remain (CONCEDE_LOSERS on <= 17), do NOT burn ♠A on cheap tricks; duck a planned loser instead!
   const ntPlan = analyzeNTMightyPlan({ ...ctx, legal });
   if (ntPlan.isActive) {
     if (ntPlan.shouldReclaimWithMighty && legal.some(c => c.id === '♠A')) {
       return legal.find(c => c.id === '♠A')!;
     }
-    if (ntPlan.shouldHoldMighty && !ntPlan.emergency) {
+    if (ntPlan.shouldHoldMighty && !ntPlan.emergency && !tierInfo.disableIntentionalConcede) {
       const nonMightyWins = winningCards.filter(c => c.id !== '♠A');
       if (nonMightyWins.length === 0) {
         const nonMightyLegal = legal.filter(c => c.id !== '♠A');
@@ -2103,14 +2200,14 @@ function chooseNTNapoleonFollow(ctx: any): Card | null {
     }
   }
 
-  if (trickNo > 0 && trickNo <= 5) {
+  if (!tierInfo.disableIntentionalConcede && trickNo > 0 && trickNo <= 5) {
     const ledSuit = trick[0].card.suit;
     if (hand.some((c: Card) => c.suit === ledSuit && c.rank === 'A') && countVoidSeats(voids, ledSuit, seat) === 0) {
       const weakFollow = legal.filter(c => c.suit === ledSuit && c.rank !== '2' && ['3', '4', '5', '6', '7', '8', '9'].includes(c.rank));
       if (weakFollow.length) return weakFollow[0];
     }
   }
-  if (trickNo <= 6 && pointsInTrick <= 1 && trick.length > 0) {
+  if (!tierInfo.disableIntentionalConcede && trickNo <= 6 && pointsInTrick <= 1 && trick.length > 0) {
     const myControls = countNTControlCards(hand, playedCards);
     const needed = Math.max(0, contract.num - napPoints);
     if (remainingTricks - needed - myControls >= 1) {
@@ -2124,8 +2221,17 @@ function chooseNTNapoleonFollow(ctx: any): Card | null {
     ? nonMightyWins
     : winningCards;
   if (pointsInTrick > 0) return low(winPool);
+  if (trick.length === 4 && tierInfo.isZeroSlackSweep && !avoidAllTake) {
+    const safeZeroWins = winPool.filter(c => !isRoleCardBase(c, contract) && c.rank !== '2');
+    if (safeZeroWins.length) return low(safeZeroWins);
+    const nonRoleZeroWins = winPool.filter(c => !isRoleCardBase(c, contract));
+    if (nonRoleZeroWins.length) return low(nonRoleZeroWins);
+    if (winPool.length) return low(winPool);
+  }
   if (trickNo >= 7) {
-    const absoluteWins = winPool.filter(c => isAbsoluteWinner(c, contract, trick, playedCards));
+    const absoluteWins = winPool
+      .filter(c => isAbsoluteWinner(c, contract, trick, playedCards, ctx))
+      .sort((a, b) => cardPower(contract, trickNo, a, trick) - cardPower(contract, trickNo, b, trick));
     if (absoluteWins.length) return absoluteWins[0];
   }
   if (trickNo >= 5 && (Math.max(0, contract.num - napPoints) / remainingTricks) >= 1.0) return low(winPool);
@@ -2204,22 +2310,38 @@ function chooseNTAllianceLead(ctx: any): Card | null {
       return singlePressure.slice().sort((a, b) => RANKS.indexOf(b.rank) - RANKS.indexOf(a.rank))[0];
     }
   }
+  const guardPlanNT = analyzeAllianceEndgameGuardPlan({ seat, hand, contract, trickNo, voids, seenIds, trick: [] });
   const spadeLow = leadPool.filter(c => c.suit === '♠' && !isFace(c));
-  if (spadeLow.length && trickNo <= 3 && rng() < (params?.spadeLeadPriority || 0.7) + 0.2) {
+  const spadeInfoNT = guardPlanNT.bySuit['♠'];
+  const spadeGuardedAtFloor = spadeInfoNT.isGuardSuit && spadeInfoNT.length <= spadeInfoNT.minKeepCount;
+  const hasNonGuardSpotNT = leadPool.some(c => !isFace(c) && guardPlanNT.getShedPenalty(c, { isLead: true }) === 0);
+  if (spadeLow.length && trickNo <= 3 && (!spadeGuardedAtFloor || !hasNonGuardSpotNT) && rng() < (params?.spadeLeadPriority || 0.7) + 0.2) {
     return spadeLow.sort((a, b) => RANKS.indexOf(a.rank) - RANKS.indexOf(b.rank))[0];
   }
   const sameTwo = shouldLeadSameTwo(ctx, rng);
   if (sameTwo && leadPool.some(c => c.id === sameTwo.id)) return sameTwo;
   const nonVulnPool = leadPool.filter(c => !isAceVulnerableToSameTwo(c, seat, hand, [], trickNo, voids, seenIds).vulnerable);
   const finalPool = nonVulnPool.length > 0 ? nonVulnPool : leadPool;
-  return finalPool.slice().sort((a, b) => cardPower(contract, trickNo, a, []) - cardPower(contract, trickNo, b, []))[0];
+  return finalPool.slice().sort((a, b) => {
+    const ga = guardPlanNT.getShedPenalty(a, { isLead: true });
+    const gb = guardPlanNT.getShedPenalty(b, { isLead: true });
+    if (ga !== gb) return ga - gb;
+    return cardPower(contract, trickNo, a, []) - cardPower(contract, trickNo, b, []);
+  })[0];
 }
 
 function chooseNTAllianceFollow(ctx: any): Card | null {
   const { legal: originalLegal, trick, trickNo, contract, playedCards, hand } = ctx;
   if (!originalLegal || !originalLegal.length) return null;
   let legal: Card[] = originalLegal;
-  if (trick.some((e: TrickEntry) => e.card.id === '♥Q')) {
+  const mightySaveNTAlly = (trick.some((e: TrickEntry) => e.card.id === '♥Q') && legal.some(c => c.id === '♠A'))
+    ? evaluateDeputyMightyOnNapShadow({ ...ctx, legal })
+    : null;
+  if (mightySaveNTAlly?.shouldActivateNow) {
+    const mCard = legal.find(c => c.id === '♠A');
+    if (mCard) return mCard;
+  }
+  if (trick.some((e: TrickEntry) => e.card.id === '♥Q') && !mightySaveNTAlly?.allowCandidate) {
     const safeLegal = legal.filter(c => c.id !== '♠A');
     if (safeLegal.length > 0) legal = safeLegal;
   }
@@ -2240,7 +2362,10 @@ function chooseNTAllianceFollow(ctx: any): Card | null {
   const current = winningEntry(contract, trickNo, trick, !hasLedNT);
   const isAllyWinning = current && isKnownTeammate(ctx.seat, current.seat, contract, hand);
   const pointsInTrick = trick.filter((e: TrickEntry) => isFace(e.card)).length;
-  const winningCards = legal.filter(c => winningEntry(contract, trickNo, [...trick, { seat: ctx.seat, card: c }], false)?.seat === ctx.seat);
+  const winningCards = legal.filter(c => {
+    const w = winningEntry(contract, trickNo, [...trick, { seat: ctx.seat, card: c }], false);
+    return w?.seat === ctx.seat || (c.id === '♠A' && !!mightySaveNTAlly?.allowCandidate && w?.seat === contract.nap);
+  });
   const low = (cards: Card[]) => cards.slice().sort((a, b) => cardPower(contract, trickNo, a, trick) - cardPower(contract, trickNo, b, trick))[0];
   if (isAllyWinning) return followWhenTeamWinning(legal, contract, contract.call ?? null, trick, trickNo, lowX, ctx);
 
@@ -2412,13 +2537,23 @@ function chooseNTDeputyPlay(ctx: any): Card | null {
     }
   } catch {}
 
-  if (trick.some((e: TrickEntry) => e.card.id === '♥Q')) {
+  const mightySaveNTDep = (trick.some((e: TrickEntry) => e.card.id === '♥Q') && legal.some(c => c.id === '♠A'))
+    ? evaluateDeputyMightyOnNapShadow({ ...ctx, legal })
+    : null;
+  if (mightySaveNTDep?.shouldActivateNow) {
+    const mCard = legal.find(c => c.id === '♠A');
+    if (mCard) return mCard;
+  }
+  if (trick.some((e: TrickEntry) => e.card.id === '♥Q') && !mightySaveNTDep?.allowCandidate) {
     const safeLegal = legal.filter(c => c.id !== '♠A');
     if (safeLegal.length > 0) legal = safeLegal;
   }
   const low = (cards: Card[]) => cards.slice().sort((a, b) => cardPower(contract, trickNo, a, trick) - cardPower(contract, trickNo, b, trick))[0];
   const hasLedNTDep = legal.some(c => c.suit === trick[0]?.card?.suit);
-  const winningCards = legal.filter(c => winningEntry(contract, trickNo, [...trick, { seat, card: c }], false)?.seat === seat);
+  const winningCards = legal.filter(c => {
+    const w = winningEntry(contract, trickNo, [...trick, { seat, card: c }], false);
+    return w?.seat === seat || (c.id === '♠A' && !!mightySaveNTDep?.allowCandidate && w?.seat === contract.nap);
+  });
   const current = winningEntry(contract, trickNo, trick, !hasLedNTDep);
   const isTeamWinning = current && isKnownTeammate(seat, current.seat, contract, ctx.hand);
   const pointsInTrick = trick.filter((e: TrickEntry) => isFace(e.card)).length;
@@ -2543,8 +2678,10 @@ function chooseNTDeputyPlay(ctx: any): Card | null {
     }
     const criticalWinPool = hqInTrickNT && nonMightyWins.length > 0 ? nonMightyWins : winPool;
     if (enemiesBehindNonNapNT.length > 0) {
-      const absWin = criticalWinPool.find(c => c.id !== '♠A' && isAbsoluteWinner(c, contract, trick, playedCards, ctx));
-      if (absWin) return absWin;
+      const absWins = criticalWinPool
+        .filter(c => isAbsoluteWinner(c, contract, trick, playedCards, ctx))
+        .sort((a, b) => cardPower(contract, trickNo, a, trick) - cardPower(contract, trickNo, b, trick));
+      if (absWins.length) return absWins[0];
       const solidRoleOrMaster = criticalWinPool
         .filter(c => c.id === '♠A' || (!isAceVulnerableToSameTwo(c, seat, ctx.hand || [], trick, trickNo, ctx.voids, seenIds).vulnerable && c.suit === ledSuitNT && c.rank === 'A'))
         .sort((a, b) => (a.id === '♠A' ? 1 : 0) - (b.id === '♠A' ? 1 : 0))[0];
@@ -2566,8 +2703,15 @@ function chooseNTDeputyPlay(ctx: any): Card | null {
     if (safeWinPool.length) return low(safeWinPool);
     return pickNTDepDiscardOrWeakest(legal);
   }
+  const tierInfoNTDep = evaluateContractPlayTier(ctx);
+  if (trick.length === 4 && pointsInTrick === 0 && !avoidTakeAllNT && tierInfoNTDep.isZeroSlackSweep) {
+    const safeZeroWinsDep = safeWinPool.filter(c => !isRoleCardBase(c, contract) && c.rank !== '2');
+    if (safeZeroWinsDep.length) return low(safeZeroWinsDep);
+  }
   if (trickNo >= 7) {
-    const absoluteWins = winPool.filter(c => isAbsoluteWinner(c, contract, trick, playedCards, ctx));
+    const absoluteWins = winPool
+      .filter(c => isAbsoluteWinner(c, contract, trick, playedCards, ctx))
+      .sort((a, b) => cardPower(contract, trickNo, a, trick) - cardPower(contract, trickNo, b, trick));
     if (absoluteWins.length) return absoluteWins[0];
   }
   return pickNTDepDiscardOrWeakest(legal) || lowX(ctx, legal);
@@ -2578,8 +2722,6 @@ function chooseColorNapoleonLead(ctx: any): Card | null {
   if (!rawLegal || !rawLegal.length) return null;
   const legal = enforceLeadRule(ctx, rawLegal);
   const rng = getCtxRng(ctx);
-  const twoBeforeAce = findTwoBeforeAceLead(ctx);
-  if (twoBeforeAce) return twoBeforeAce;
 
   const seenIds = buildSeenSetFromCtx(ctx);
   const myTrumps = hand.filter((c: Card) => c.suit === contract.suit);
@@ -2592,19 +2734,41 @@ function chooseColorNapoleonLead(ctx: any): Card | null {
   const hasTJ = legal.some(c => isTrumpJ(c, contract));
   const hasSCJ = legal.some(c => isSameColorJ(c, contract));
   const hasTA = legal.some(c => c.suit === contract.suit && c.rank === 'A' && c.id !== '♠A');
+  const trumpJAccounted = hand.some((c: Card) => isTrumpJ(c, contract)) || seenIds.has(`${contract.suit}J`);
+  const sameColorJAccounted = hand.some((c: Card) => isSameColorJ(c, contract)) || seenIds.has(`${sameColorSuitOf(contract.suit)}J`);
+  const isMasterTrumpCard = (c: Card): boolean => {
+    if (c.id === '♠A' || c.rank === '2') return false;
+    if (isTrumpJ(c, contract)) return true;
+    if (isSameColorJ(c, contract)) return trumpJAccounted;
+    if (c.suit !== contract.suit || !trumpJAccounted || !sameColorJAccounted) return false;
+    const myR = RANKS.indexOf(c.rank);
+    for (let r = myR + 1; r < RANKS.length; r++) {
+      const hid = `${contract.suit}${RANKS[r]}`;
+      if (!seenIds.has(hid) && !hand.some((h: Card) => h.id === hid)) return false;
+    }
+    return true;
+  };
+  const masterTrumpCard = legal.find(c => isMasterTrumpCard(c)) || null;
+  const hasMasterTrump = !!masterTrumpCard;
   const hasSideVoid = SUITS.some(s => s !== contract.suit && !hand.some((c: Card) => c.suit === s));
-  const preserveForCrossRuff = hasSideVoid && myTrumps.length <= 3 && !hasTJ && remainingTrumps >= 3;
+  const preserveForCrossRuff = hasSideVoid && myTrumps.length <= 3 && !hasTJ && !hasMasterTrump && remainingTrumps >= 3;
 
   if (predictAllTakeRisk(ctx) || (contract.num < 20 && (currentNapPoints || 0) >= 19 && (ctx.allianceKittyPoints || 0) === 0)) {
-    const offLow = legal.filter(c => !isTrump(contract, c) && c.id !== '♠A' && c.rank !== 'A' && !isRoleJ(c, contract));
-    if (offLow.length) return offLow.sort((a, b) => RANKS.indexOf(a.rank) - RANKS.indexOf(b.rank))[0];
+    const mid = chooseAllTakeMiddleCard(legal, contract, trickNo);
+    if (mid) return mid;
+  }
+
+  // スペード立ちの1周目は原則マイティ(♠A)から切る
+  if (contract.suit === '♠' && trickNo === 0) {
+    const mightyLead = legal.find(c => c.id === '♠A');
+    if (mightyLead) return mightyLead;
   }
 
   // PHASE 1 STRATEGIC PLAN (Color Napoleon): Hunt Alliance's trumps top-down while enemy trumps remain!
   const callingDeputyTrumpJ = !contract.solo && !contract.revealedCall && contract.call?.id === `${contract.suit}J` && !seenIds.has(`${contract.suit}J`);
   const trumpHuntPhase = trickNo <= 6 && !preserveForCrossRuff && (
-    (remainingTrumps >= 2 && (myTrumps.length >= 4 || (myTrumps.length >= 2 && (hasTJ || hasSCJ || hasTA)))) ||
-    (remainingTrumps === 1 && myTrumps.length >= 2 && (hasTJ || hasSCJ || hasTA || myTrumps.length >= 3))
+    (remainingTrumps >= 2 && (myTrumps.length >= 4 || (myTrumps.length >= 2 && (hasTJ || hasSCJ || hasTA || hasMasterTrump)))) ||
+    (remainingTrumps === 1 && myTrumps.length >= 2 && (hasTJ || hasSCJ || hasTA || hasMasterTrump || myTrumps.length >= 3))
   );
   if (trumpHuntPhase) {
     if (trickNo === 0) {
@@ -2635,6 +2799,9 @@ function chooseColorNapoleonLead(ctx: any): Card | null {
         !isAceVulnerableToSameTwo(c, seat, hand, [], trickNo, voids, seenIds).vulnerable,
       );
       if (safeTA) return safeTA;
+      if (masterTrumpCard && !isAceVulnerableToSameTwo(masterTrumpCard, seat, hand, [], trickNo, voids, seenIds).vulnerable) {
+        return masterTrumpCard;
+      }
       const nonAceTrumps = legal.filter(c =>
         c.suit === contract.suit && c.rank !== '2' &&
         !isAceVulnerableToSameTwo(c, seat, hand, [], trickNo, voids, seenIds).vulnerable,
@@ -2659,6 +2826,8 @@ function chooseColorNapoleonLead(ctx: any): Card | null {
     legal.some(c => c.suit !== contract.call!.suit && c.id !== '♠A')
       ? contract.call!.suit
       : null;
+  const twoBeforeAce = findTwoBeforeAceLead(ctx);
+  if (twoBeforeAce) return twoBeforeAce;
   const sameTwo = shouldLeadSameTwo(ctx, rng);
   if (sameTwo && legal.some(c => c.id === sameTwo.id)) return sameTwo;
   const colorStyleLead = evaluateNapoleonPlayStyleLead(ctx, legal);
@@ -2678,7 +2847,9 @@ function chooseColorNapoleonLead(ctx: any): Card | null {
     if (scj && !callingDeputyTrumpJ && (seenIds.has(`${contract.suit}J`) || hasTJ) && scj.suit !== avoidTwoCallSuitTrick0) return scj;
   }
   if (trickNo >= 6) {
-    const sureWinners = legal.filter(c => isAbsoluteWinner(c, contract, [], playedCards, ctx));
+    const sureWinners = legal
+      .filter(c => isAbsoluteWinner(c, contract, [], playedCards, ctx))
+      .sort((a, b) => cardPower(contract, trickNo, a, []) - cardPower(contract, trickNo, b, []));
     if (sureWinners.length) return sureWinners[0];
   }
   const safeAces = legal.filter(c => {
@@ -2737,23 +2908,27 @@ function chooseColorNapoleonFollow(ctx: any): Card | null {
     const safeLegal = legal.filter(c => c.id !== '♠A');
     if (safeLegal.length > 0) legal = safeLegal;
   }
-  const current = winningEntry(contract, trickNo, trick, trick.length < 5);
+  const tierInfo = evaluateContractPlayTier(ctx);
+  const avoidAllTake = predictAllTakeRisk(ctx);
+  const ledSuitFollow = trick[0]?.card?.suit;
+  const hasLedFollow = !!ledSuitFollow && legal.some(c => c.suit === ledSuitFollow);
+  const current = winningEntry(contract, trickNo, trick, !hasLedFollow);
   const isTeamWinning = current && isTeamNap(current.seat, contract);
   const pointsInTrick = trick.filter((e: TrickEntry) => isFace(e.card)).length;
-  const winningCards = legal.filter(c => winningEntry(contract, trickNo, [...trick, { seat, card: c }], trick.length < 4)?.seat === seat);
+  const winningCards = legal.filter(c => winningEntry(contract, trickNo, [...trick, { seat, card: c }], !(hasLedFollow || c.suit === ledSuitFollow))?.seat === seat);
   const low = (cards: Card[]) => cards.slice().sort((a, b) => cardPower(contract, trickNo, a, trick) - cardPower(contract, trickNo, b, trick))[0];
   const napPoints = currentNapPoints || 0;
   const remainingTricks = Math.max(1, 10 - trickNo - (trick.length >= 4 ? 1 : 0));
 
   if (isTeamWinning) return followWhenTeamWinning(legal, contract, call, trick, trickNo, lowX, ctx);
   if (!winningCards.length) return pickWeakestNonCovering({ ...ctx, legal });
-  if (trick.length === 4 && pointsInTrick === 0 && trickNo < 9) {
+  if (!tierInfo.disableIntentionalConcede && trick.length === 4 && pointsInTrick === 0 && trickNo < 9) {
     const nonFaces = legal.filter(c => !isFace(c));
     if (nonFaces.length) return lowX(ctx, nonFaces);
   }
-  if (predictAllTakeRisk(ctx)) {
+  if (avoidAllTake) {
     const nonWinning = legal.filter(c => !winningCards.includes(c));
-    if (nonWinning.length) return lowX(ctx, nonWinning);
+    if (nonWinning.length) return chooseAllTakeMiddleCard(nonWinning, contract, trickNo) || nonWinning[0];
   }
   const urgency = Math.max(0, contract.num - napPoints) / remainingTricks;
   if (pointsInTrick > 0) {
@@ -2762,6 +2937,22 @@ function chooseColorNapoleonFollow(ctx: any): Card | null {
       if (trumps.length) return low(trumps);
     }
     return low(winningCards);
+  }
+  // Void on an unsettled trick (especially breaking ally's Same-2 in 2nd/3rd/4th seat!): ruff with cheap non-role trump
+  // instead of pitching junk and donating hidden faces behind!
+  if (!hasLedFollow && trick.length < 4) {
+    const rawSameTwoLeader = trickNo > 0 && trick[0]?.card?.rank === '2' && isTeamNap(trick[0].seat, contract);
+    const cheapRuffs = winningCards.filter(c => isTrump(contract, c) && !isRoleCardBase(c, contract) && c.rank !== '2' && !isFace(c));
+    const myTrumpCountFollow = (ctx.hand || legal).filter((c: Card) => isTrump(contract, c)).length;
+    if (cheapRuffs.length > 0 && (rawSameTwoLeader || tierInfo.isZeroSlackSweep || myTrumpCountFollow >= 3)) {
+      return low(cheapRuffs);
+    }
+  }
+  if (trick.length === 4 && pointsInTrick === 0 && tierInfo.isZeroSlackSweep && !avoidAllTake) {
+    const safeZeroSide = winningCards.filter(c => !isTrump(contract, c) && !isRoleCardBase(c, contract) && c.rank !== '2');
+    if (safeZeroSide.length) return low(safeZeroSide);
+    const safeZeroAll = winningCards.filter(c => !isRoleCardBase(c, contract) && c.rank !== '2');
+    if (safeZeroAll.length) return low(safeZeroAll);
   }
   if ((trickNo >= 6 || urgency >= 1.2) && winningCards.length) return low(winningCards);
   return pickWeakestNonCovering({ ...ctx, legal });
@@ -2841,11 +3032,19 @@ function chooseColorAllianceLead(ctx: any): Card | null {
       return singlePressure.slice().sort((a, b) => RANKS.indexOf(b.rank) - RANKS.indexOf(a.rank))[0];
     }
   }
+  const guardPlanColor = analyzeAllianceEndgameGuardPlan({ seat, hand, contract, trickNo, voids, seenIds, trick: [] });
   if (contract.suit !== 'NT') {
     const avoidSuits = [contract.suit, sameColorSuitOf(contract.suit)].filter(Boolean);
     const leadable = legal.filter(c => !avoidSuits.includes(c.suit) && !isFace(c) && (trickNo > 0 || c.rank !== '2') && c.rank !== '2');
     if (leadable.length) {
-      const bySuitLen = SUITS.filter(s => !avoidSuits.includes(s)).map(s => ({ suit: s, cards: leadable.filter(c => c.suit === s) })).filter(x => x.cards.length > 0).sort((a, b) => b.cards.length - a.cards.length);
+      const bySuitLen = SUITS.filter(s => !avoidSuits.includes(s))
+        .map(s => {
+          const info = guardPlanColor.bySuit[s];
+          const tier = !info.isGuardSuit ? 0 : (info.length > info.idealKeepCount ? 1 : (info.length > info.minKeepCount ? 2 : 3));
+          return { suit: s, cards: leadable.filter(c => c.suit === s), tier, prio: info.guardPriority };
+        })
+        .filter(x => x.cards.length > 0)
+        .sort((a, b) => (a.tier - b.tier) || (a.prio - b.prio) || (b.cards.length - a.cards.length));
       if (bySuitLen.length) return bySuitLen[0].cards.sort((a, b) => RANKS.indexOf(a.rank) - RANKS.indexOf(b.rank))[0];
     }
   }
@@ -2858,14 +3057,26 @@ function chooseColorAllianceLead(ctx: any): Card | null {
   const nonVuln = basePool.filter(c => !isAceVulnerableToSameTwo(c, seat, hand, [], trickNo, voids, seenIds).vulnerable);
   const safePool = nonVuln.length ? nonVuln : basePool;
   const fallbackPool = trickNo === 0 && safePool.some(c => c.rank !== '2') ? safePool.filter(c => c.rank !== '2') : safePool;
-  return fallbackPool.slice().sort((a, b) => cardPower(contract, trickNo, a, []) - cardPower(contract, trickNo, b, []))[0];
+  return fallbackPool.slice().sort((a, b) => {
+    const ga = guardPlanColor.getShedPenalty(a, { isLead: true });
+    const gb = guardPlanColor.getShedPenalty(b, { isLead: true });
+    if (ga !== gb) return ga - gb;
+    return cardPower(contract, trickNo, a, []) - cardPower(contract, trickNo, b, []);
+  })[0];
 }
 
 function chooseColorAllianceFollow(ctx: any): Card | null {
   const { legal: originalLegal, trick, trickNo, contract, playedCards, hand } = ctx;
   if (!originalLegal || !originalLegal.length) return null;
   let legal: Card[] = originalLegal;
-  if (trick.some((e: TrickEntry) => e.card.id === '♥Q')) {
+  const mightySaveColorAlly = (trick.some((e: TrickEntry) => e.card.id === '♥Q') && legal.some(c => c.id === '♠A'))
+    ? evaluateDeputyMightyOnNapShadow({ ...ctx, legal })
+    : null;
+  if (mightySaveColorAlly?.shouldActivateNow) {
+    const mCard = legal.find(c => c.id === '♠A');
+    if (mCard) return mCard;
+  }
+  if (trick.some((e: TrickEntry) => e.card.id === '♥Q') && !mightySaveColorAlly?.allowCandidate) {
     const safeLegal = legal.filter(c => c.id !== '♠A');
     if (safeLegal.length > 0) legal = safeLegal;
   }
@@ -2887,7 +3098,10 @@ function chooseColorAllianceFollow(ctx: any): Card | null {
   const current = winningEntry(contract, trickNo, trick, !hasLedC);
   const isAllyWinning = current && isKnownTeammate(ctx.seat, current.seat, contract, hand);
   const pointsInTrick = trick.filter((e: TrickEntry) => isFace(e.card)).length;
-  const winningCards = legal.filter(c => winningEntry(contract, trickNo, [...trick, { seat: ctx.seat, card: c }], false)?.seat === ctx.seat);
+  const winningCards = legal.filter(c => {
+    const w = winningEntry(contract, trickNo, [...trick, { seat: ctx.seat, card: c }], false);
+    return w?.seat === ctx.seat || (c.id === '♠A' && !!mightySaveColorAlly?.allowCandidate && w?.seat === contract.nap);
+  });
   const low = (cards: Card[]) => cards.slice().sort((a, b) => cardPower(contract, trickNo, a, trick) - cardPower(contract, trickNo, b, trick))[0];
   if (isAllyWinning) return followWhenTeamWinning(legal, contract, contract.call ?? null, trick, trickNo, lowX, ctx);
   const seenIds = buildSeenSetFromCtx(ctx);
@@ -3012,7 +3226,9 @@ function chooseColorAllianceFollow(ctx: any): Card | null {
     }
   }
   if (trickNo >= 7) {
-    const absoluteWins = winningCards.filter(c => isAbsoluteWinner(c, contract, trick, playedCards, ctx));
+    const absoluteWins = winningCards
+      .filter(c => isAbsoluteWinner(c, contract, trick, playedCards, ctx))
+      .sort((a, b) => cardPower(contract, trickNo, a, trick) - cardPower(contract, trickNo, b, trick));
     if (absoluteWins.length) return absoluteWins[0];
   }
   if (legal[0]?.suit !== ledSuit) {
@@ -3511,6 +3727,12 @@ function fastRolloutChooseCard(
   const napPts = (points[contract.nap] || 0) + (contract.solo || contract.deputy < 0 ? 0 : (points[contract.deputy] || 0));
   const allyPts = points.reduce((s, p, i) => s + (i !== contract.nap && (contract.solo || i !== contract.deputy) ? p : 0), 0) + allianceKittyPoints;
   const avoidAllTake = onNapSide && contract.num < 20 && allyPts === 0 && napPts >= contract.num;
+  const remFaceSlackRoll = Math.max(0, 20 - contract.num - allyPts);
+  const isZeroSlackSweepRoll = onNapSide && (contract.num >= 20 || (contract.num >= 18 && remFaceSlackRoll === 0));
+  const disableNTConcedeRoll = onNapSide && contract.num >= 18 && (contract.num >= 20 || remFaceSlackRoll <= 1 || allyPts >= 1 || contract.num === 18);
+  const guardPlanRollT = !onNapSide
+    ? analyzeAllianceEndgameGuardPlan({ seat, hand, contract, trickNo, voids, seenIds, trick })
+    : null;
 
   // Lightweight NT winner/loser classification for Mighty tempo-control in rollouts
   const hasMightyInHand = isNT && hand.some(c => c.id === '♠A');
@@ -3521,20 +3743,9 @@ function fastRolloutChooseCard(
 
   // ---- LEAD PLAY ----
   if (trick.length === 0) {
-    // All-take avoidance: lead weakest off-suit non-face non-role card
+    // All-take avoidance: lead a middle spot card so both face cards and low cards stay in hand
     if (avoidAllTake) {
-      let best = legal[0];
-      let bestScore = Infinity;
-      for (const c of legal) {
-        const sc =
-          (isRoleCard(c) ? 500 : 0) +
-          (!isNT && c.suit === trump ? 200 : 0) +
-          (trickNo > 0 && c.rank === '2' ? 120 : 0) +
-          (FACE.includes(c.rank) ? 80 : 0) +
-          RANKS.indexOf(c.rank);
-        if (sc < bestScore) { bestScore = sc; best = c; }
-      }
-      return best;
+      return chooseAllTakeMiddleCard(legal, contract, trickNo) || legal[0];
     }
 
     // Score each candidate lead cleanly
@@ -3554,22 +3765,32 @@ function fastRolloutChooseCard(
       if (trickNo === 0 && c.rank === '2') {
         sc -= 40; // Never waste Same-2 on trick 0
       } else if (trickNo > 0 && c.rank === '2' && !isT) {
-        // Same-2 lead if nobody void in suit
+        // Same-2 lead if nobody void in suit; hold naked '2' without same-suit master early!
         let anyVoid = false;
         for (let s = 0; s < 5; s++) { if (s !== seat && voids[s]?.[c.suit]) { anyVoid = true; break; } }
-        if (!anyVoid) {
-          const hasSameAce = hand.some(h => h.suit === c.suit && h.rank === 'A' && h.id !== '♠A');
-          sc += hasSameAce ? 26 : 14;
+        const hasSameAce = hand.some(h => h.suit === c.suit && h.rank === 'A' && h.id !== '♠A');
+        const hasSameKingTop = !hasSameAce && hand.some(h => h.suit === c.suit && h.rank === 'K') && !!seenIds?.has(`${c.suit}A`);
+        const hasSameMasterRoll = hasSameAce || hasSameKingTop;
+        if (!anyVoid && (hasSameMasterRoll || isDeputy || trickNo >= 7)) {
+          sc += hasSameMasterRoll ? 28 : (isDeputy ? 22 : 12);
+        } else if (!hasSameMasterRoll && trickNo <= 6) {
+          sc -= 14;
         }
       }
 
       if (isNT && ntClass && ntWinnerIds && ntWinnerSuits) {
         const isCashWinner = ntWinnerIds.has(c.id);
+        if (isDeputy && extraCtx?.depSuitScores && c.id !== '♠A') {
+          const nScRoll = extraCtx.depSuitScores[c.suit] ?? 0;
+          if (nScRoll >= 70) sc += 42;
+          else if (nScRoll > 0) sc += Math.min(36, 12 + nScRoll * 0.35);
+          else if (nScRoll < 0) sc += Math.max(-50, nScRoll * 0.5);
+        }
         if (hasMightyInHand) {
           if (c.id === '♠A') {
             sc -= 90; // Never waste ♠A on lead in NT while other cards exist
-          } else if (ntPlannedLoserCount > 0) {
-            // CONCEDE_LOSERS: duck low non-face planned losers from non-winner suits first
+          } else if (ntPlannedLoserCount > 0 && !disableNTConcedeRoll) {
+            // CONCEDE_LOSERS (<= 17): duck low non-face planned losers from non-winner suits first
             if (!isCashWinner && !face && !role) {
               sc += 28 - rIdx * 0.4 + (ntWinnerSuits.has(c.suit) ? 0 : 8);
             } else if (isCashWinner) {
@@ -3578,13 +3799,16 @@ function fastRolloutChooseCard(
               sc -= 12;
             }
           } else {
-            // RECLAIM_AND_RUNOUT: all non-♠A cards are cashable top winners -> cash them first, keep ♠A last!
-            if (isCashWinner) sc += 34 + rIdx * 0.5;
+            // RECLAIM_AND_RUNOUT / 18-20 sweep: cash winners first, or establish KQ/QJ/KJ, keep ♠A last!
+            if (isCashWinner) sc += 36 + rIdx * 0.5;
+            else if (disableNTConcedeRoll && face && !role && rIdx >= 9) sc += 16 + rIdx * 0.4;
           }
         } else {
           // Post-reclaim (no ♠A): cash guaranteed top winners cleanly (including promoted K/Q/J/10!)
           if (isCashWinner) {
-            sc += (ntPlannedLoserCount === 0 ? 36 : 22) + rIdx * 0.5;
+            sc += (ntPlannedLoserCount === 0 || disableNTConcedeRoll ? 36 : 22) + rIdx * 0.5;
+          } else if (disableNTConcedeRoll && face && !role && rIdx >= 9) {
+            sc += 14 + rIdx * 0.4;
           } else if (!face && !role && c.rank !== '2') {
             sc += 8 - rIdx * 0.3;
           } else if (face && !role) {
@@ -3614,7 +3838,9 @@ function fastRolloutChooseCard(
           }
           if (face && c.rank !== 'A' && !role && !isT && !voids[contract.nap]?.[c.suit]) sc -= 10;
         } else {
-          if (napHunt && (isT || role)) {
+          if (!isNT && trump === '♠' && trickNo === 0 && seat === contract.nap && c.id === '♠A') {
+            sc += 78;
+          } else if (napHunt && (isT || role)) {
             if (isTrumpJ(c, contract)) sc += 48;
             else if (isSameColorJ(c, contract)) sc += 40;
             else if (isT && c.rank === 'A' && trickNo === 0) sc += 52;
@@ -3648,6 +3874,9 @@ function fastRolloutChooseCard(
           sc -= (!voids[contract.nap]?.[trump]) ? 58 : 12;
         }
         if (face && c.rank !== 'A' && !role) sc -= 10;
+        if (guardPlanRollT && !isT && !role && !voids[contract.nap]?.[c.suit]) {
+          sc -= guardPlanRollT.getShedPenalty(c, { isLead: true }) * 0.25;
+        }
       }
 
       if (sc > bestScore) {
@@ -3665,9 +3894,29 @@ function fastRolloutChooseCard(
   const hasMighty = trick.some(e => e.card.id === '♠A');
   const hasShadow = trick.some(e => e.card.id === '♥Q');
 
-  // Filter out suicide ♠A onto ♥Q and killing teammate ♠A with ♥Q
+  // Filter out suicide ♠A onto ♥Q (except Deputy rescuing Napoleon's losing ♥Q) and killing teammate ♠A with ♥Q
   let pool = legal;
-  if (hasShadow && pool.length > 1) {
+  const mightySaveRoll = (hasShadow && isDeputy && !avoidAllTake && pool.some(c => c.id === '♠A'))
+    ? evaluateDeputyMightyOnNapShadow({
+        seat,
+        hand,
+        legal: pool,
+        trick,
+        trickNo,
+        contract,
+        points,
+        allianceKittyPoints,
+        voids,
+        seenIds,
+        playedCards: extraCtx?.playedCards,
+        discardedKitty: extraCtx?.discardedKitty,
+      })
+    : null;
+  if (mightySaveRoll?.shouldActivateNow) {
+    const mCard = pool.find(c => c.id === '♠A');
+    if (mCard) return mCard;
+  }
+  if (hasShadow && pool.length > 1 && !mightySaveRoll?.allowCandidate) {
     const safe = pool.filter(c => c.id !== '♠A');
     if (safe.length) pool = safe;
   }
@@ -3697,21 +3946,24 @@ function fastRolloutChooseCard(
   let bestNonWinSafeScore = Infinity;
   let bestFeedFace: Card | null = null;
   let bestFeedRank = -1;
+  const nonWinningPoolRoll: Card[] = [];
 
   for (let i = 0; i < pool.length; i++) {
     const c = pool[i];
     const testTrick = [...trick, { seat, card: c }];
     const pow = cardPower(contract, trickNo, c, testTrick, false);
-    const beats = pow > curWinPow;
+    const beats = (hasShadow && c.id === '♠A')
+      ? (!!mightySaveRoll?.allowCandidate && !allyWinning)
+      : (pow > curWinPow);
     const role = isRoleCard(c);
     const face = FACE.includes(c.rank);
     const rIdx = RANKS.indexOf(c.rank);
 
     if (beats) {
       let cost = 40 + rIdx * 3 - (face ? 7 : 0);
-      if (c.id === '♠A') cost = 1000;
+      if (c.id === '♠A') cost = (hasShadow ? !!mightySaveRoll?.allowCandidate : ((seenIds?.has('♥Q') ?? false) || hand.some(h => h.id === '♥Q') || isLast)) ? 860 : 1000;
       else if (c.id === '♥Q') cost = 920;
-      else if (!isNT && c.rank === 'J' && c.suit === trump) cost = 860;
+      else if (!isNT && c.rank === 'J' && c.suit === trump) cost = 830;
       else if (!isNT && c.rank === 'J' && c.suit === sameColor) cost = 800;
       else if (c.rank === '2') cost = 360;
       else if (!isNT && c.suit === trump) cost = 200 + rIdx * 5 - (face ? 5 : 0);
@@ -3721,10 +3973,12 @@ function fastRolloutChooseCard(
       }
       if (cost < cheapestWinCost) { cheapestWinCost = cost; cheapestWin = c; }
     } else {
+      nonWinningPoolRoll.push(c);
       // Safe non-winning discard score (lower is better to throw)
       let dumpScore = (role ? 800 : 0) + (face ? 250 : 0) + (c.rank === 'A' ? 360 : 0) + (!isNT && c.suit === trump && c.rank === 'A' ? 120 : 0) + (c.rank === '2' ? 120 : 0) + (!isNT && c.suit === trump ? 60 : 0) + rIdx;
       if (isNT && ntWinnerIds && ntWinnerIds.has(c.id)) dumpScore += 180; // never throw a cashable winner if a loser exists
       if (isNT && ntWinnerSuits && ntWinnerSuits.has(c.suit)) dumpScore += 20;
+      if (guardPlanRollT) dumpScore += guardPlanRollT.getShedPenalty(c, { trickLedSuit: trick[0].card.suit, isOffSuitDiscard: !hasLedRollT });
       if (dumpScore < bestNonWinSafeScore) { bestNonWinSafeScore = dumpScore; bestNonWinSafe = c; }
 
       // Ally feed face candidate: smear dead non-master losers (10/J/Q, or non-master side K),
@@ -3811,9 +4065,9 @@ function fastRolloutChooseCard(
     }
   }
 
-  // Case 1: All-take avoidance -> duck whenever possible
-  if (avoidAllTake && (trickPts > 0 || !allyWinning) && bestNonWinSafe) {
-    return bestNonWinSafe;
+  // Case 1: All-take avoidance -> duck with a middle card whenever possible to preserve faces & low cards
+  if (avoidAllTake && (trickPts > 0 || !allyWinning) && (nonWinningPoolRoll.length > 0 || bestNonWinSafe)) {
+    return chooseAllTakeMiddleCard(nonWinningPoolRoll, contract, trickNo) || bestNonWinSafe!;
   }
 
   // Case 2: Teammate currently winning
@@ -3876,12 +4130,23 @@ function fastRolloutChooseCard(
         ? sameTwoFeedRoll.safeToFeedKingOnSameTwo
         : sameTwoFeedRoll.safeToFeedOnSameTwo
     );
+    const depFeedToNapRoll =
+      isDeputy &&
+      curW.seat === contract.nap &&
+      (
+        curWinPow >= 5000 ||
+        curWMasterRoll ||
+        (trick.length >= 2 && curWinPow >= 3010) ||
+        (trick.length === 1 && curWinPow >= 3012 && !hasLedRollT) ||
+        (trick.length >= 3 && curWinPow >= 3008)
+      );
     const safeToFeed =
       isLast ||
       (sameTwoFeedRollOK && (
         sameTwoFeedRoll.safeToFeedOnSameTwo ||
         allEnemiesPlayedRollout ||
         curWinPow >= 7000 ||
+        depFeedToNapRoll ||
         (curWinPow >= 5000 && (trick.length >= 3 || (!onNapSide && !napMayRuffRoll))) ||
         (!onNapSide && !napMayRuffRoll && (
           curWMasterRoll ||
@@ -3908,10 +4173,10 @@ function fastRolloutChooseCard(
     if (isNT && hasMightyInHand && cheapestWin.id === '♠A' && ntClass) {
       const hqSafe = !hasShadow && (isLast || (seenIds?.has('♥Q') ?? false) || hand.some(c => c.id === '♥Q'));
       const runoutAllTakeRisk = onNapSide && contract.num < 20 && allyPts === 0;
-      if (ntPlannedLoserCount === 0 && hqSafe && !avoidAllTake && !runoutAllTakeRisk) {
+      if (hqSafe && !avoidAllTake && !runoutAllTakeRisk && (ntPlannedLoserCount === 0 || (disableNTConcedeRoll && (isZeroSlackSweepRoll || trickPts >= 1)))) {
         return cheapestWin;
       }
-      if (ntPlannedLoserCount > 0 && bestNonWinSafe && !FACE.includes(bestNonWinSafe.rank) && !isRoleCard(bestNonWinSafe)) {
+      if (!disableNTConcedeRoll && ntPlannedLoserCount > 0 && bestNonWinSafe && !FACE.includes(bestNonWinSafe.rank) && !isRoleCard(bestNonWinSafe)) {
         const contractCritical = onNapSide
           ? (allyPts + trickPts > 20 - contract.num)
           : (napPts + trickPts >= contract.num && !(contract.num < 20 && napPts + trickPts >= 20));
@@ -3935,24 +4200,58 @@ function fastRolloutChooseCard(
       trickNo,
     });
     if (onNapSide && !avoidAllTake && nearCritRoll.mustWinCritical) {
-      if (isDeputy && !isLast) {
-        const trumpJAccountedRoll = !isNT && (hand.some(h => h.rank === 'J' && h.suit === trump) || !!seenIds?.has(`${trump}J`));
+      let enemiesBehindRoll = false;
+      if (!isLast) {
+        for (let k = trick.length + 1; k < 5; k++) {
+          if (!isTeammateSeat((trick[0].seat + k) % 5)) { enemiesBehindRoll = true; break; }
+        }
+      }
+      if (enemiesBehindRoll) {
+        const ctxRollAbs = {
+          seat,
+          hand,
+          trick,
+          trickNo,
+          contract,
+          voids,
+          seenIds,
+          playedCards: extraCtx?.playedCards || [],
+        };
+        let bestAbsRoll: Card | null = null;
+        let bestAbsPowRoll = Infinity;
+        for (let i = 0; i < pool.length; i++) {
+          const c = pool[i];
+          const p = cardPower(contract, trickNo, c, [...trick, { seat, card: c }], true);
+          const beats = (hasShadow && c.id === '♠A')
+            ? (!!mightySaveRoll?.allowCandidate && !allyWinning)
+            : (p > curWinPow);
+          if (!beats) continue;
+          if (!isAbsoluteWinner(c, contract, trick, extraCtx?.playedCards || [], ctxRollAbs)) continue;
+          if (p < bestAbsPowRoll) { bestAbsPowRoll = p; bestAbsRoll = c; }
+        }
+        if (bestAbsRoll) return bestAbsRoll;
+
         const cheapestPowRoll = cardPower(contract, trickNo, cheapestWin, [...trick, { seat, card: cheapestWin }], true);
-        if (cheapestPowRoll < (trumpJAccountedRoll ? 7000 : 8000)) {
-          const solidRoll = pool.find(c =>
-            cardPower(contract, trickNo, c, [...trick, { seat, card: c }], true) > curWinPow &&
-            ((!isNT && c.rank === 'J' && (c.suit === trump || c.suit === sameColor)) ||
-              (c.id === '♠A' && !hasShadow && ((seenIds?.has('♥Q') ?? false) || hand.some(h => h.id === '♥Q') || cheapestPowRoll < 5000))),
-          );
-          if (solidRoll) return solidRoll;
+        if (cheapestPowRoll < 7000) {
+          const fallbackSolidRoll = pool
+            .filter(c => {
+              const p = cardPower(contract, trickNo, c, [...trick, { seat, card: c }], true);
+              if (hasShadow && c.id === '♠A') return !!mightySaveRoll?.allowCandidate && !allyWinning;
+              if (p <= curWinPow) return false;
+              return (!isNT && c.rank === 'J' && c.suit === sameColor) ||
+                (c.id === '♠A' && (cheapestPowRoll < 5000 || !!mightySaveRoll?.allowCandidate));
+            })
+            .sort((a, b) => cardPower(contract, trickNo, a, [...trick, { seat, card: a }], true) - cardPower(contract, trickNo, b, [...trick, { seat, card: b }], true))[0];
+          if (fallbackSolidRoll) return fallbackSolidRoll;
         }
       }
       return cheapestWin;
     }
 
-    // Always win on 2+ pts, or 1+ pt with cheap winner, or if forced to donate a face card, or 5th-seat free point
+    // Always win on 2+ pts, or 1+ pt with cheap winner, or if forced to donate a face card, or 5th-seat free point / zero-slack sweep lead hold
     if (trickPts >= 2) return cheapestWin;
     if (trickPts >= 1 && (cheapestWinCost < 750 || trickNo >= 6 || nonWinIsFace)) return cheapestWin;
+    if (isLast && trickPts === 0 && isZeroSlackSweepRoll && cheapestWinCost < 400 && !avoidAllTake) return cheapestWin;
     if (isLast && trickPts === 0 && FACE.includes(cheapestWin.rank) && !isRoleCard(cheapestWin) && !avoidAllTake) return cheapestWin;
     if (nonWinIsFace && cheapestWinCost < 750) return cheapestWin;
   }
@@ -4209,6 +4508,9 @@ function computeRootPriors(ctx: any, legal: Card[]): Record<string, number> {
   const mightyEscapePrior = (trick.length > 0 && trickNo >= 6 && legal.some(c => c.id === '♠A'))
     ? evaluateDeputyMightyEscapeOnAllyWin({ ...ctx, legal, seenIds })
     : null;
+  const mightySavePrior = (trick.length > 0 && hasShadow && legal.some(c => c.id === '♠A'))
+    ? evaluateDeputyMightyOnNapShadow({ ...ctx, legal, seenIds })
+    : null;
 
   const isDeputyPrior = !!contract && !contract.solo && seat !== contract.nap && (
     (contract.revealedCall && seat === contract.deputy) ||
@@ -4265,26 +4567,53 @@ function computeRootPriors(ctx: any, legal: Card[]): Record<string, number> {
     contract.call?.rank === '2' &&
     legal.some(lc => lc.suit !== contract.call!.suit && lc.id !== '♠A');
 
+  const midAllTakePriorCard = avoidAllTakePrior ? chooseAllTakeMiddleCard(legal, contract, trickNo) : null;
+  const tierInfoPrior = contract
+    ? evaluateContractPlayTier({
+        contract,
+        seat,
+        hand,
+        points: ptsPrior,
+        allianceKittyPoints: ctx.allianceKittyPoints || 0,
+        allyPts: allyPtsPrior,
+        onNapSide: onNapSidePrior,
+      })
+    : null;
+
   for (const c of legal) {
     let logit = 0;
     if (heurId === c.id) logit += 1.25;
     if (taRecId === c.id) logit += 1.1;
     if (twoAceCard && twoAceCard.id === c.id) logit += 1.5;
     if (mustCall17Prior && mustCall17Prior.id === c.id) logit += 3.5;
-    if (napPlayStylePrior && napPlayStylePrior.card.id === c.id && !(hasAvoidTwoCallTrick0Prior && c.suit === contract!.call!.suit)) logit += 2.2;
+    if (midAllTakePriorCard && midAllTakePriorCard.id === c.id) logit += 1.6;
+    if (napPlayStylePrior && napPlayStylePrior.card.id === c.id && !(hasAvoidTwoCallTrick0Prior && c.suit === contract!.call!.suit && !(trumpSuit === '♠' && c.id === '♠A'))) logit += 2.2;
+    if (isColor && trumpSuit === '♠' && trickNo === 0 && trick.length === 0 && isNapSeat && !avoidAllTakePrior && c.id === '♠A') logit += 2.8;
     if (comboBoostIds.has(c.id)) logit += 0.35;
     if (hasMighty && c.id === '♥Q') logit += 2.2;
-    if (hasShadow && c.id === '♠A' && !mustWinCriticalPrior) logit -= 3.0;
+    if (hasShadow && c.id === '♠A' && !mustWinCriticalPrior && !mightySavePrior?.allowCandidate) logit -= 3.0;
+    if (c.id === '♠A' && mightySavePrior?.allowCandidate) {
+      logit += mightySavePrior.shouldActivateNow ? 4.2 : 0.6;
+    }
     if (c.id === '♠A' && mightyEscapePrior?.allowCandidate) {
       logit += mightyEscapePrior.shouldOvertakeNow ? 2.6 : 0.9;
     }
-    if (hasAvoidTwoCallTrick0Prior && c.suit === contract!.call!.suit) logit -= 2.8;
+    if (hasAvoidTwoCallTrick0Prior && c.suit === contract!.call!.suit && !(trumpSuit === '♠' && c.id === '♠A')) logit -= 2.8;
     if (mustWinCriticalPrior && contract) {
       const tt = [...trick, { seat, card: c }];
       const p = cardPower(contract, trickNo, c, tt, false);
-      if (p > curWinPowPrior) {
+      const beatsCritPrior = (hasShadow && c.id === '♠A')
+        ? !!mightySavePrior?.allowCandidate
+        : (p > curWinPowPrior);
+      if (beatsCritPrior) {
+        const isAbs = isAbsoluteWinner(c, contract, trick, ctx.playedCards || [], { ...ctx, seenIds });
         const isSolid = isRoleCardBase(c, contract) || p >= 7000 || (c.rank === 'A' && !isAceVulnerableToSameTwo(c, seat, hand, trick, trickNo, ctx.voids, seenIds).vulnerable);
-        logit += (enemiesBehindPrior.length > 0 && isSolid) ? 4.8 : 4.0;
+        if (isAbs) {
+          const costScale = Math.max(0, 1.0 - p / 12000);
+          logit += 4.6 + costScale;
+        } else {
+          logit += (enemiesBehindPrior.length > 0 && isSolid) ? 4.3 : 3.8;
+        }
       } else {
         logit -= 3.5;
       }
@@ -4353,19 +4682,34 @@ function computeRootPriors(ctx: any, legal: Card[]): Record<string, number> {
       } else if (isNapSeat) {
         const callingTrumpJPrior = !contract.solo && !contract.revealedCall && contract.call?.id === `${trumpSuit}J` && !seenIds.has(`${trumpSuit}J`);
         const hasOrSeenTrumpJPrior = hand.some(h => h.id === `${trumpSuit}J`) || seenIds.has(`${trumpSuit}J`);
+        const hasOrSeenSameColorJPrior = hand.some(h => h.id === `${sameColorSuit}J`) || seenIds.has(`${sameColorSuit}J`);
+        const hasMasterTrumpPrior = hand.some(h =>
+          h.id !== '♠A' && h.rank !== '2' && (
+            isTrumpJ(h, contract) ||
+            (isSameColorJ(h, contract) && hasOrSeenTrumpJPrior) ||
+            (h.suit === trumpSuit && hasOrSeenTrumpJPrior && hasOrSeenSameColorJPrior && (() => {
+              const mr = RANKS.indexOf(h.rank);
+              for (let rr = mr + 1; rr < RANKS.length; rr++) {
+                const hid = `${trumpSuit}${RANKS[rr]}`;
+                if (!seenIds.has(hid) && !hand.some(x => x.id === hid)) return false;
+              }
+              return true;
+            })())
+          ),
+        );
         const connectedTrumpPrior = isT && ((c.rank === 'K' && hand.some(h => h.id === `${trumpSuit}Q`)) || (c.rank === 'Q' && hand.some(h => h.id === `${trumpSuit}10`)));
         const hasSideVoidPrior = SUITS.some(s => s !== trumpSuit && !hand.some(h => h.suit === s));
-        const preserveXruffPrior = hasSideVoidPrior && myTrumpsPrior <= 3 && !hand.some(h => isTrumpJ(h, contract)) && unseenTrumpsPrior >= 3;
-        const strongHuntPrior = unseenTrumpsPrior >= 2 && trickNo <= 4 && myTrumpsPrior >= 4 && !preserveXruffPrior;
+        const preserveXruffPrior = hasSideVoidPrior && myTrumpsPrior <= 3 && !hand.some(h => isTrumpJ(h, contract)) && !hasMasterTrumpPrior && unseenTrumpsPrior >= 3;
+        const strongHuntPrior = unseenTrumpsPrior >= 1 && trickNo <= 5 && (myTrumpsPrior >= 4 || (myTrumpsPrior >= 2 && hasMasterTrumpPrior)) && !preserveXruffPrior;
         if (strongHuntPrior) {
-          if (isT && c.rank === 'A' && trickNo === 0) logit += (callingTrumpJPrior || hand.some(h => h.id === `${trumpSuit}2`)) ? 1.25 : 2.25;
-          else if (isTrumpJ(c, contract)) logit += 2.1;
-          else if (isSameColorJ(c, contract)) logit += callingTrumpJPrior ? 0.1 : (hasOrSeenTrumpJPrior ? 1.85 : 0.7);
-          else if (isT && isSafeSideMasterPrior) logit += 1.75;
+          if (isT && c.rank === 'A') logit += (trickNo === 0 && (callingTrumpJPrior || hand.some(h => h.id === `${trumpSuit}2`))) ? 1.25 : 2.25;
+          else if (isTrumpJ(c, contract)) logit += 2.15;
+          else if (isSameColorJ(c, contract)) logit += callingTrumpJPrior ? 0.1 : (hasOrSeenTrumpJPrior ? 2.0 : 0.7);
+          else if (isT && isSafeSideMasterPrior) logit += 1.95;
           else if (isT && c.rank !== '2' && !aceVuln.vulnerable && (!isFace(c) || (!callingTrumpJPrior && connectedTrumpPrior))) {
             logit += callingTrumpJPrior ? 1.95 : (connectedTrumpPrior ? 1.5 : 1.3);
-          } else if (isT && c.rank !== '2' && !aceVuln.vulnerable) logit += 0.7;
-          else if (!isT && !isSameColorJ(c, contract) && c.id !== '♠A') logit -= 1.2;
+          } else if (isT && c.rank !== '2' && !aceVuln.vulnerable) logit += 0.85;
+          else if (!isT && !isSameColorJ(c, contract) && c.id !== '♠A') logit -= 1.35;
         } else if (trickNo <= 5) {
           // Even outside strict 4-trump hunt, Color Napoleon should extract remaining trumps or lead strong side honors/masters,
           // NEVER open weak side-suit spot cards!
@@ -4517,6 +4861,64 @@ function computeRootPriors(ctx: any, legal: Card[]): Record<string, number> {
       }
     }
 
+    // Deputy safe Napoleon-feed prior (both revealed and unrevealed)
+    if (
+      trick.length > 0 &&
+      contract &&
+      isDeputyPrior &&
+      !avoidAllTakePrior &&
+      curWinPriorEntry &&
+      curWinPriorEntry.seat === contract.nap &&
+      isFace(c) &&
+      !isRoleCardBase(c, contract) &&
+      c.rank !== 'A' &&
+      c.id !== contract.call?.id &&
+      !(c.id === '♥Q' && !seenIds.has('♠A') && !hand.some(h => h.id === '♠A'))
+    ) {
+      const remDepPrior = getRemainingSeats(ctx);
+      const sameTwoDepPrior = evaluateSameTwoAllyFeed({
+        contract,
+        trick,
+        trickNo,
+        curWinCard: curWinPriorEntry.card,
+        hand,
+        legal,
+        voids: ctx.voids,
+        seenIds,
+        playedCards: ctx.playedCards,
+        discardedKitty: visibleDiscardedKitty(ctx),
+        seatsBehind: remDepPrior,
+        onNapSide: true,
+        allEnemiesPlayed: remDepPrior.length === 0,
+      });
+      const isMasterDepPrior = isHighestUnseenInSuit;
+      const curWIsMasterDepPrior = !isRoleCardBase(curWinPriorEntry.card, contract) && (() => {
+        const cwR = RANKS.indexOf(curWinPriorEntry.card.rank);
+        for (let ri = 12; ri > cwR; ri--) {
+          const hid = `${curWinPriorEntry.card.suit}${RANKS[ri]}`;
+          if (!seenIds.has(hid) && !hand.some(h => h.id === hid)) return false;
+        }
+        return true;
+      })();
+      const isVoidLedDepPrior = trick.length > 0 && !legal.some(lc => lc.suit === trick[0].card.suit);
+      const feedAllowedDepRank =
+        !isMasterDepPrior &&
+        (c.rank !== 'K' || !isColor || c.suit !== trumpSuit) &&
+        (!sameTwoDepPrior.isLiveSameTwoWin || (c.rank === 'K' ? sameTwoDepPrior.safeToFeedKingOnSameTwo : sameTwoDepPrior.safeToFeedOnSameTwo));
+      const safeContextDepPrior =
+        trick.length >= 4 ||
+        (sameTwoDepPrior.isLiveSameTwoWin && sameTwoDepPrior.safeToFeedOnSameTwo) ||
+        curWIsMasterDepPrior ||
+        curWinPowPrior >= 7000 ||
+        (curWinPowPrior >= 5000 && (trick.length >= 2 || curWinPowPrior >= 5008)) ||
+        (trick.length >= 2 && curWinPowPrior >= 3010) ||
+        (trick.length === 1 && curWinPowPrior >= 3012 && isVoidLedDepPrior) ||
+        (trick.length >= 3 && curWinPowPrior >= 3008);
+      if (feedAllowedDepRank && safeContextDepPrior) {
+        logit += sameTwoDepPrior.isLiveSameTwoWin ? 2.1 : (c.rank === 'K' ? 1.15 : 1.75);
+      }
+    }
+
     const skipDeputyNTConcede = !isColor && trick.length === 0 && !isNapSeat && onNapSidePrior;
     const skipNapTrick0AKConcede = trickNo === 0 && napPlayStylePrior?.style === 'ak_signal_k';
     if (ntPlan.isActive) {
@@ -4538,6 +4940,13 @@ function computeRootPriors(ctx: any, legal: Card[]): Record<string, number> {
       }
     } else if (ctx.contract?.suit === 'NT' && trick.length === 0 && !skipDeputyNTConcede && ntPlan.plannedLoserCount === 0 && ntPlan.recommendedCashWinner?.id === c.id) {
       logit += 1.8;
+    }
+
+    if (tierInfoPrior?.isZeroSlackSweep && trick.length === 4 && trickPtsPrior === 0 && !avoidAllTakePrior && !allyWinningPrior && contract) {
+      const pSweep = cardPower(contract, trickNo, c, [...trick, { seat, card: c }], false);
+      if (pSweep > curWinPowPrior && !isRoleCardBase(c, contract) && c.rank !== '2') {
+        logit += 1.1;
+      }
     }
 
     scores[c.id] = logit;
@@ -5530,25 +5939,35 @@ export function decideNextBid(
               }
             }
 
-            // Direct monster jump-open (18-20) ONLY on empirically verified super-powerhouses
-            // (normal strong 13-17 hands still open cleanly at 13 to invite partner signals)
-            if (bestVerify.samples >= 8 && effectiveProper >= 18 && !tournamentLeadProtect) {
+            // Direct monster jump-open:
+            //  - 18-20 exact-sweep kitties ALWAYS jump cleanly (including multi-role powerhouses like 9d/9e)
+            //  - 15-17 high-confidence powerhouses jump cleanly ONLY when NOT initiating a multi-suit ROLE_APPEAL chain
+            if (bestVerify.samples >= 8 && (effectiveProper >= 15 || bestVerify.rateSafeCeiling >= 15) && !tournamentLeadProtect) {
               const baseP = bestVerify.pMake[initBid] ?? 0;
               let bestOpenNum = initBid;
-              let bestOpenEv = 2 * (2 * baseP - 1) * (initBid - 12) + 0.14 * computeDeclarationBidExpectedRate(initBid, baseP);
+              let bestOpenEv = 2 * (2 * baseP - 1) * (initBid - 12) + 0.40 * computeDeclarationBidExpectedRate(initBid, baseP);
+              const preAppealSeq = (initBid === 13 && myPriorBids.length === 0)
+                ? planRoleAppealSequence(chosenSuit, effectiveProper, true, null).sequence
+                : [chosenSuit];
+              const minOpenScan = (effectiveProper >= 18) ? Math.max(18, initBid + 1) : Math.max(15, initBid + 1);
               const maxOpenScan = Math.min(20, Math.max(effectiveProper, bestVerify.rateSafeCeiling));
-              for (let n = Math.max(18, initBid + 1); n <= maxOpenScan; n++) {
+              for (let n = minOpenScan; n <= maxOpenScan; n++) {
                 const pN = bestVerify.pMake[n] ?? 0;
                 const kf = bestVerify.kittyFacesByBid?.[n] ?? 0;
-                // Keiteki 18/19/20 Full-Sweep Kitty Principle (empty-board direct jump-open):
-                // - 20: 0 kitty faces + full 10-trick sweep (p >= 68%)
-                // - 19: 1 kitty face discarded + full 10-trick sweep = exact 19, 0% all-take bust (p >= 68%)
-                // - 18: 2 kitty faces discarded + full 10-trick sweep = exact 18, 0% all-take bust (p >= 68%)
-                // Hands with 0 kitty faces that aren't 20-sweeps open cleanly at 13 ("美しい立ち") and step/jump if contested!
-                const matchesExactSweepKitty = (n === 20 && kf === 0) || (n === 19 && kf === 1) || (n === 18 && kf === 2);
-                if (!matchesExactSweepKitty || pN < 0.68) continue;
-                const evN = 2 * (2 * pN - 1) * (n - 12) + 0.14 * computeDeclarationBidExpectedRate(n, pN);
-                if (evN > bestOpenEv + 0.5) {
+                if (n >= 18) {
+                  // Keiteki 18/19/20 Full-Sweep Kitty Principle (empty-board direct jump-open):
+                  const matchesExactSweepKitty = (n === 20 && kf === 0) || (n === 19 && kf === 1) || (n === 18 && kf === 2);
+                  if (!matchesExactSweepKitty || pN < 0.68) continue;
+                } else {
+                  const canJump15to17Open = initBid === 13 && (preAppealSeq.length < 2 || n >= 16 || pN >= 0.52);
+                  if (!canJump15to17Open) continue;
+                  const reqP = n === 17 ? 0.57 : n === 16 ? 0.54 : 0.49;
+                  const meanMargin = n === 17 ? 0.25 : n === 16 ? 0.40 : 0.55;
+                  if (pN < reqP || bestVerify.meanNapPts < n - meanMargin || bestVerify.rateSafeCeiling < n) continue;
+                }
+                const evN = 2 * (2 * pN - 1) * (n - 12) + 0.40 * computeDeclarationBidExpectedRate(n, pN);
+                const edgeReq = n >= 18 ? 0.50 : 0.15;
+                if (evN > bestOpenEv + edgeReq) {
                   bestOpenEv = evN;
                   bestOpenNum = n;
                 }
@@ -5848,10 +6267,10 @@ export function decideNextBid(
 
   if (bestOvercall) {
     const gap = bestOvercall.properBid - currentHigh.num;
-    if (!bestOvercall.partnerBoosted && ((gap <= 1 && bestOvercall.properBid < 16) || round >= 8)) {
+    if (!bestOvercall.partnerBoosted && ((gap <= 1 && bestOvercall.properBid < 15 && bestOvercall.num <= 14) || round >= 8)) {
       try {
         const evResult = evaluateBidOptionsPrecise(hand, currentHigh, params, roundBids, mySeat, openKitty, playedCards, voids, effectiveSignals);
-        if (evResult.bestOption && (evResult.bestOption.ev <= evResult.passEV + 0.02 || (evResult.bestOption.baseEv ?? evResult.bestOption.ev) <= evResult.passEV - 0.06)) {
+        if (evResult.bestOption && (evResult.bestOption.ev <= evResult.passEV + 0.02 || (bestOvercall.num <= 14 && (evResult.bestOption.baseEv ?? evResult.bestOption.ev) <= evResult.passEV - 0.06))) {
           return { type: 'PASS', num: 0, suit: '', intent: 'PASS', properBid: bestOvercall.properBid, reason: `情報統合EV判定でパス有利` };
         }
       } catch {}
@@ -5859,13 +6278,13 @@ export function decideNextBid(
 
     // Grandmaster Rollout Verification & EV-Optimal Power Jump across top-2 distinct suit candidates:
     // 1. Compare top-2 suits (e.g. Color vs NT) so stronger second suit can overtake before committing.
-    // 2. On powerhouse hands (properBid >= 16), jump cleanly to Keiteki EV-maximizing sweep targets; veto unsafe high overbids.
+    // 2. On powerhouse hands (properBid >= 15 or rateSafeCeiling >= 15), step/jump cleanly to Keiteki EV-maximizing targets (15-20); veto unsafe high overbids.
     let jumpedToPowerBid = false;
     if (
       hand.length === 10 &&
       !(params as any)?.disableBidRollout &&
       !tournamentDesperateTrail &&
-      (bestOvercall.properBid >= 16 || bestOvercall.num >= 15 || (openKitty.length === 2 && bestOvercall.num >= 14))
+      (bestOvercall.properBid >= 15 || bestOvercall.num >= 15 || (openKitty.length === 2 && (bestOvercall.num >= 14 || bestOvercall.properBid >= 14 || (bestOvercall.suit === 'NT' && hasMightyCard))))
     ) {
       try {
         const bidBudgetBase = params?.bidTimeBudgetMs ?? 900;
@@ -5891,36 +6310,38 @@ export function decideNextBid(
         if (verified.samples >= 8) {
           const partnerAllowance = bestOvercall.partnerBoosted ? 0.08 : 0;
 
-          // Step A: EV-optimal power jump for truly dominant 16-20 hands (blended Keiteki match EV + declaration rate EV, strictly gated by empirical win rate!)
-          if (bestOvercall.properBid >= 16 && bestOvercall.num < 20) {
+          // Step A: EV-optimal step/jump for strong 15-20 hands (blended Keiteki match EV + declaration rate EV, strictly gated by empirical win rate!)
+          if ((bestOvercall.properBid >= 15 || verified.rateSafeCeiling >= 15 || (bestOvercall.partnerBoosted && bestOvercall.properBid >= 14)) && bestOvercall.num < 20) {
             const baseAllow = bestOvercall.num === 20 ? (verified.pMake[20] >= 0.55 ? Math.min(0.05, partnerAllowance) : 0) : partnerAllowance;
             const baseP = Math.min(0.98, (verified.pMake[bestOvercall.num] ?? 0) + baseAllow);
-            const baseEv = 2 * (2 * baseP - 1) * (bestOvercall.num - 12) + 0.14 * computeDeclarationBidExpectedRate(bestOvercall.num, baseP);
+            const baseEv = 2 * (2 * baseP - 1) * (bestOvercall.num - 12) + 0.40 * computeDeclarationBidExpectedRate(bestOvercall.num, baseP);
             const contestedOrSynergy = bestOvercall.partnerBoosted || currentHigh.num >= 15;
+            const partnerMeanCredit = bestOvercall.partnerBoosted ? 0.75 : 0;
             let bestJumpNum = bestOvercall.num;
             let bestJumpEv = baseEv;
             const maxScan = Math.min(20, Math.max(bestOvercall.properBid, verified.rateSafeCeiling));
-            for (let n = Math.max(16, bestOvercall.num + 1); n <= maxScan; n++) {
+            for (let n = Math.max(15, bestOvercall.num + 1); n <= maxScan; n++) {
               const rawPN = verified.pMake[n] ?? 0;
               const kf = verified.kittyFacesByBid?.[n] ?? 0;
               const allowN = n === 20 ? (rawPN >= 0.55 ? Math.min(0.05, partnerAllowance) : 0) : partnerAllowance;
               const pN = Math.min(0.98, rawPN + allowN);
               const multiTrickJump = n >= bestOvercall.num + 2 && bestOvercall.num <= 14;
               if (multiTrickJump && n <= 17) {
-                // Only jump +2..+4 tricks over a 13-14 contract straight to 16-17 on truly overwhelming powerhouse hands
-                const meanReq = n === 17 ? 17.0 : 16.3;
-                const jumpPFloor = n === 17 ? 0.65 : 0.62;
-                if (verified.meanNapPts < meanReq || pN < jumpPFloor || verified.rateSafeCeiling < n) continue;
+                // Only jump +2..+4 tricks over a 13-14 contract straight to 15-17 on genuinely strong powerhouse hands
+                const meanReq = n === 17 ? 16.2 : n === 16 ? 15.4 : 14.7;
+                const jumpPFloor = n === 17 ? 0.56 : n === 16 ? 0.53 : 0.49;
+                if (verified.meanNapPts + partnerMeanCredit < meanReq || pN < jumpPFloor || (verified.rateSafeCeiling < n && !bestOvercall.partnerBoosted)) continue;
               }
-              // Keiteki 18/19/20 Sweep Principle on overcalls:
-              // 19 with 1 kitty face (0% all-take bust) & 18 with 1-2 kitty faces (0% all-take bust) are clean sweep targets;
-              // 0-face 19 is strictly gated (0.72+) to prevent reckless all-take/overshoot tightropes.
+              // Keiteki 18/19/20 Sweep Principle + 15-17 win-rate floors on overcalls:
               const strictPowerFloor = contestedOrSynergy
-                ? (n >= 20 ? 0.68 : n === 19 ? (kf === 1 ? 0.58 : 0.72) : n === 18 ? (kf >= 1 ? 0.54 : 0.60) : n === 17 ? 0.58 : 0.56)
-                : (n >= 20 ? 0.68 : n === 19 ? (kf === 1 ? 0.60 : 0.74) : n === 18 ? (kf >= 1 ? 0.56 : 0.62) : n === 17 ? 0.60 : 0.58);
+                ? (n >= 20 ? 0.68 : n === 19 ? (kf === 1 ? 0.58 : 0.72) : n === 18 ? (kf >= 1 ? 0.54 : 0.60) : n === 17 ? 0.55 : n === 16 ? 0.52 : 0.47)
+                : (n >= 20 ? 0.68 : n === 19 ? (kf === 1 ? 0.60 : 0.74) : n === 18 ? (kf >= 1 ? 0.56 : 0.62) : n === 17 ? 0.57 : n === 16 ? 0.54 : 0.49);
               if (pN < strictPowerFloor) continue;
-              const evN = 2 * (2 * pN - 1) * (n - 12) + 0.14 * computeDeclarationBidExpectedRate(n, pN);
-              if (evN > bestJumpEv + 0.3) {
+              const overMeanMargin = n === 17 ? 0.25 : n === 16 ? 0.40 : 0.50;
+              if (n <= 17 && verified.meanNapPts + partnerMeanCredit < n - overMeanMargin) continue;
+              const evN = 2 * (2 * pN - 1) * (n - 12) + 0.40 * computeDeclarationBidExpectedRate(n, pN);
+              const minEvEdge = n >= 18 ? 0.25 : 0.15;
+              if (evN > bestJumpEv + minEvEdge) {
                 bestJumpEv = evN;
                 bestJumpNum = n;
               }

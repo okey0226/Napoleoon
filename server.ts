@@ -148,9 +148,8 @@ import {
 const PORT = Number(process.env.PORT || 3000);
 const IS_CLOUD_RUN = Boolean(process.env.K_SERVICE || process.env.K_REVISION);
 const DIST_PATH = path.resolve(process.cwd(), 'dist');
-const IS_PRODUCTION =
-  process.env.NODE_ENV === 'production' ||
-  (IS_CLOUD_RUN && fs.existsSync(path.join(DIST_PATH, 'index.html')));
+const DIST_INDEX_PATH = path.join(DIST_PATH, 'index.html');
+const IS_PRODUCTION = process.env.NODE_ENV === 'production' || IS_CLOUD_RUN;
 
 const FIREBASE_PROJECT_ID = (() => {
   try {
@@ -255,6 +254,11 @@ function loadStore(): StoreData {
       return {
         ...base,
         ...parsed,
+        aiHallOfFame: Array.isArray(parsed.aiHallOfFame)
+          ? [...parsed.aiHallOfFame]
+              .sort((a: any, b: any) => (Number(b?.avg_rating_delta) || 0) - (Number(a?.avg_rating_delta) || 0))
+              .slice(0, 30)
+          : [],
         aiExperience: expEpochValid
           ? { ...base.aiExperience, ...parsed.aiExperience, ruleVersion: AI_RULE_VERSION }
           : base.aiExperience,
@@ -282,11 +286,16 @@ function persistStore() {
   }
 }
 
-const resolvedVapid = resolveVapidKeys(store.vapidKeys);
-const vapidKeys: VapidKeyPair = resolvedVapid.keys;
-if (resolvedVapid.generated) {
-  store.vapidKeys = vapidKeys;
-  persistStore();
+let vapidKeys: VapidKeyPair = { publicKey: '', privateKey: '' };
+try {
+  const resolvedVapid = resolveVapidKeys(store.vapidKeys);
+  vapidKeys = resolvedVapid.keys;
+  if (resolvedVapid.generated) {
+    store.vapidKeys = vapidKeys;
+    persistStore();
+  }
+} catch (e) {
+  console.warn('[notifications] vapid init skipped:', (e as Error).message);
 }
 
 function hashPassword(password: string, salt?: string): { hash: string; salt: string } {
@@ -337,6 +346,8 @@ const simulatorAdapter: SimulatorStorageAdapter = {
   },
   async saveHallOfFame(generation, params, avg_rating_delta) {
     store.aiHallOfFame.push({ generation, params: JSON.stringify(params), avg_rating_delta });
+    store.aiHallOfFame.sort((a, b) => b.avg_rating_delta - a.avg_rating_delta);
+    if (store.aiHallOfFame.length > 30) store.aiHallOfFame.length = 30;
     persistStore();
   },
   async saveExperience(items) {
@@ -349,6 +360,11 @@ const simulatorAdapter: SimulatorStorageAdapter = {
         generation: Math.max(prev?.generation || 0, s.gen),
       };
     }
+    const stateKeys = Object.keys(store.aiExperience.stateCache);
+    if (stateKeys.length > 4000) {
+      stateKeys.sort((a, b) => (store.aiExperience.stateCache[a]?.generation || 0) - (store.aiExperience.stateCache[b]?.generation || 0));
+      for (let i = 0; i < stateKeys.length - 4000; i++) delete store.aiExperience.stateCache[stateKeys[i]];
+    }
     for (const t of items.tacticExp) {
       const k = `${t.tacticId}::${t.situationHash}`;
       const prev = store.aiExperience.tacticExp[k];
@@ -358,6 +374,11 @@ const simulatorAdapter: SimulatorStorageAdapter = {
         wins: (prev?.wins || 0) + t.wins,
         samples: (prev?.samples || 0) + t.samples,
       };
+    }
+    const tacticKeys = Object.keys(store.aiExperience.tacticExp);
+    if (tacticKeys.length > 2500) {
+      tacticKeys.sort((a, b) => (store.aiExperience.tacticExp[a]?.samples || 0) - (store.aiExperience.tacticExp[b]?.samples || 0));
+      for (let i = 0; i < tacticKeys.length - 2500; i++) delete store.aiExperience.tacticExp[tacticKeys[i]];
     }
     for (const b of items.bidTacticExp) {
       const k = `${b.bidTacticId}::${b.situationHash}`;
@@ -370,6 +391,11 @@ const simulatorAdapter: SimulatorStorageAdapter = {
         samples: total,
         sameTwoRisk: total > 0 ? (((prev?.sameTwoRisk || 0) * (prev?.samples || 0) + (b.sameTwoRisk || 0) * b.samples) / total) : 0,
       };
+    }
+    const bidKeys = Object.keys(store.aiExperience.bidTacticExp);
+    if (bidKeys.length > 1500) {
+      bidKeys.sort((a, b) => (store.aiExperience.bidTacticExp[a]?.samples || 0) - (store.aiExperience.bidTacticExp[b]?.samples || 0));
+      for (let i = 0; i < bidKeys.length - 1500; i++) delete store.aiExperience.bidTacticExp[bidKeys[i]];
     }
     if (items.sameTwoEvents.length) {
       store.aiExperience.sameTwoEvents.push(...items.sameTwoEvents);
@@ -547,8 +573,11 @@ app.post('/api/quiz/reset', (req, res) => {
 });
 
 // Internal background COM self-learning state (zero UI clutter)
+// Disable idle background CPU self-play timer by default on Cloud Run / production so health probes stay unblocked.
 const internalSelfLearnEnabled =
-  INTERNAL_SELF_LEARN_CONFIG.enabled && process.env.AI_SELF_LEARN_ENABLED !== 'false';
+  INTERNAL_SELF_LEARN_CONFIG.enabled &&
+  process.env.AI_SELF_LEARN_ENABLED !== 'false' &&
+  (!IS_CLOUD_RUN && !IS_PRODUCTION || process.env.ENABLE_IDLE_SELF_LEARN === 'true');
 let selfLearnRunning = false;
 let selfLearnRuns = 0;
 let selfLearnLastRunAt = 0;
@@ -1641,6 +1670,7 @@ function onlineAuctionDone(m: any, seat: number, customRedealNotice?: string) {
 function onlineDoBid(m: any, seat: number, n: number, s: BidSuit, _solo = false, intent?: string) {
   if (m.phase !== 'auction' || !m.auction.active.includes(seat)) return;
   if (m.auction.requiredBidSeat !== null && m.auction.requiredBidSeat !== seat) return;
+  if (m.auction.approved?.[seat] && intent !== 'forced-stand') return;
   const now = Date.now();
   if (isAuctionBidLocked(m.auction, seat, now)) return;
   const myRoundBids = (m.bidHistory || []).filter((b: any) => b.round === m.round && b.seat === seat && Number(b.num) >= 13);
@@ -1964,7 +1994,10 @@ function onlineFinishRound(m: any) {
   for (let i = 0; i < 5; i++) m.matchScores[i] += sc[i];
 
   const finalRule = m.round >= 10 ? finalAuctionRule(m.matchScores, m.mult) : null;
-  const replayAllLast = !!(finalRule && sc[finalRule.bottomSeat] > 0 && m.matchScores[finalRule.bottomSeat] === m.matchScores[finalRule.fourthSeat]);
+  const lowestScoreAfter = finalRule ? m.matchScores[finalRule.bottomSeat] : 0;
+  const isBottomTiedAfter = !!(finalRule && lowestScoreAfter === m.matchScores[finalRule.fourthSeat]);
+  const bottomTieHasRiser = isBottomTiedAfter && m.matchScores.some((scoreVal: number, seatIdx: number) => scoreVal === lowestScoreAfter && sc[seatIdx] > 0);
+  const replayAllLast = !!(m.round >= 10 && isBottomTiedAfter && bottomTieHasRiser);
   let lastRound = m.round >= 10 && !replayAllLast;
   let forceBreak = false;
   if (replayAllLast) {
@@ -2060,7 +2093,7 @@ function onlineFinishRound(m: any) {
       }))
     : undefined;
   m.result = {
-    round: m.round, made, points, bid: c.num, suit: c.suit, solo: !!c.solo, stake: unit,
+    round: m.round, made, points, bid: c.num, suit: c.suit, solo: !!c.solo, stake: unit, mult: m.mult,
     nap,
     deputy: c.solo ? nap : c.deputy,
     allianceKittyPoints: m.allianceKittyPoints || 0,
@@ -2378,7 +2411,7 @@ function enterOnlineAuctionOrAllLast(m: any, now: number) {
     m.auction = {
       active: summary.eligible,
       approved: [false, false, false, false, false],
-      minBid: summary.normal.minBid,
+      minBid: summary.normal.achievable ? summary.normal.minBid : (summary.soloMin?.achievable ? summary.soloMin.minBid : 20),
       high: { num: 12, suit: '', player: -1, solo: false },
       requiredBidSeat: null,
       version: 0,
@@ -2402,7 +2435,8 @@ function enterOnlineAuctionOrAllLast(m: any, now: number) {
       m.auctionIdleDeadline = 0;
       const confirmTimeoutMs = getAllLastConfirmTimeoutMs(m.kind);
       m.deadline = confirmTimeoutMs > 0 ? now + confirmTimeoutMs : 0;
-      m.notice = 'オーラス（第10局）：最低宣言枚数を確認してください。全員の確認で進行します。';
+      const agPrefix = m.mult > 1 ? `オールグリーン${m.mult}倍：` : '';
+      m.notice = `${agPrefix}オーラス（第10局）：最低宣言枚数を確認してください。全員の確認で進行します。`;
     }
   } else {
     m.phase = 'auction';
@@ -2422,6 +2456,9 @@ function enterOnlineAuctionOrAllLast(m: any, now: number) {
     m.active = -1;
     m.appeal = null;
     m.allLastConfirm = null;
+    if (m.mult > 1) {
+      m.notice = `オールグリーン（絵札なし）により${m.mult}倍！ 一斉競り開始：いつでも宣言・承認できます。`;
+    }
     startOnlineAuctionIdleTimer(m, now);
     m.turnStartAt = 0;
     m.deadline = 0;
@@ -2429,7 +2466,7 @@ function enterOnlineAuctionOrAllLast(m: any, now: number) {
   }
 }
 
-setInterval(() => {
+const matchTickTimer = setInterval(() => {
   const now = Date.now();
   for (const m of matches.values()) {
     const timedMatch = hasMatchTimeLimit(m.kind);
@@ -2513,6 +2550,7 @@ setInterval(() => {
     }
   }
 }, 300);
+matchTickTimer.unref();
 
 // WebSocket ping/pong heartbeat to clean up dead sockets & keep proxy connections alive
 const wsHeartbeat = setInterval(() => {
@@ -2525,6 +2563,7 @@ const wsHeartbeat = setInterval(() => {
     try { conn.ws.ping(); } catch {}
   }
 }, 25000);
+wsHeartbeat.unref();
 
 function detachFromActiveMatch(connId: string) {
   const mId = connMatch.get(connId);
@@ -3235,6 +3274,62 @@ wss.on('connection', (ws) => {
 // Vite Dev Middleware or Static Production Serving on Port 3000
 // ============================================================
 async function start() {
+  // GCP / Cloud Run load-balancer friendly keep-alive timeouts
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
+  server.on('error', (err) => {
+    console.error('[server] HTTP server error:', err);
+  });
+
+  let viteMiddleware: ((req: express.Request, res: express.Response, next: express.NextFunction) => void) | null = null;
+  if (!IS_PRODUCTION) {
+    app.use((req, res, next) => {
+      if (viteMiddleware) {
+        viteMiddleware(req, res, next);
+      } else if (req.path === '/') {
+        res.status(200).type('html').send('<!doctype html><html><head><title>Napoleon</title></head><body>Starting...</body></html>');
+      } else {
+        next();
+      }
+    });
+  } else {
+    if (fs.existsSync(DIST_PATH)) {
+      app.use(
+        express.static(DIST_PATH, {
+          index: false,
+          setHeaders: (res, filePath) => {
+            if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+              res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+            } else {
+              res.setHeader('Cache-Control', 'no-cache');
+            }
+          },
+        }),
+      );
+    }
+    app.get('*', (req, res) => {
+      if (req.path.startsWith('/api/')) {
+        res.status(404).json({ error: 'Not found' });
+        return;
+      }
+      if (fs.existsSync(DIST_INDEX_PATH)) {
+        res.setHeader('Cache-Control', 'no-cache');
+        res.sendFile(DIST_INDEX_PATH);
+        return;
+      }
+      res.status(200).type('html').send('<!doctype html><html><head><title>Napoleon</title></head><body>OK</body></html>');
+    });
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(PORT, '0.0.0.0', () => {
+      server.removeListener('error', reject);
+      console.log(`Napoleon server running at http://localhost:${PORT} (${IS_PRODUCTION ? 'production' : 'development'})`);
+      resolve();
+    });
+  });
+
   if (!IS_PRODUCTION) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -3255,33 +3350,8 @@ async function start() {
       ],
       appType: 'spa',
     });
-    app.use(vite.middlewares);
-  } else {
-    app.use(
-      express.static(DIST_PATH, {
-        index: false,
-        setHeaders: (res, filePath) => {
-          if (filePath.includes(`${path.sep}assets${path.sep}`)) {
-            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-          } else {
-            res.setHeader('Cache-Control', 'no-cache');
-          }
-        },
-      }),
-    );
-    app.get('*', (req, res) => {
-      if (req.path.startsWith('/api/')) {
-        res.status(404).json({ error: 'Not found' });
-        return;
-      }
-      res.setHeader('Cache-Control', 'no-cache');
-      res.sendFile(path.join(DIST_PATH, 'index.html'));
-    });
+    viteMiddleware = vite.middlewares;
   }
-
-  server.listen(PORT, '0.0.0.0', () => {
-    console.log(`Napoleon server running at http://localhost:${PORT} (${IS_PRODUCTION ? 'production' : 'development'})`);
-  });
 
   // Idle-aware internal background COM self-play evolution
   let selfLearnInitialTimer: ReturnType<typeof setTimeout> | null = null;
@@ -3328,17 +3398,25 @@ async function start() {
   }, 60_000);
   queueSweeperTimer.unref();
 
+  let shuttingDown = false;
   const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     console.log(`[server] received ${signal}, shutting down gracefully...`);
     if (selfLearnInitialTimer) clearTimeout(selfLearnInitialTimer);
     if (selfLearnIntervalTimer) clearInterval(selfLearnIntervalTimer);
+    clearInterval(matchTickTimer);
     clearInterval(queueSweeperTimer);
     clearInterval(wsHeartbeat);
     persistStore();
+    for (const conn of conns.values()) {
+      try { conn.ws.terminate(); } catch {}
+    }
     wss.close(() => {
       server.close(() => process.exit(0));
+      server.closeAllConnections?.();
     });
-    setTimeout(() => process.exit(0), 5000).unref();
+    setTimeout(() => process.exit(0), 2000).unref();
   };
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('SIGINT', () => shutdown('SIGINT'));

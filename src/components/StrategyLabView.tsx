@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ArrowLeft, Brain, Play, Sparkles, TrendingUp } from 'lucide-react';
+import { ArrowLeft, Brain, Calculator, Layers, MessageSquareText, Play, Sparkles, TrendingUp } from 'lucide-react';
 import { apiUrl } from '../utils/network.ts';
 import { AiExplainPanel } from './AiExplainPanel.tsx';
 import { ComboAnalysisPanel } from './ComboAnalysisPanel.tsx';
@@ -25,8 +25,21 @@ interface StrategyRow {
 }
 
 type InsightItem = string | { title?: string; detail?: string };
+type LabDepartmentId = 'same-two' | 'combo' | 'explain' | 'evolution';
+
+const LAB_DEPARTMENTS: Array<{
+  id: LabDepartmentId;
+  label: string;
+  subtitle: string;
+}> = [
+  { id: 'same-two', label: '同2確率', subtitle: '同2成立・スート確率計算' },
+  { id: 'combo', label: 'コンボ分析', subtitle: 'スート枚数・相手落ち判定' },
+  { id: 'explain', label: 'AI思考解説', subtitle: 'リード・展開指針の診断' },
+  { id: 'evolution', label: '自己対戦・進化', subtitle: 'バッチ学習・戦績・傾向' },
+];
 
 export function StrategyLabView({ onBack, onWeightsUpdated }: StrategyLabViewProps) {
+  const [activeDept, setActiveDept] = useState<LabDepartmentId>('same-two');
   const [strategies, setStrategies] = useState<StrategyRow[]>([]);
   const [insights, setInsights] = useState<InsightItem[]>([]);
   const [hallCount, setHallCount] = useState(0);
@@ -97,6 +110,16 @@ export function StrategyLabView({ onBack, onWeightsUpdated }: StrategyLabViewPro
     }
   };
 
+  const renderDeptIcon = (id: LabDepartmentId, active: boolean) => {
+    const cls = `w-4 h-4 shrink-0 ${active ? 'text-[#0c2019]' : 'text-[#83e3b4]'}`;
+    if (id === 'same-two') return <Calculator className={cls} />;
+    if (id === 'combo') return <Layers className={cls} />;
+    if (id === 'explain') return <MessageSquareText className={cls} />;
+    return <Brain className={cls} />;
+  };
+
+  const activeMeta = LAB_DEPARTMENTS.find(d => d.id === activeDept) || LAB_DEPARTMENTS[0];
+
   return (
     <div className="min-h-[100dvh] px-4 sm:px-8 py-6 max-w-5xl mx-auto">
       <div className="flex items-center justify-between gap-4 mb-5">
@@ -111,139 +134,185 @@ export function StrategyLabView({ onBack, onWeightsUpdated }: StrategyLabViewPro
         <span className="font-mono-num text-xs text-[#e1bc70]">殿堂入り戦略: {hallCount}</span>
       </div>
 
-      <h1 className="font-display text-3xl sm:text-4xl font-bold text-white mb-5">AI戦略ラボ</h1>
-
-      {/* Interactive Same-2 Situation Probability Calculator */}
-      <SameTwoCalcPanel />
-
-      {/* Interactive Suit Combo & Opponent Card-Drop Simulator Panel */}
-      <ComboAnalysisPanel />
-
-      {/* Interactive AI Decision Explainer (Lead Suit / Weak Suit / Strong Ace) */}
-      <AiExplainPanel />
-
-      {/* Self-Play Batch Runner */}
-      <section className="mb-5 p-4 sm:p-5 rounded-xl border border-[#e1bc70]/35 bg-[#0d2720] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2 mb-5">
         <div>
-          <h2 className="text-base font-bold text-white flex items-center gap-2">
-            <Brain className="w-4 h-4 text-[#83e3b4]" />
-            自己対戦
-          </h2>
-          {statusMsg && <p className="text-xs text-[#f4d78e] mt-1">{statusMsg}</p>}
-        </div>
-        <div className="flex items-center gap-2 w-full sm:w-auto shrink-0">
-          <select
-            value={matchCount}
-            onChange={e => setMatchCount(Number(e.target.value))}
-            aria-label="対戦数"
-            className="min-h-[44px] flex-1 sm:flex-initial px-3 py-2 rounded-lg border border-white/15 bg-[#081a15] text-sm sm:text-xs text-white"
-          >
-            <option value={1}>1マッチ (10局)</option>
-            <option value={2}>2マッチ (20局)</option>
-            <option value={3}>3マッチ (30局)</option>
-            <option value={5}>5マッチ (50局)</option>
-          </select>
-          <button
-            type="button"
-            disabled={running}
-            onClick={handleRunSelfPlay}
-            className="min-h-[44px] flex-1 sm:flex-initial flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-[#e1bc70] hover:bg-[#edd08b] disabled:opacity-45 text-[#0c2019] font-bold text-xs whitespace-nowrap"
-          >
-            <Play className="w-3.5 h-3.5" />
-            {running ? '実行中...' : '実行'}
-          </button>
-        </div>
-      </section>
-
-      {/* Experience Cache Counters */}
-      <div className="grid grid-cols-3 gap-3 mb-5">
-        <div className="p-3.5 sm:p-4 rounded-xl border border-white/10 bg-[#0b231c]">
-          <div className="text-xs text-[#9cb0a5]">盤面キャッシュ</div>
-          <div className="font-mono-num text-2xl font-bold text-white mt-1">
-            {experience?.stateCount ?? 0}
-          </div>
-        </div>
-        <div className="p-3.5 sm:p-4 rounded-xl border border-white/10 bg-[#0b231c]">
-          <div className="text-xs text-[#9cb0a5]">プレイ戦術</div>
-          <div className="font-mono-num text-2xl font-bold text-[#83e3b4] mt-1">
-            {experience?.tacticCount ?? 0}
-          </div>
-        </div>
-        <div className="p-3.5 sm:p-4 rounded-xl border border-white/10 bg-[#0b231c]">
-          <div className="text-xs text-[#9cb0a5]">競り戦術</div>
-          <div className="font-mono-num text-2xl font-bold text-[#f4d78e] mt-1">
-            {experience?.bidTacticCount ?? 0}
-          </div>
+          <h1 className="font-display text-3xl sm:text-4xl font-bold text-white">AI戦略ラボ</h1>
+          <p className="text-xs text-[#9cb0a5] mt-1">{activeMeta.subtitle}</p>
         </div>
       </div>
 
-      {/* Insights & Top Strategies */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <section className="p-5 rounded-xl border border-white/10 bg-[#0b231c]">
-          <h2 className="text-sm font-bold text-white flex items-center gap-2 mb-3">
-            <Sparkles className="w-4 h-4 text-[#e1bc70]" />
-            傾向
-          </h2>
-          {insights.length === 0 ? (
-            <p className="text-xs text-[#879d92] py-6">データなし</p>
-          ) : (
-            <ul className="space-y-2 text-xs text-[#d6e3dc]">
-              {insights.map((ins, i) => (
-                <li key={i} className="p-2.5 rounded-lg bg-[#081a15] border border-white/5 leading-relaxed">
-                  {typeof ins === 'string' ? (
-                    ins
-                  ) : (
-                    <>
-                      {ins?.title && <div className="font-bold text-[#f4d78e] mb-0.5">{ins.title}</div>}
-                      {ins?.detail && <div className="text-[#d6e3dc]">{ins.detail}</div>}
-                    </>
-                  )}
-                </li>
-              ))}
-            </ul>
-          )}
+      {/* Department Navigation Tabs */}
+      <nav
+        role="tablist"
+        aria-label="AI戦略ラボ 部門一覧"
+        className="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-6"
+      >
+        {LAB_DEPARTMENTS.map(dept => {
+          const active = activeDept === dept.id;
+          return (
+            <button
+              key={dept.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              aria-controls={`lab-panel-${dept.id}`}
+              data-testid={`lab-tab-${dept.id}`}
+              onClick={() => setActiveDept(dept.id)}
+              className={`min-h-[48px] px-3 py-2.5 rounded-xl border text-left transition-all cursor-pointer flex items-center gap-2.5 ${
+                active
+                  ? 'border-[#f4d78e] bg-[#e1bc70] text-[#0c2019] shadow-lg'
+                  : 'border-white/12 bg-[#0b231c] text-[#dbe6df] hover:border-[#e1bc70]/45 hover:bg-[#0f2d24]'
+              }`}
+            >
+              {renderDeptIcon(dept.id, active)}
+              <div className="min-w-0">
+                <div className={`text-xs sm:text-sm font-bold leading-tight truncate ${active ? 'text-[#0c2019]' : 'text-white'}`}>
+                  {dept.label}
+                </div>
+                <div className={`text-[10px] leading-tight mt-0.5 truncate ${active ? 'text-[#1c382c]' : 'text-[#8ea59a]'}`}>
+                  {dept.subtitle}
+                </div>
+              </div>
+            </button>
+          );
+        })}
+      </nav>
 
-          {discardMetrics.length > 0 && (
-            <div className="mt-4 pt-3 border-t border-white/10">
-              <div className="text-xs font-bold text-[#b5c7bd] mb-2">捨て札メトリクス</div>
-              <div className="space-y-1 text-[11px] font-mono-num text-[#9eb2a7]">
-                {discardMetrics.slice(-5).reverse().map((m, i) => (
-                  <div key={i} className="flex justify-between py-1 border-b border-white/5">
-                    <span>{m.type || m.discardType || 'kitty'} ({m.trump || '-'})</span>
-                    <span className="text-[#83e3b4]">EV {Number(m.ev ?? m.evGain ?? 0).toFixed(2)}</span>
-                  </div>
-                ))}
+      {/* Department Page Content */}
+      <div role="tabpanel" id={`lab-panel-${activeDept}`} data-testid={`lab-panel-${activeDept}`}>
+        {activeDept === 'same-two' && <SameTwoCalcPanel />}
+
+        {activeDept === 'combo' && <ComboAnalysisPanel />}
+
+        {activeDept === 'explain' && <AiExplainPanel />}
+
+        {activeDept === 'evolution' && (
+          <div className="space-y-5">
+            {/* Self-Play Batch Runner */}
+            <section className="p-4 sm:p-5 rounded-xl border border-[#e1bc70]/35 bg-[#0d2720] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div>
+                <h2 className="text-base font-bold text-white flex items-center gap-2">
+                  <Brain className="w-4 h-4 text-[#83e3b4]" />
+                  自己対戦
+                </h2>
+                {statusMsg && <p className="text-xs text-[#f4d78e] mt-1">{statusMsg}</p>}
+              </div>
+              <div className="flex items-center gap-2 w-full sm:w-auto shrink-0">
+                <select
+                  value={matchCount}
+                  onChange={e => setMatchCount(Number(e.target.value))}
+                  aria-label="対戦数"
+                  className="min-h-[44px] flex-1 sm:flex-initial px-3 py-2 rounded-lg border border-white/15 bg-[#081a15] text-sm sm:text-xs text-white"
+                >
+                  <option value={1}>1マッチ (10局)</option>
+                  <option value={2}>2マッチ (20局)</option>
+                  <option value={3}>3マッチ (30局)</option>
+                  <option value={5}>5マッチ (50局)</option>
+                </select>
+                <button
+                  type="button"
+                  disabled={running}
+                  onClick={handleRunSelfPlay}
+                  className="min-h-[44px] flex-1 sm:flex-initial flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-[#e1bc70] hover:bg-[#edd08b] disabled:opacity-45 text-[#0c2019] font-bold text-xs whitespace-nowrap cursor-pointer"
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  {running ? '実行中...' : '実行'}
+                </button>
+              </div>
+            </section>
+
+            {/* Experience Cache Counters */}
+            <div className="grid grid-cols-3 gap-3">
+              <div className="p-3.5 sm:p-4 rounded-xl border border-white/10 bg-[#0b231c]">
+                <div className="text-xs text-[#9cb0a5]">盤面キャッシュ</div>
+                <div className="font-mono-num text-2xl font-bold text-white mt-1">
+                  {experience?.stateCount ?? 0}
+                </div>
+              </div>
+              <div className="p-3.5 sm:p-4 rounded-xl border border-white/10 bg-[#0b231c]">
+                <div className="text-xs text-[#9cb0a5]">プレイ戦術</div>
+                <div className="font-mono-num text-2xl font-bold text-[#83e3b4] mt-1">
+                  {experience?.tacticCount ?? 0}
+                </div>
+              </div>
+              <div className="p-3.5 sm:p-4 rounded-xl border border-white/10 bg-[#0b231c]">
+                <div className="text-xs text-[#9cb0a5]">競り戦術</div>
+                <div className="font-mono-num text-2xl font-bold text-[#f4d78e] mt-1">
+                  {experience?.bidTacticCount ?? 0}
+                </div>
               </div>
             </div>
-          )}
-        </section>
 
-        <section className="p-5 rounded-xl border border-white/10 bg-[#0b231c]">
-          <h2 className="text-sm font-bold text-white flex items-center gap-2 mb-3">
-            <TrendingUp className="w-4 h-4 text-[#83e3b4]" />
-            上位戦略
-          </h2>
-          {strategies.length === 0 ? (
-            <p className="text-xs text-[#879d92] py-6">データなし</p>
-          ) : (
-            <div className="space-y-1.5 max-h-80 overflow-y-auto emerald-scroll">
-              {strategies.slice(0, 12).map((s, idx) => (
-                <div key={s.id ?? idx} className="flex items-center justify-between px-3 py-2 rounded-lg bg-[#081a15] text-xs">
-                  <div className="flex items-center gap-2.5">
-                    <span className="font-mono-num font-bold text-[#e1bc70]">#{idx + 1}</span>
-                    <span className="text-white font-semibold">Gen {s.generation}</span>
-                    <span className="font-mono-num text-[#9ab0a4]">
-                      勝率 {(Number(s.win_rate || 0) * 100).toFixed(1)}%
-                    </span>
+            {/* Insights & Top Strategies */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <section className="p-5 rounded-xl border border-white/10 bg-[#0b231c]">
+                <h2 className="text-sm font-bold text-white flex items-center gap-2 mb-3">
+                  <Sparkles className="w-4 h-4 text-[#e1bc70]" />
+                  傾向
+                </h2>
+                {insights.length === 0 ? (
+                  <p className="text-xs text-[#879d92] py-6">データなし</p>
+                ) : (
+                  <ul className="space-y-2 text-xs text-[#d6e3dc]">
+                    {insights.map((ins, i) => (
+                      <li key={i} className="p-2.5 rounded-lg bg-[#081a15] border border-white/5 leading-relaxed">
+                        {typeof ins === 'string' ? (
+                          ins
+                        ) : (
+                          <>
+                            {ins?.title && <div className="font-bold text-[#f4d78e] mb-0.5">{ins.title}</div>}
+                            {ins?.detail && <div className="text-[#d6e3dc]">{ins.detail}</div>}
+                          </>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+
+                {discardMetrics.length > 0 && (
+                  <div className="mt-4 pt-3 border-t border-white/10">
+                    <div className="text-xs font-bold text-[#b5c7bd] mb-2">捨て札メトリクス</div>
+                    <div className="space-y-1 text-[11px] font-mono-num text-[#9eb2a7]">
+                      {discardMetrics.slice(-5).reverse().map((m, i) => (
+                        <div key={i} className="flex justify-between py-1 border-b border-white/5">
+                          <span>{m.type || m.discardType || 'kitty'} ({m.trump || '-'})</span>
+                          <span className="text-[#83e3b4]">EV {Number(m.ev ?? m.evGain ?? 0).toFixed(2)}</span>
+                        </div>
+                      ))}
+                    </div>
                   </div>
-                  <div className="font-mono-num font-bold text-[#83e3b4]">
-                    {s.avg_rating_delta >= 0 ? `+${Number(s.avg_rating_delta).toFixed(2)}` : Number(s.avg_rating_delta).toFixed(2)} R
+                )}
+              </section>
+
+              <section className="p-5 rounded-xl border border-white/10 bg-[#0b231c]">
+                <h2 className="text-sm font-bold text-white flex items-center gap-2 mb-3">
+                  <TrendingUp className="w-4 h-4 text-[#83e3b4]" />
+                  上位戦略
+                </h2>
+                {strategies.length === 0 ? (
+                  <p className="text-xs text-[#879d92] py-6">データなし</p>
+                ) : (
+                  <div className="space-y-1.5 max-h-80 overflow-y-auto emerald-scroll">
+                    {strategies.slice(0, 12).map((s, idx) => (
+                      <div key={s.id ?? idx} className="flex items-center justify-between px-3 py-2 rounded-lg bg-[#081a15] text-xs">
+                        <div className="flex items-center gap-2.5">
+                          <span className="font-mono-num font-bold text-[#e1bc70]">#{idx + 1}</span>
+                          <span className="text-white font-semibold">Gen {s.generation}</span>
+                          <span className="font-mono-num text-[#9ab0a4]">
+                            勝率 {(Number(s.win_rate || 0) * 100).toFixed(1)}%
+                          </span>
+                        </div>
+                        <div className="font-mono-num font-bold text-[#83e3b4]">
+                          {s.avg_rating_delta >= 0 ? `+${Number(s.avg_rating_delta).toFixed(2)}` : Number(s.avg_rating_delta).toFixed(2)} R
+                        </div>
+                      </div>
+                    ))}
                   </div>
-                </div>
-              ))}
+                )}
+              </section>
             </div>
-          )}
-        </section>
+          </div>
+        )}
       </div>
     </div>
   );

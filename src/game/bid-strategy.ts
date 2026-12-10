@@ -105,14 +105,16 @@ function analyzeOffensive(hand: Card[], trump: BidSuit, context: Record<string, 
     conditional.push({ cardId: ace.id, type: cutRisk === 0 ? 'sideA_safe' : 'sideA_cut_risk', certainty: 1 - cutRisk, expectedPoints: 0.8 });
   }
 
-  // Value '2' + 'A' double-win control (Same-2 guard) AND standalone trump '2'
+  // Value '2' + 'A' double-win control (Same-2 guard, including ♠2+♠A in NT), standalone trump '2', and live side '2' in NT
   for (const suit of SUITS) {
-    const ace = groups[suit].find(c => c.rank === 'A' && c.id !== '♠A');
+    const ace = groups[suit].find(c => c.rank === 'A' && (isNT || c.id !== '♠A'));
     const two = groups[suit].find(c => c.rank === '2');
     if (two && ace) {
-      conditional.push({ cardId: two.id, type: 'sameTwoGuard', certainty: 0.76, expectedPoints: 0.5 });
+      conditional.push({ cardId: two.id, type: 'sameTwoGuard', certainty: 0.78, expectedPoints: 0.55 });
     } else if (two && suit === trump && !isNT && trumps.length >= 4) {
-      potential.push({ cardId: two.id, type: 'trumpSameTwo', suit, certainty: 0.55, expectedPoints: 0.4 });
+      potential.push({ cardId: two.id, type: 'trumpSameTwo', suit, certainty: 0.58, expectedPoints: 0.45 });
+    } else if (two && isNT && groups[suit].length >= 1 && groups[suit].length <= 3) {
+      potential.push({ cardId: two.id, type: 'ntSideSameTwo', suit, certainty: 0.45, expectedPoints: 0.35 });
     }
   }
 
@@ -1408,6 +1410,11 @@ export function computeOptimalBidStrategy(hand: Card[], trump: BidSuit, context:
       if (b.seat === mySeat) {
         if (myFirstColorBidIdx < 0) myFirstColorBidIdx = idx;
       } else {
+        const isPartnerSignalAfterMe =
+          myFirstColorBidIdx >= 0 &&
+          idx > myFirstColorBidIdx &&
+          (Boolean((b as any).signal) || ['S1', 'S2', 'S3', 'S4'].includes((b as any).intent || (b as any).action || ''));
+        if (isPartnerSignalAfterMe) return;
         rivalColorSeatsAll.add(b.seat);
         if (myFirstColorBidIdx < 0 || idx < myFirstColorBidIdx) {
           earlierRivalColorSeats.add(b.seat);
@@ -1487,20 +1494,22 @@ export function computeOptimalBidStrategy(hand: Card[], trump: BidSuit, context:
     )
   );
 
-  // Maximum profitable bid ceiling for competitive bidding (never bypass passEV on negative-napEV coinflips)
+  // Maximum profitable bid ceiling for competitive bidding (keep NT without ♠A strictly gated above 14)
+  const isNoMightyNT = trump === 'NT' && !hand.some(c => c.id === '♠A');
   let maxProfitableBid = shouldBid ? (bestBid?.bid ?? 13) : 0;
   for (let n = 13; n <= 20; n++) {
     const rawP = bidOutcome.pMake[n] || 0;
     const p = n >= 19 ? rawP : Math.max(0, rawP - congestionDiscount);
-    const minP = n >= 19 ? 0.63 : n === 18 ? 0.58 : n === 17 ? 0.54 : n === 16 ? 0.52 : n === 15 ? 0.50 : n === 14 ? 0.49 : 0.45;
+    let minP = n >= 19 ? 0.62 : n === 18 ? 0.56 : n === 17 ? 0.51 : n === 16 ? 0.48 : n === 15 ? 0.46 : n === 14 ? 0.45 : 0.43;
+    if (isNoMightyNT && n >= 15) minP = Math.max(minP, 0.54);
     if (p >= minP) {
       maxProfitableBid = Math.max(maxProfitableBid, n);
     }
   }
   const evAllowsContestedOvercall = Boolean(
     bestBid &&
-    bestPMake >= 0.41 &&
-    (bestBid.totalEV > passEV - 0.04 || bestBid.napEV >= 0.30),
+    bestPMake >= 0.45 &&
+    (bestBid.totalEV > passEV - 0.10 || bestBid.napEV >= -0.25),
   );
   const effectiveShouldBid = shouldBid || (maxProfitableBid >= minViable && (isEmptyBoard || evAllowsContestedOvercall));
 
