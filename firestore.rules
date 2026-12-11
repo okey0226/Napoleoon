@@ -67,7 +67,7 @@ service cloud.firestore {
       && data.keys().hasOnly([
         'uid', 'displayName', 'photoURL', 'email', 'dorm',
         'rating', 'games', 'wins', 'comRating', 'comGames', 'comWins',
-        'createdAt', 'updatedAt'
+        'comRatingSeason', 'createdAt', 'updatedAt'
       ])
       && isValidId(data.uid)
       && data.uid == uid
@@ -84,6 +84,7 @@ service cloud.firestore {
       && isValidCounter(data.comGames)
       && isValidCounter(data.comWins)
       && data.comWins <= data.comGames
+      && (!('comRatingSeason' in data) || (data.comRatingSeason is number && data.comRatingSeason >= 1 && data.comRatingSeason <= 100))
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
     }
@@ -111,6 +112,32 @@ service cloud.firestore {
       && data.updatedAt is timestamp;
     }
 
+    function isValidPeakTrophy(t) {
+      return t is map
+        && t.keys().hasAll([
+          'axisValue', 'label', 'declaration', 'suit', 'solo',
+          'callCardId', 'hand', 'points', 'round', 'achievedAt'
+        ])
+        && t.keys().hasOnly([
+          'axisValue', 'label', 'declaration', 'suit', 'solo',
+          'callCardId', 'hand', 'points', 'round', 'achievedAt', 'mode'
+        ])
+        && t.axisValue is number && t.axisValue >= 13 && t.axisValue <= 26
+        && t.label is string && t.label.size() >= 2 && t.label.size() <= 16
+        && t.declaration is number && t.declaration >= 13 && t.declaration <= 20
+        && t.suit is string && t.suit in ['♣', '♦', '♥', '♠', 'NT']
+        && t.solo is bool
+        && (t.callCardId == null || (t.callCardId is string && t.callCardId.size() >= 2 && t.callCardId.size() <= 3))
+        && t.hand is list && t.hand.size() == 10
+        && t.hand[0] is string && t.hand[1] is string && t.hand[2] is string && t.hand[3] is string && t.hand[4] is string
+        && t.hand[5] is string && t.hand[6] is string && t.hand[7] is string && t.hand[8] is string && t.hand[9] is string
+        && t.points is number && t.points >= t.declaration && t.points <= 20
+        && !(t.declaration < 20 && t.points == 20)
+        && t.round is number && t.round >= 1 && t.round <= 30
+        && t.achievedAt is number && t.achievedAt > 0
+        && (!('mode' in t) || (t.mode is string && t.mode in ['com', 'ranked', 'friend']));
+    }
+
     function isValidPastGame(data, uid, gameId) {
       return data.keys().hasAll([
         'id', 'uid', 'endedAt', 'mode', 'scores', 'playerNames',
@@ -118,7 +145,8 @@ service cloud.firestore {
       ])
       && data.keys().hasOnly([
         'id', 'uid', 'endedAt', 'mode', 'scores', 'playerNames',
-        'mySeat', 'myPlacement', 'ratingDelta', 'rounds', 'createdAt'
+        'mySeat', 'myPlacement', 'ratingDelta', 'rounds', 'createdAt',
+        'peakDeclaration', 'peakDelta', 'ratingFormulaVersion', 'peakTrophy'
       ])
       && isValidId(data.id)
       && data.id.size() <= 64
@@ -142,6 +170,10 @@ service cloud.firestore {
       && data.ratingDelta is number && data.ratingDelta >= -500 && data.ratingDelta <= 500
       && data.rounds is list && data.rounds.size() <= 25
       && (data.rounds.size() == 0 || data.rounds[0] is map)
+      && (!('peakDeclaration' in data) || (data.peakDeclaration is number && data.peakDeclaration >= 0 && data.peakDeclaration <= 30))
+      && (!('peakDelta' in data) || (data.peakDelta is number && data.peakDelta >= -50 && data.peakDelta <= 50))
+      && (!('ratingFormulaVersion' in data) || (data.ratingFormulaVersion is number && data.ratingFormulaVersion >= 1 && data.ratingFormulaVersion <= 10))
+      && (!('peakTrophy' in data) || isValidPeakTrophy(data.peakTrophy))
       && data.createdAt is timestamp;
     }
 
@@ -161,6 +193,7 @@ service cloud.firestore {
         && incoming().comRating == 1000
         && incoming().comGames == 0
         && incoming().comWins == 0
+        && (!('comRatingSeason' in incoming()) || incoming().comRatingSeason == 2)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
@@ -190,6 +223,18 @@ service cloud.firestore {
             && incoming().rating >= existing().rating - 120
             && incoming().comRating <= existing().comRating + 120
             && incoming().comRating >= existing().comRating - 120
+          )
+          ||
+          // Action 4: One-time COM rating season reset (monotonic season version; preserves ranked stats)
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'comRating', 'comGames', 'comWins', 'comRatingSeason', 'updatedAt'
+            ])
+            && (!('comRatingSeason' in existing()) || existing().comRatingSeason < incoming().comRatingSeason)
+            && incoming().comRatingSeason == 2
+            && incoming().comRating == 1000
+            && incoming().comGames == 0
+            && incoming().comWins == 0
           )
         );
 

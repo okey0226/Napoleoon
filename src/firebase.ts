@@ -15,6 +15,7 @@ import {
   getDocFromServer,
   getDocs,
   setDoc,
+  updateDoc,
   writeBatch,
   runTransaction,
   collection,
@@ -29,12 +30,14 @@ import {
 import firebaseConfig from '../firebase-applet-config.json';
 import type { LeaderboardEntry, PastGameRecord, UserProfile } from './types/app.ts';
 import {
+  COM_RATING_SEASON,
   sanitizeDisplayName,
   sanitizeDorm,
   sanitizePastGameForFirestore,
   computeNextProfileStats,
   MAX_PAST_GAMES,
 } from './utils/profileHelpers.ts';
+import { normalizePeakTrophy } from './game/constants.ts';
 
 export enum OperationType {
   CREATE = 'create',
@@ -165,6 +168,7 @@ function mapUserDocToProfile(uid: string, data: Record<string, any>): UserProfil
     comRating: Number(data.comRating) || 1000,
     comGames: Number(data.comGames) || 0,
     comWins: Number(data.comWins) || 0,
+    comRatingSeason: Number(data.comRatingSeason) || 1,
   };
 }
 
@@ -203,6 +207,7 @@ export async function ensureUserProfile(user: User): Promise<UserProfile> {
       comRating: 1000,
       comGames: 0,
       comWins: 0,
+      comRatingSeason: COM_RATING_SEASON,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -234,10 +239,33 @@ export async function ensureUserProfile(user: User): Promise<UserProfile> {
       comRating: 1000,
       comGames: 0,
       comWins: 0,
+      comRatingSeason: COM_RATING_SEASON,
     };
   }
 
-  const existingProfile = mapUserDocToProfile(uid, snap.data());
+  let existingProfile = mapUserDocToProfile(uid, snap.data());
+
+  // One-time COM rating season reset when migrating from pre-v2 rating formula
+  if ((existingProfile.comRatingSeason ?? 1) < COM_RATING_SEASON) {
+    try {
+      await updateDoc(userRef, {
+        comRating: 1000,
+        comGames: 0,
+        comWins: 0,
+        comRatingSeason: COM_RATING_SEASON,
+        updatedAt: serverTimestamp(),
+      });
+      existingProfile = {
+        ...existingProfile,
+        comRating: 1000,
+        comGames: 0,
+        comWins: 0,
+        comRatingSeason: COM_RATING_SEASON,
+      };
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, userPath);
+    }
+  }
 
   // Ensure matching public leaderboard entry exists
   try {
@@ -311,6 +339,21 @@ export async function recordMatchOutcomeToFirestore(
   const lbRef = doc(db, 'leaderboard', uid);
 
   try {
+    if ((current.comRatingSeason ?? 1) < COM_RATING_SEASON) {
+      const preSnap = await getDoc(userRef);
+      if (preSnap.exists()) {
+        const preSeason = Number(preSnap.data()?.comRatingSeason) || 1;
+        if (preSeason < COM_RATING_SEASON) {
+          await updateDoc(userRef, {
+            comRating: 1000,
+            comGames: 0,
+            comWins: 0,
+            comRatingSeason: COM_RATING_SEASON,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+    }
     if (outcome.mode === 'ranked') {
       const lbInitSnap = await getDoc(lbRef);
       if (!lbInitSnap.exists()) {
@@ -384,10 +427,12 @@ export async function fetchUserPastGames(uid: string): Promise<PastGameRecord[]>
     const items: PastGameRecord[] = [];
     snap.forEach(d => {
       const data = d.data();
-      items.push({
+      const mode: 'com' | 'ranked' | 'friend' =
+        data.mode === 'ranked' || data.mode === 'friend' ? data.mode : 'com';
+      const item: PastGameRecord = {
         id: String(data.id || d.id),
         endedAt: Number(data.endedAt) || 0,
-        mode: data.mode === 'ranked' || data.mode === 'friend' ? data.mode : 'com',
+        mode,
         scores: Array.isArray(data.scores) ? data.scores.map(Number) : [0, 0, 0, 0, 0],
         playerNames: Array.isArray(data.playerNames) ? data.playerNames.map(String) : ['P1', 'P2', 'P3', 'P4', 'P5'],
         mySeat: Number(data.mySeat) || 0,
@@ -395,7 +440,24 @@ export async function fetchUserPastGames(uid: string): Promise<PastGameRecord[]>
         ratingDelta: Number(data.ratingDelta) || 0,
         rounds: Array.isArray(data.rounds) ? data.rounds : [],
         ownerUid: uid,
-      });
+      };
+      if (data.peakDeclaration !== undefined && Number.isFinite(Number(data.peakDeclaration))) {
+        const val = Math.round(Number(data.peakDeclaration) * 10) / 10;
+        if (val >= 0 && val <= 30) item.peakDeclaration = val;
+      }
+      if (data.peakDelta !== undefined && Number.isFinite(Number(data.peakDelta))) {
+        const val = Math.round(Number(data.peakDelta) * 10) / 10;
+        if (val >= -50 && val <= 50) item.peakDelta = val;
+      }
+      if (data.ratingFormulaVersion !== undefined && Number.isInteger(Number(data.ratingFormulaVersion))) {
+        const ver = Number(data.ratingFormulaVersion);
+        if (ver >= 1 && ver <= 10) item.ratingFormulaVersion = ver;
+      }
+      const normalizedTrophy = normalizePeakTrophy(data.peakTrophy, mode);
+      if (normalizedTrophy) {
+        item.peakTrophy = normalizedTrophy;
+      }
+      items.push(item);
     });
     return items.sort((a, b) => b.endedAt - a.endedAt);
   } catch (error) {

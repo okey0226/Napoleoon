@@ -1,10 +1,12 @@
 import type { PastGameRecord, PastGameRoundRecord, UserProfile } from '../types/app.ts';
+import { normalizePeakTrophy } from '../game/constants.ts';
 
 export const MIN_RATING = 100;
 export const MAX_RATING = 5000;
 export const MAX_RATING_STEP = 120;
 export const MAX_PAST_GAMES = 2000;
 export const MAX_DETAILED_PAST_GAMES = 3;
+export const COM_RATING_SEASON = 2;
 
 export function sanitizeDisplayName(raw: string | null | undefined, fallback = 'プレイヤー'): string {
   const cleaned = String(raw || '').trim().replace(/\s+/g, ' ').slice(0, 24);
@@ -59,6 +61,7 @@ export function computeNextProfileStats(
       comGames: nextComGames,
       comWins: nextComWins,
       comRating: clampRating(current.comRating + safeDelta),
+      ...(current.comRatingSeason !== undefined ? { comRatingSeason: current.comRatingSeason } : {}),
     };
   }
 
@@ -129,7 +132,22 @@ export function sanitizePastGameForFirestore(uid: string, rec: PastGameRecord) {
   const endedAt = Number.isFinite(rec.endedAt) && rec.endedAt > 0 ? Math.trunc(rec.endedAt) : Date.now();
   const rounds = Array.isArray(rec.rounds) ? rec.rounds.slice(0, 25).map(stripUndefinedRound) : [];
 
-  return {
+  const payload: {
+    id: string;
+    uid: string;
+    endedAt: number;
+    mode: 'com' | 'ranked' | 'friend';
+    scores: number[];
+    playerNames: string[];
+    mySeat: number;
+    myPlacement: number;
+    ratingDelta: number;
+    rounds: Record<string, unknown>[];
+    peakDeclaration?: number;
+    peakDelta?: number;
+    ratingFormulaVersion?: number;
+    peakTrophy?: Record<string, unknown>;
+  } = {
     id: safeId,
     uid,
     endedAt,
@@ -141,6 +159,41 @@ export function sanitizePastGameForFirestore(uid: string, rec: PastGameRecord) {
     ratingDelta,
     rounds,
   };
+
+  if (typeof rec.peakDeclaration === 'number' && Number.isFinite(rec.peakDeclaration)) {
+    const val = Math.round(rec.peakDeclaration * 10) / 10;
+    if (val >= 0 && val <= 30) payload.peakDeclaration = val;
+  }
+  if (typeof rec.peakDelta === 'number' && Number.isFinite(rec.peakDelta)) {
+    const val = Math.round(rec.peakDelta * 10) / 10;
+    if (val >= -50 && val <= 50) payload.peakDelta = val;
+  }
+  if (
+    typeof rec.ratingFormulaVersion === 'number' &&
+    Number.isInteger(rec.ratingFormulaVersion) &&
+    rec.ratingFormulaVersion >= 1 &&
+    rec.ratingFormulaVersion <= 10
+  ) {
+    payload.ratingFormulaVersion = rec.ratingFormulaVersion;
+  }
+  const normalizedTrophy = normalizePeakTrophy(rec.peakTrophy, mode);
+  if (normalizedTrophy) {
+    payload.peakTrophy = {
+      axisValue: normalizedTrophy.axisValue,
+      label: normalizedTrophy.label,
+      declaration: normalizedTrophy.declaration,
+      suit: normalizedTrophy.suit,
+      solo: normalizedTrophy.solo,
+      callCardId: normalizedTrophy.callCardId,
+      hand: normalizedTrophy.hand,
+      points: normalizedTrophy.points,
+      round: normalizedTrophy.round,
+      achievedAt: normalizedTrophy.achievedAt,
+      ...(normalizedTrophy.mode ? { mode: normalizedTrophy.mode } : {}),
+    };
+  }
+
+  return payload;
 }
 
 export function compactPastGameRecord(

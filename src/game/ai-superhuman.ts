@@ -32,8 +32,9 @@ import {
 } from './trick-analysis.ts';
 import {
   MIN_BID_WIN_RATE_FLOOR,
-  computeDeclarationBidExpectedRate,
-  evaluateRateSafeBidCeiling,
+  computeV2BidRatingEV,
+  evaluateV2RateSafeBidCeiling,
+  type V2BidRatingContext,
 } from './external-rating.ts';
 import {
   computeSuitDistributionCombos,
@@ -6470,6 +6471,7 @@ export function verifyBidWithGrandmasterRollout(
   trump: BidSuit,
   timeBudgetMs = 45,
   targetBid = 0,
+  v2Ctx: V2BidRatingContext = {},
 ): {
   pMake: Record<number, number>;
   meanNapPts: number;
@@ -6549,8 +6551,9 @@ export function verifyBidWithGrandmasterRollout(
     const sampleNapPts: number[] = [];
     const start = Date.now();
 
+    const minWorlds = budgetMs >= 50 ? 12 : 8;
     for (let w = 0; w < maxWorlds; w++) {
-      if (w >= 8 && Date.now() - start >= budgetMs) break;
+      if (w >= minWorlds && Date.now() - start >= budgetMs) break;
       const opp = dealRemainingFourHands(pool40, rng);
       const hands: Card[][] = [keep10.slice(), opp[0], opp[1], opp[2], opp[3]];
       let dep = -1;
@@ -6735,7 +6738,7 @@ export function verifyBidWithGrandmasterRollout(
   // On genuine powerhouse hands (potential 18-20 sweep), also check 1-face (19-sweep) and 2-face (18-sweep) kitty plans!
   const isPowerSweepCandidate =
     full.length === 12 &&
-    (baseRes.meanNapPts >= 17.2 || (baseRes.pMake[18] ?? 0) >= 0.45 || (baseRes.pMake[20] ?? 0) >= 0.25 || targetBid >= 18);
+    (baseRes.meanNapPts >= 16.8 || (baseRes.pMake[18] ?? 0) >= 0.42 || (baseRes.pMake[20] ?? 0) >= 0.25 || targetBid >= 18);
 
   if (isPowerSweepCandidate) {
     const subBudget = Math.max(16, Math.round(timeBudgetMs * 0.55));
@@ -6757,11 +6760,15 @@ export function verifyBidWithGrandmasterRollout(
     }
   }
 
-  const safeEval = evaluateRateSafeBidCeiling(mergedPMake);
+  const v2EvalCtx: V2BidRatingContext = {
+    ...v2Ctx,
+    suit: trump,
+  };
+  const safeEval = evaluateV2RateSafeBidCeiling(mergedPMake, v2EvalCtx);
   let rateSafeCeiling = 12;
   for (let n = 13; n <= 20; n++) {
     const floor = MIN_BID_WIN_RATE_FLOOR[n] ?? 0.55;
-    if (mergedPMake[n] >= floor && computeDeclarationBidExpectedRate(n, mergedPMake[n]) > 0) {
+    if (mergedPMake[n] >= floor && computeV2BidRatingEV(n, mergedPMake[n], v2EvalCtx).ev > 0) {
       rateSafeCeiling = n;
     }
   }
@@ -6774,4 +6781,157 @@ export function verifyBidWithGrandmasterRollout(
     samples: baseRes.samples,
     kittyFacesByBid,
   };
+}
+
+/**
+ * Evaluates whether Napoleon (after discard, with final 10 cards) should intentionally call a card
+ * in their own hand to play Solo (1v4) instead of calling a Deputy under exact v2 rating EV
+ * (+8..+28R solo high-bid bonus, 2x match score, and Peak Axis 21..26).
+ */
+export function evaluateIntentionalSoloWithRollout(
+  hand10: Card[],
+  discardedKitty: Card[],
+  trump: BidSuit,
+  bidNum: number,
+  timeBudgetMs = 70,
+  v2Ctx: V2BidRatingContext = {},
+): {
+  recommendSolo: boolean;
+  pSolo: number;
+  pNormal: number;
+  soloEV: number;
+  normalEV: number;
+} {
+  if (!Array.isArray(hand10) || hand10.length !== 10 || bidNum < 15 || !hand10.some(c => c.id === '♠A')) {
+    return { recommendSolo: false, pSolo: 0, pNormal: 0, soloEV: -999, normalEV: 0 };
+  }
+
+  const isNT = trump === 'NT';
+  const sameColor = isNT ? '' : sameColorSuitOf(trump);
+  const roleCount =
+    1 + // ♠A
+    (isNT
+      ? hand10.filter(c => c.rank === 'A' && c.id !== '♠A').length
+      : (hand10.some(c => c.id === `${trump}J`) ? 1 : 0) + (hand10.some(c => c.id === `${sameColor}J`) ? 1 : 0));
+  const trumpLen = isNT ? 0 : hand10.filter(c => c.suit === trump || (c.rank === 'J' && c.suit === sameColor)).length;
+  const aces = hand10.filter(c => c.rank === 'A').length;
+
+  // Pre-filter: only monster hands with core role control should test 1v4 Solo
+  const structurallySoloCapable = isNT
+    ? aces >= 3 && roleCount >= 3
+    : roleCount >= 2 && trumpLen >= 5;
+  if (!structurallySoloCapable) {
+    return { recommendSolo: false, pSolo: 0, pNormal: 0, soloEV: -999, normalEV: 0 };
+  }
+
+  const allianceKittyPoints = (discardedKitty || []).filter(c => isFaceFast(c)).length;
+  if (bidNum > 20 - allianceKittyPoints) {
+    return { recommendSolo: false, pSolo: 0, pNormal: 0, soloEV: -999, normalEV: 0 };
+  }
+
+  const exclude = new Set<string>([...hand10.map(c => c.id), ...(discardedKitty || []).map(c => c.id)]);
+  const pool40 = buildFullDeckExcluding(exclude);
+  let seed = 2166136261 >>> 0;
+  for (const id of hand10.map(c => c.id).sort()) {
+    for (let i = 0; i < id.length; i++) { seed ^= id.charCodeAt(i); seed = Math.imul(seed, 16777619) >>> 0; }
+  }
+  seed ^= (bidNum * 131 + (SV[trump] || 1)) >>> 0;
+  const rng = makeFastRng(seed);
+
+  // Pick a reasonable non-hand baseline deputy card to estimate normal-contract pMake
+  let deputyCard: Card | null = null;
+  const prefIds: string[] = [];
+  if (!isNT) {
+    prefIds.push(`${trump}J`, `${sameColor}J`, `${trump}A`);
+  }
+  for (const s of SUITS) if (s !== trump) prefIds.push(`${s}A`);
+  prefIds.push('♥Q');
+  for (const id of prefIds) {
+    const c = pool40.find(x => x.id === id);
+    if (c) { deputyCard = c; break; }
+  }
+
+  const simOnce = (handsIn: Card[][], callCard: Card, depSeat: number, isSolo: boolean): number => {
+    const hands = handsIn.map(h => h.slice());
+    const contract: Contract = {
+      nap: 0,
+      deputy: depSeat,
+      solo: isSolo,
+      suit: trump,
+      num: bidNum,
+      call: callCard,
+      revealedCall: false,
+    };
+    const points = [0, 0, 0, 0, 0];
+    const voids: Array<Record<string, boolean>> = [{}, {}, {}, {}, {}];
+    const seenIds = new Set<string>((discardedKitty || []).map(c => c.id));
+    const priorLed = new Set<Suit>();
+    let trick: TrickEntry[] = [];
+    let trickNo = 0;
+    let active = 0;
+    let guard = 0;
+    while (trickNo < 10 && guard++ < 70) {
+      if (trick.length === 5) {
+        priorLed.add(trick[0].card.suit);
+        const wEntry = winningEntryFast(contract, trickNo, trick, false)!;
+        let taken = 0;
+        for (let i = 0; i < 5; i++) if (isFaceFast(trick[i].card)) taken++;
+        points[wEntry.seat] += taken;
+        active = wEntry.seat;
+        trick = [];
+        trickNo++;
+        continue;
+      }
+      const hand = hands[active];
+      if (!hand || !hand.length) break;
+      const legal = legalCardsFor(hand, trick, trickNo);
+      if (!legal.length) break;
+      const chosen = grandmasterChooseCard(active, hand, legal, trick, trickNo, contract, points, allianceKittyPoints, voids, rng, seenIds, undefined, true, undefined, { priorLedSuits: priorLed });
+      seenIds.add(chosen.id);
+      hands[active] = hand.filter(c => c.id !== chosen.id);
+      if (trick.length > 0 && chosen.suit !== trick[0].card.suit) voids[active][trick[0].card.suit] = true;
+      if (!contract.revealedCall && chosen.id === callCard.id) contract.revealedCall = true;
+      trick.push({ seat: active, card: chosen });
+      if (trick.length < 5) active = (active + 1) % 5;
+    }
+    return (points[0] || 0) + (isSolo || depSeat < 0 ? 0 : (points[depSeat] || 0));
+  };
+
+  const soloCallCard = hand10.find(c => c.id === '♠A') || hand10[hand10.length - 1];
+  const maxWorlds = timeBudgetMs >= 60 ? 22 : 14;
+  const minWorlds = 8;
+  const start = Date.now();
+  let soloWins = 0;
+  let normWins = 0;
+  let worlds = 0;
+
+  for (let w = 0; w < maxWorlds; w++) {
+    if (w >= minWorlds && Date.now() - start >= timeBudgetMs) break;
+    const opp = dealRemainingFourHands(pool40, rng);
+    const handsBase: Card[][] = [hand10.slice(), opp[0], opp[1], opp[2], opp[3]];
+
+    const ptsSolo = simOnce(handsBase, soloCallCard, 0, true);
+    const madeSolo = bidNum === 20 ? ptsSolo >= 20 : (ptsSolo >= bidNum && ptsSolo < 20);
+    if (madeSolo) soloWins += 1;
+
+    if (deputyCard) {
+      let dep = -1;
+      for (let s = 1; s < 5; s++) if (handsBase[s].some(c => c.id === deputyCard!.id)) { dep = s; break; }
+      const ptsNorm = simOnce(handsBase, deputyCard, dep, dep < 0);
+      const madeNorm = bidNum === 20 ? ptsNorm >= 20 : (ptsNorm >= bidNum && ptsNorm < 20);
+      if (madeNorm) normWins += 1;
+    }
+    worlds++;
+  }
+
+  const n = Math.max(1, worlds);
+  const pSolo = soloWins / n;
+  const pNormal = deputyCard ? (normWins / n) : pSolo;
+
+  const minSoloFloor = bidNum >= 18 ? 0.84 : bidNum >= 16 ? 0.78 : 0.75;
+  const soloEV = computeV2BidRatingEV(bidNum, pSolo, { ...v2Ctx, suit: trump, solo: true }).ev;
+  const normalEV = computeV2BidRatingEV(bidNum, pNormal, { ...v2Ctx, suit: trump, solo: false }).ev;
+
+  const recommendSolo = pSolo >= minSoloFloor && soloEV > normalEV + 4.0;
+  return { recommendSolo, pSolo, pNormal, soloEV, normalEV };
 }

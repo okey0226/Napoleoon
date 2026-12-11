@@ -1932,7 +1932,6 @@ export function removeRealisticUnseenKittyFromPool(
   if (kittyCount <= 0 || pool.length <= kittyCount) return;
   const isNT = contract.suit === 'NT';
   const trump = contract.suit;
-  const sameColor = !isNT ? sameColorSuitOf(trump as Suit) : null;
 
   for (let k = 0; k < kittyCount && pool.length > 0; k++) {
     const len = pool.length;
@@ -1942,19 +1941,13 @@ export function removeRealisticUnseenKittyFromPool(
       let w: number;
       if (protectedCallCardId && c.id === protectedCallCardId) {
         w = 0;
-      } else if (
-        c.id === '♠A' ||
-        c.id === '♥Q' ||
-        (!isNT && c.rank === 'J' && (c.suit === trump || c.suit === sameColor))
-      ) {
-        w = 0.02;
-      } else if (!isNT && c.suit === trump) {
-        w = 0.08;
-      } else if (c.rank === 'A') {
-        w = 0.12;
       } else if (IS_FACE[c.rank]) {
-        // Any discarded face card is publicly revealed; unseen faces CANNOT be buried in hidden kitty
+        // Any discarded face card is publicly revealed; role cards (♠A/♥Q/正J/裏J), trump faces,
+        // non-trump Aces, and all other unseen faces (10/J/Q/K/A) CANNOT be buried in hidden kitty.
         w = 0;
+      } else if (!isNT && c.suit === trump) {
+        // Non-face trumps keep 0.08 weight (legitimate reluctance preference)
+        w = 0.08;
       } else if (c.rank === '2') {
         w = 0.70;
       } else {

@@ -39,3 +39,12 @@ test('Dirty Dozen guards: verified email, strict hasOnly, no blanket user list, 
   // ID poisoning regex guard
   assert.match(rulesText, /id\.matches\('\^\[a-zA-Z0-9_\\\\-\]\+\$'\)/);
 });
+
+test('COM rating season reset Action 4 enforces one-time monotonic upgrade to 1000/0/0 without affecting ranked stats', () => {
+  assert.match(rulesText, /'comRating', 'comGames', 'comWins', 'comRatingSeason', 'updatedAt'/);
+  assert.match(rulesText, /existing\(\)\.comRatingSeason < incoming\(\)\.comRatingSeason/);
+  assert.match(rulesText, /incoming\(\)\.comRatingSeason == 2/);
+  assert.match(rulesText, /incoming\(\)\.comRating == 1000/);
+  assert.match(rulesText, /incoming\(\)\.comGames == 0/);
+  assert.match(rulesText, /incoming\(\)\.comWins == 0/);
+});

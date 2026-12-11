@@ -3,6 +3,7 @@
 import { SUITS, RANKS, FACE, SV, sameColorSuitOf, defaultStrategy } from './constants.ts';
 import type { BidEntry, BidSignalInfo, BidSuit, Card, Suit, StrategyParams, TrickEntry } from './constants.ts';
 import { computeSuitRunoutCombos, computeHandRunoutSummary } from './ai-combinatorics.ts';
+import { computeV2BidRatingEV, computeV2PassRatingEV, type V2BidRatingContext } from './external-rating.ts';
 
 function groupBySuit(hand: Card[]): Record<string, Card[]> {
   const g: Record<string, Card[]> = {};
@@ -90,9 +91,14 @@ function analyzeOffensive(hand: Card[], trump: BidSuit, context: Record<string, 
     const risk = trumpJ ? 0 : 0.25;
     conditional.push({ cardId: sameColorJ.id, type: 'sameColorJ', certainty: 1.0 - risk, expectedPoints: 0.5 });
   }
-  if (!isNT && trumps.some(c => c.rank === 'A')) absolute.push({ cardId: `${trump}A`, type: 'trumpA', certainty: 0.88, expectedPoints: 0.5 });
-  if (!isNT && trumps.some(c => c.rank === 'K') && trumps.some(c => c.rank === 'A')) {
-    conditional.push({ cardId: `${trump}K`, type: 'trumpK', certainty: 0.75, expectedPoints: 0.5 });
+  if (!isNT && trump !== '♠' && trumps.some(c => c.rank === 'A')) absolute.push({ cardId: `${trump}A`, type: 'trumpA', certainty: 0.88, expectedPoints: 0.5 });
+  if (!isNT && trumps.some(c => c.rank === 'K')) {
+    if (trump !== '♠' && trumps.some(c => c.rank === 'A')) {
+      conditional.push({ cardId: `${trump}K`, type: 'trumpK', certainty: 0.75, expectedPoints: 0.5 });
+    } else if (trump === '♠' && (trumpJ || sameColorJ || trumps.length >= 4)) {
+      const kCert = (trumpJ && sameColorJ) ? 0.85 : trumpJ ? 0.70 : 0.52;
+      conditional.push({ cardId: `${trump}K`, type: 'trumpK', certainty: kCert, expectedPoints: 0.5 });
+    }
   }
 
   for (const suit of SUITS) {
@@ -206,12 +212,18 @@ function analyzeOffensive(hand: Card[], trump: BidSuit, context: Record<string, 
     if (isNT) {
       blendedWins = run.expectedUninterruptedWins * 0.45 + run.expectedTotalRunoutWins * 0.55 * knockoutAccess;
     } else {
-      // In Color contracts, side-suit runout becomes full value once Napoleon strips enemy trumps (5+ trumps)
-      const phase2Unlock = trumps.length >= 5 ? 0.62 : trumps.length >= 4 ? 0.42 : 0.22;
+      // In Color contracts, side-suit runout unlocks reliably only when Napoleon holds trump control (正J / ♠A)
+      const hasTrumpControl = Boolean(hasMighty || trumpJ);
+      const baseUnlock = trumps.length >= 5 ? 0.52 : trumps.length >= 4 ? 0.34 : 0.18;
+      const phase2Unlock = hasTrumpControl ? baseUnlock : baseUnlock * 0.55;
       blendedWins = run.effectiveRunoutWins * (1 - phase2Unlock) + run.expectedTotalRunoutWins * phase2Unlock * knockoutAccess;
     }
 
-    const extraRunout = Math.max(0, blendedWins - alreadyCounted);
+    const extraRunoutRaw = Math.max(0, blendedWins - alreadyCounted);
+    const hasSideHonorStopper = cards.some(c => c.rank === 'A' || c.rank === 'K');
+    const extraRunout = (!isNT && !hasSideHonorStopper && run.topMissingStoppers >= 2)
+      ? extraRunoutRaw * 0.45
+      : extraRunoutRaw;
     if (extraRunout >= 0.22) {
       potential.push({
         type: 'longRun',
@@ -219,18 +231,25 @@ function analyzeOffensive(hand: Card[], trump: BidSuit, context: Record<string, 
         effectiveRun: Math.round(extraRunout * 100) / 100,
         expectedTotalWins: run.expectedTotalRunoutWins,
         expectedUninterruptedWins: run.expectedUninterruptedWins,
-        certainty: isNT ? Math.min(4.8, extraRunout * 1.05) : Math.min(2.1, extraRunout * 0.62),
-        expectedPoints: extraRunout * 0.6,
+        certainty: isNT ? Math.min(4.8, extraRunout * 1.05) : Math.min(1.85, extraRunout * 0.56),
+        expectedPoints: extraRunout * 0.58,
       });
     }
   }
 
-  if (!isNT) {
-    for (const suit of SUITS) {
-      if (suit === trump) continue;
-      if (groups[suit].length <= 1 && trumps.length >= 3) {
-        potential.push({ type: 'voidRuff', suit, certainty: 0.7, expectedPoints: 0.4 });
-      }
+  if (!isNT && trumps.length >= 4) {
+    let voidRuffBudget = 0.72;
+    const voidCands = SUITS
+      .filter(s => s !== trump && groups[s].length <= 1)
+      .sort((a, b) => groups[a].length - groups[b].length);
+    for (const suit of voidCands) {
+      if (voidRuffBudget <= 0.05) break;
+      const len = groups[suit].length;
+      if (len === 1 && groups[suit][0].rank === 'A') continue;
+      const rawRuff = len === 0 ? 0.42 : 0.18;
+      const credit = Math.min(voidRuffBudget, rawRuff);
+      voidRuffBudget -= credit;
+      potential.push({ type: 'voidRuff', suit, certainty: credit, expectedPoints: credit * 0.55 });
     }
   }
 
@@ -330,6 +349,14 @@ function analyzeDefensive(hand: Card[], trump: BidSuit, context: Record<string, 
         probability: hasSameJ ? 0.65 : 0.78,
         expectedPointsLost: hasSameJ ? 1.8 : 2.6,
         severity: 'high',
+      });
+    } else if (trump === '♠' && hasMighty && sideAceCnt === 0 && !hasJ) {
+      losses.push({
+        type: 'NO_SIDE_STOPPERS',
+        trickBand: [1, 6],
+        probability: 0.60,
+        expectedPointsLost: 1.1,
+        severity: 'mid',
       });
     }
   }
@@ -914,13 +941,19 @@ function computePMakeFromScenarios(offensive: any, defensive: any, points: any, 
   const deputyPts = points?.deputyExpected ?? 2.4;
   const kitaiRes: DeputyExpectationResult | undefined = points?.deputyKitai;
   const hasRealBossControl = (offensive?.totalAbsolute || 0) >= 1 || (offensive?.totalConditional || 0) >= 0.85;
-  const deputyContributionWeight = hasRealBossControl ? 0.90 : 0.65;
-  const myFacePts = (points?.myFaceCount || 0) * 0.3;
+  const deputyContributionWeight = hasRealBossControl ? 0.88 : 0.64;
+  const bossFaceCount =
+    (offensive?.absolute?.length || 0) +
+    (offensive?.conditional?.filter((w: any) =>
+      w.type === 'sameColorJ' || w.type === 'trumpK' || w.type === 'sideA_safe' || w.type === 'sideA_cut_risk' || w.type === 'mighty_shadow_risk',
+    ).length || 0);
+  const nonBossFaces = Math.max(0, (points?.myFaceCount || 0) - bossFaceCount);
+  const myFacePts = nonBossFaces * 0.24 + Math.min(bossFaceCount, 4) * 0.14;
   const kittyLostPts = points?.kittyFaces || 0;
   const defLost = defensive?.totalExpectedLostPoints || 0;
 
-  // Offset 2.9 balances the richer uncalledNaturalScore (+0.5..+1.3) while amplifying high-Kitai vs zero-Kitai contrast!
-  const rawExpected = 2.9 + ctrlTricks * 1.75 + deputyPts * deputyContributionWeight + myFacePts - structuralPenalty - defLost * 0.55;
+  const effectiveCtrl = ctrlTricks <= 5.6 ? ctrlTricks : 5.6 + (ctrlTricks - 5.6) * 0.78;
+  const rawExpected = 3.30 + effectiveCtrl * 1.70 + deputyPts * deputyContributionWeight + myFacePts - structuralPenalty - defLost * 0.42;
   const maxPossible = Math.max(0, 20 - kittyLostPts);
   const napExpected = Math.max(2.0, Math.min(maxPossible, rawExpected));
   const kitaiVarianceAdj = kitaiRes && kitaiRes.calledWinProb >= 0.88 ? -0.15 : 0;
@@ -1037,7 +1070,7 @@ export function analyzeHandForBid(hand: Card[], trump: BidSuit, context: Record<
 
   const hasMighty = offensive.absolute.some((w: any) => w.type === 'mighty' || w.type === 'mighty_defended');
   const hasTrumpJ = offensive.absolute.some((w: any) => w.type === 'trumpJ');
-  const hasTrumpA = offensive.absolute.some((w: any) => w.type === 'trumpA');
+  const hasTrumpA = offensive.absolute.some((w: any) => w.type === 'trumpA') || (trump === '♠' && hasMighty);
   const overwhelmingControl = (hasMighty && hasTrumpJ && hasTrumpA) || offensive.totalAbsolute >= 3;
 
   return {
@@ -1437,6 +1470,18 @@ export function computeOptimalBidStrategy(hand: Card[], trump: BidSuit, context:
     return Math.min(0.45, base + (round >= 7 ? 0.04 : 0));
   };
 
+  const mult = Math.max(1, Math.round(Number(context.mult) || 1));
+  const roundScoreMult = round >= 10 ? 2 : 1;
+  const effectiveMult = mult * roundScoreMult;
+  const v2Ctx: V2BidRatingContext = {
+    suit: trump,
+    round,
+    mult,
+    mySeat,
+    matchScores: Array.isArray(context.matchScores) ? context.matchScores : null,
+    matchRatingRounds: Array.isArray(context.matchRatingRounds) ? context.matchRatingRounds : [],
+  };
+
   const bidEVs: any[] = [];
   for (let n = 13; n <= 20; n++) {
     const rawP = bidOutcome.pMake[n] || 0;
@@ -1455,8 +1500,10 @@ export function computeOptimalBidStrategy(hand: Card[], trump: BidSuit, context:
       pAuctionWin *= 1 - pOppBeats;
     }
     pAuctionWin = Math.max(0.08, pAuctionWin);
-    const unit = n - 12;
-    const napEV = 2 * (2 * p - 1) * unit;
+    const unit = (n - 12) * effectiveMult;
+    const v2 = computeV2BidRatingEV(n, p, v2Ctx);
+    const v2BonusPeakEdge = 0.28 * p * (v2.highWinBonus + v2.marginalPeakGain);
+    const napEV = 2 * (2 * p - 1) * unit + v2BonusPeakEdge;
     let oppMaxBid = n;
     for (const s in oppBids) if (oppBids[s].expected > oppMaxBid) oppMaxBid = oppBids[s].expected;
     const oppPMake = Math.max(0.24, Math.min(0.60, 0.56 - (oppMaxBid - 13) * 0.045));
@@ -1464,18 +1511,20 @@ export function computeOptimalBidStrategy(hand: Card[], trump: BidSuit, context:
     const allianceEV = -unit * (2 * oppPMake - 1);
     const loseEV = pBeDeputyIfLose * deputyEV + (1 - pBeDeputyIfLose) * allianceEV;
     const totalEV = pAuctionWin * napEV + (1 - pAuctionWin) * loseEV;
-    bidEVs.push({ bid: n, pMake: p, rawPMake: rawP, pAuctionWin, napEV, loseEV, totalEV });
+    bidEVs.push({ bid: n, pMake: p, rawPMake: rawP, pAuctionWin, napEV, loseEV, totalEV, v2Ev: v2.ev });
   }
 
   let passEV = -0.25;
   if (currentHighNum >= 13) {
-    const unit = currentHighNum - 12;
+    const unit = (currentHighNum - 12) * effectiveMult;
     let oppMaxBid = currentHighNum;
     for (const s in oppBids) if (oppBids[s].expected > oppMaxBid) oppMaxBid = oppBids[s].expected;
     const oppPMake = Math.max(0.24, Math.min(0.60, 0.56 - (oppMaxBid - 13) * 0.045));
     const deputyEV = unit * (2 * oppPMake - 1);
     const allianceEV = -unit * (2 * oppPMake - 1);
-    passEV = pBeDeputyIfLose * deputyEV + (1 - pBeDeputyIfLose) * allianceEV;
+    const v2PassR = computeV2PassRatingEV(currentHighNum, oppPMake, pBeDeputyIfLose, v2Ctx);
+    const basePass = pBeDeputyIfLose * deputyEV + (1 - pBeDeputyIfLose) * allianceEV;
+    passEV = basePass * 0.72 + v2PassR * 0.28;
   }
 
   const currentHighSuit = (currentHigh?.suit || '') as BidSuit | '';
@@ -1544,6 +1593,7 @@ export function computeProperBidByStrategy(
   round = 1,
   currentHigh: any = null,
   playRolloutFn: ((ctx: any) => Card | null) | null = null,
+  extraCtx: { mult?: number; matchRatingRounds?: any[] } = {},
 ) {
   const receivedSignals = Array.isArray(bidSignals) ? bidSignals : (bidSignals?.received || []);
   const strategy = computeOptimalBidStrategy(hand, trump, {
@@ -1552,6 +1602,8 @@ export function computeProperBidByStrategy(
     bidHistory,
     matchScores,
     round,
+    mult: extraCtx?.mult ?? 1,
+    matchRatingRounds: extraCtx?.matchRatingRounds ?? [],
     currentHigh,
     openKitty: openKitty || [],
     playedCards: playedCards || [],
@@ -1590,6 +1642,7 @@ export function shouldBidByStrategy(
   voids: Array<Record<string, boolean>> = [{}, {}, {}, {}, {}],
   playRolloutFn: ((ctx: any) => Card | null) | null = null,
   round = 1,
+  extraCtx: { mult?: number; matchRatingRounds?: any[] } = {},
 ) {
   if (!Array.isArray(hand) || !hand.length) return null;
   const p = params || defaultStrategy();
@@ -1602,6 +1655,8 @@ export function shouldBidByStrategy(
       params: p,
       mySeat,
       round,
+      mult: extraCtx?.mult ?? 1,
+      matchRatingRounds: extraCtx?.matchRatingRounds ?? [],
       currentHigh,
       bidHistory,
       matchScores,

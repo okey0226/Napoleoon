@@ -314,6 +314,7 @@ function simulateAuction(
   bidHistoryOut: any[],
   round = 1,
   matchScores = [0, 0, 0, 0, 0],
+  mult = 1,
 ) {
   const roles = seatParams.map((p, i) => {
     try { return determineRole(hands[i], p); }
@@ -327,7 +328,7 @@ function simulateAuction(
   let turnSeat = 0;
   let actionCount = 0;
   let stageCount = 0;
-  const minBid = round >= 10 ? finalAuctionRuleLocal(matchScores, 1).minBid : 13;
+  const minBid = round >= 10 ? finalAuctionRuleLocal(matchScores, mult).minBid : 13;
 
   const isSeatAppealing = (s: number): boolean => {
     for (let i = bidHistoryOut.length - 1; i >= 0; i--) {
@@ -360,6 +361,7 @@ function simulateAuction(
         matchScores,
         round,
         minBid,
+        mult,
       });
 
       const myPriorBids = bidHistoryOut.filter(b => b.round === round && b.seat === seat && (b.num || 0) >= 13);
@@ -504,7 +506,7 @@ function simRound(
   }
 
   const bidHistoryLocal: any[] = [];
-  const high = simulateAuction(hands, seatParams, kitty, bidHistoryLocal, round, matchScores);
+  const high = simulateAuction(hands, seatParams, kitty, bidHistoryLocal, round, matchScores, mult);
 
   let nap: number;
   let trump: BidSuit;

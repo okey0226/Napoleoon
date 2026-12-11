@@ -548,7 +548,8 @@ export interface HighBidBonusRow {
  *   - 17 win: Napoleon +6, Coalition -2 each (Deputy 0)
  *   - 18..20 win: Napoleon +9, Coalition -3 each (Deputy 0)
  * - Solo (ひとり立ち, 4 Coalition opponents):
- *   - 15..20 win: Napoleon +8, all other 4 players -2 each (exact zero-sum)
+ *   - d >= 15 win: Napoleon 8 + 4*(d - 15), other 4 each -2 - (d - 15) (strict zero-sum)
+ *   - 14 or below: 0
  * - Loss / all-take loss / below threshold: 0 (no failure penalty)
  */
 export const HIGH_BID_BONUS_TABLE: Readonly<Record<number, HighBidBonusRow>> = {
@@ -561,9 +562,26 @@ export const HIGH_BID_BONUS_TABLE: Readonly<Record<number, HighBidBonusRow>> = {
 
 export const SOLO_HIGH_BID_BONUS = {
   minBid: 15,
+  baseNapoleon: 8,
+  stepNapoleon: 4,
+  baseCoalition: -2,
+  stepCoalition: -1,
   napoleon: 8,
   coalition: -2,
 } as const;
+
+export const PEAK_AXIS_WEIGHT = 0.5;
+export const PEAK_ADJUTANT_CREDIT = 0;
+
+export function computeSoloHighBidBonuses(bid: number): { napoleon: number; coalition: number } {
+  const d = Math.round(Number(bid) || 0);
+  if (d < SOLO_HIGH_BID_BONUS.minBid) return { napoleon: 0, coalition: 0 };
+  const diff = d - SOLO_HIGH_BID_BONUS.minBid;
+  return {
+    napoleon: SOLO_HIGH_BID_BONUS.baseNapoleon + SOLO_HIGH_BID_BONUS.stepNapoleon * diff,
+    coalition: SOLO_HIGH_BID_BONUS.baseCoalition - diff,
+  };
+}
 
 export interface HighBidBonusInput {
   nap: number;
@@ -584,9 +602,10 @@ export function computeHighBidBonusDeltas(input: HighBidBonusInput): number[] {
   const isSolo = Boolean(input.solo) || input.deputy === nap || input.deputy < 0 || input.deputy > 4;
   if (isSolo) {
     if (bid < SOLO_HIGH_BID_BONUS.minBid) return deltas;
-    deltas[nap] = SOLO_HIGH_BID_BONUS.napoleon;
+    const { napoleon, coalition } = computeSoloHighBidBonuses(bid);
+    deltas[nap] = napoleon;
     for (let s = 0; s < 5; s++) {
-      if (s !== nap) deltas[s] = SOLO_HIGH_BID_BONUS.coalition;
+      if (s !== nap) deltas[s] = coalition;
     }
     return deltas;
   }
@@ -602,6 +621,380 @@ export function computeHighBidBonusDeltas(input: HighBidBonusInput): number[] {
   return deltas;
 }
 
+export type PeakRole = 'napoleon' | 'deputy';
+
+export interface PeakRoundInput extends HighBidBonusInput {
+  round?: number;
+  suit?: BidSuit;
+  points?: number;
+}
+
+export interface PeakAxisSeatResult {
+  seat: number;
+  peakValue: number;
+  peakDeclaration: number | null;
+  peakRole: PeakRole | null;
+  peakSolo: boolean;
+  peakSuit: BidSuit | null;
+  peakRank: number;
+  isTie: boolean;
+  peakDelta: number;
+  label: string;
+  displayText: string;
+}
+
+export interface PeakCumulativeStanding extends PeakAxisSeatResult {
+  name: string;
+}
+
+export interface PeakTrophyShape {
+  axisValue: number;
+  label: string;
+  declaration: number;
+  suit: BidSuit;
+  solo: boolean;
+  callCardId: string | null;
+  hand: string[];
+  points: number;
+  round: number;
+  achievedAt: number;
+  mode?: 'com' | 'ranked' | 'friend';
+}
+
+const VALID_BID_SUITS: ReadonlySet<string> = new Set(['♣', '♦', '♥', '♠', 'NT']);
+const VALID_52_CARD_ID_SET: ReadonlySet<string> = new Set(
+  SUITS.flatMap(s => RANKS.map(r => `${s}${r}`)),
+);
+
+function normalizeBidSuit(raw: unknown): BidSuit {
+  return typeof raw === 'string' && VALID_BID_SUITS.has(raw) ? (raw as BidSuit) : '♠';
+}
+
+/**
+ * Axis value for a successful Napoleon declaration (§4.1 & §4.2):
+ * Solo16..20 => 22..26, Solo15 => 21, NT20 (non-solo) => 20.5, Trump20 => 20, <=19 => bid.
+ * Solo NT follows the exact same solo scaling rule.
+ */
+export function computeNapoleonPeakAxisValue(declaration: number, solo: boolean, suit: BidSuit): number {
+  const d = Math.round(Number(declaration) || 0);
+  if (d < 13) return 12;
+  if (solo) {
+    if (d >= 16) return 22 + (d - 16);
+    if (d === 15) return 21;
+    return d;
+  }
+  if (d === 20 && suit === 'NT') return 20.5;
+  return d;
+}
+
+/**
+ * Deputy credit is disabled: only Napoleon declarations count toward the Peak Declaration Axis.
+ */
+export function computeDeputyPeakAxisValue(_declaration: number): number {
+  return 12;
+}
+
+export function formatPeakDeclarationLabel(
+  declaration: number | null,
+  suit: BidSuit | null,
+  solo: boolean,
+): string {
+  if (declaration === null || !Number.isFinite(declaration) || declaration < 13) return '成功なし';
+  const d = Math.round(declaration);
+  if (solo) return `ソロ${d}`;
+  if (suit === 'NT') return `NT${d}`;
+  return `${suit ?? '♠'}${d}`;
+}
+
+export function formatPeakAxisDisplayText(peak: {
+  peakValue: number;
+  peakDeclaration: number | null;
+  peakRole: PeakRole | null;
+  peakSolo: boolean;
+  peakSuit: BidSuit | null;
+}): string {
+  if (peak.peakRole !== 'napoleon' || peak.peakDeclaration === null) return '成功なし';
+  return formatPeakDeclarationLabel(peak.peakDeclaration, peak.peakSuit, peak.peakSolo);
+}
+
+/**
+ * Rounds an exact-sum-zero array of float deltas to 0.1R units using Largest Remainder
+ * so the 5-player sum remains strictly 0 (0.0) without floating-point or rounding drift.
+ */
+function roundZeroSumTenths(rawValues: number[]): number[] {
+  const scaled = rawValues.map(v => v * 10);
+  const floored = scaled.map(v => Math.floor(v + 1e-12));
+  const targetTenths = Math.round(scaled.reduce((a, b) => a + b, 0));
+  let remainder = targetTenths - floored.reduce((a, b) => a + b, 0);
+
+  if (remainder > 0) {
+    const order = scaled
+      .map((v, i) => ({ i, frac: v - floored[i], raw: rawValues[i] }))
+      .sort((a, b) => b.frac - a.frac || b.raw - a.raw || a.i - b.i);
+    for (let k = 0; k < order.length && remainder > 0; k++) {
+      floored[order[k].i] += 1;
+      remainder -= 1;
+    }
+  } else if (remainder < 0) {
+    const order = scaled
+      .map((v, i) => ({ i, frac: v - floored[i], raw: rawValues[i] }))
+      .sort((a, b) => a.frac - b.frac || a.raw - b.raw || a.i - b.i);
+    for (let k = 0; k < order.length && remainder < 0; k++) {
+      floored[order[k].i] -= 1;
+      remainder += 1;
+    }
+  }
+
+  return floored.map(tenths => {
+    const clean = tenths === 0 ? 0 : tenths / 10;
+    return Object.is(clean, -0) ? 0 : clean;
+  });
+}
+
+export function computePeakAxisEvaluation(
+  rounds: readonly PeakRoundInput[] = [],
+  peakWeight = PEAK_AXIS_WEIGHT,
+): PeakAxisSeatResult[] {
+  const safeWeight = Number.isFinite(peakWeight) ? peakWeight : PEAK_AXIS_WEIGHT;
+  const best: Array<{
+    value: number;
+    declaration: number | null;
+    role: PeakRole | null;
+    solo: boolean;
+    suit: BidSuit | null;
+  }> = Array.from({ length: 5 }, () => ({
+    value: 12,
+    declaration: null,
+    role: null,
+    solo: false,
+    suit: null,
+  }));
+
+  for (const r of rounds) {
+    if (!r || !r.made || r.allTakeLoss) continue;
+    const nap = r.nap;
+    if (!Number.isInteger(nap) || nap < 0 || nap > 4) continue;
+    const d = Math.round(Number(r.bid) || 13);
+    if (d < 13 || d > 20) continue;
+    const suit = normalizeBidSuit(r.suit);
+    const isSolo = Boolean(r.solo) || r.deputy === nap || r.deputy < 0 || r.deputy > 4;
+
+    const napVal = computeNapoleonPeakAxisValue(d, isSolo, suit);
+    const curNap = best[nap];
+    if (napVal > curNap.value || (napVal === curNap.value && curNap.role !== 'napoleon')) {
+      best[nap] = {
+        value: napVal,
+        declaration: d,
+        role: 'napoleon',
+        solo: isSolo,
+        suit,
+      };
+    }
+  }
+
+  const sorted = best
+    .map((b, seat) => ({ value: b.value, seat }))
+    .sort((a, b) => b.value - a.value || a.seat - b.seat);
+
+  const rawDeltas = [0, 0, 0, 0, 0];
+  const ranks = [1, 1, 1, 1, 1];
+  const isTies = [false, false, false, false, false];
+
+  let pos = 0;
+  while (pos < 5) {
+    let end = pos;
+    while (end + 1 < 5 && sorted[end + 1].value === sorted[pos].value) end++;
+    const count = end - pos + 1;
+    let totalRankBase = 0;
+    for (let r = pos + 1; r <= end + 1; r++) totalRankBase += RATING_BASE[r];
+    const weightedAvg = (totalRankBase / count) * safeWeight;
+    const displayRank = pos + 1;
+
+    for (let i = pos; i <= end; i++) {
+      const seat = sorted[i].seat;
+      rawDeltas[seat] = weightedAvg;
+      ranks[seat] = displayRank;
+      isTies[seat] = count > 1;
+    }
+    pos = end + 1;
+  }
+
+  const zeroSumDeltas = roundZeroSumTenths(rawDeltas);
+
+  return best.map((b, seat) => {
+    const label = b.role === null || b.declaration === null
+      ? '成功なし'
+      : formatPeakDeclarationLabel(b.declaration, b.suit, b.solo);
+    const displayText = formatPeakAxisDisplayText({
+      peakValue: b.value,
+      peakDeclaration: b.declaration,
+      peakRole: b.role,
+      peakSolo: b.solo,
+      peakSuit: b.suit,
+    });
+    return {
+      seat,
+      peakValue: b.value,
+      peakDeclaration: b.declaration,
+      peakRole: b.role,
+      peakSolo: b.solo,
+      peakSuit: b.suit,
+      peakRank: ranks[seat],
+      isTie: isTies[seat],
+      peakDelta: zeroSumDeltas[seat],
+      label,
+      displayText,
+    };
+  });
+}
+
+export function computePeakStandings(
+  rounds: readonly PeakRoundInput[] = [],
+  playerNames: readonly string[] = [],
+  options: { peakWeight?: number } = {},
+): PeakCumulativeStanding[] {
+  const evaluated = computePeakAxisEvaluation(rounds, options.peakWeight);
+  return evaluated
+    .map(item => ({
+      ...item,
+      name: String(playerNames[item.seat] || `P${item.seat + 1}`),
+    }))
+    .sort((a, b) => b.peakValue - a.peakValue || a.seat - b.seat);
+}
+
+export function validateHand10CardIds(raw: unknown): string[] | null {
+  if (!Array.isArray(raw) || raw.length !== 10) return null;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    const id = typeof item === 'string'
+      ? item.trim()
+      : (item && typeof item === 'object' && typeof (item as { id?: unknown }).id === 'string'
+        ? (item as { id: string }).id.trim()
+        : '');
+    if (!id || !VALID_52_CARD_ID_SET.has(id) || seen.has(id)) return null;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
+export function buildPeakTrophyCandidate(input: {
+  isNapoleon: boolean;
+  made: boolean;
+  allTakeLoss?: boolean;
+  declaration: number;
+  suit: BidSuit;
+  solo: boolean;
+  callCardId?: string | null;
+  hand: unknown;
+  points: number;
+  round: number;
+  achievedAt: number;
+  mode?: 'com' | 'ranked' | 'friend';
+}): PeakTrophyShape | undefined {
+  if (!input.isNapoleon || !input.made || input.allTakeLoss) return undefined;
+  const declaration = Math.round(Number(input.declaration) || 0);
+  const points = Math.round(Number(input.points) || 0);
+  if (declaration < 13 || declaration > 20) return undefined;
+  if (points < declaration || points > 20 || (declaration < 20 && points === 20)) return undefined;
+  const hand = validateHand10CardIds(input.hand);
+  if (!hand) return undefined;
+  const suit = normalizeBidSuit(input.suit);
+  const solo = Boolean(input.solo);
+  const callCardId = solo
+    ? null
+    : (typeof input.callCardId === 'string' && VALID_52_CARD_ID_SET.has(input.callCardId) ? input.callCardId : null);
+  const round = Number.isFinite(input.round) ? Math.max(1, Math.min(30, Math.trunc(input.round))) : 1;
+  const achievedAt = Number.isFinite(input.achievedAt) && input.achievedAt > 0 ? Math.trunc(input.achievedAt) : Date.now();
+  const out: PeakTrophyShape = {
+    axisValue: computeNapoleonPeakAxisValue(declaration, solo, suit),
+    label: formatPeakDeclarationLabel(declaration, suit, solo),
+    declaration,
+    suit,
+    solo,
+    callCardId,
+    hand,
+    points,
+    round,
+    achievedAt,
+  };
+  if (input.mode === 'com' || input.mode === 'ranked' || input.mode === 'friend') {
+    out.mode = input.mode;
+  }
+  return out;
+}
+
+export function normalizePeakTrophy(
+  raw: unknown,
+  fallbackMode?: 'com' | 'ranked' | 'friend',
+): PeakTrophyShape | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  const declarationRaw = Number(obj.declaration);
+  if (!Number.isInteger(declarationRaw) || declarationRaw < 13 || declarationRaw > 20) return undefined;
+  const pointsRaw = Number(obj.points);
+  if (!Number.isInteger(pointsRaw) || pointsRaw < declarationRaw || pointsRaw > 20) return undefined;
+  if (declarationRaw < 20 && pointsRaw === 20) return undefined;
+  if (typeof obj.suit !== 'string' || !VALID_BID_SUITS.has(obj.suit)) return undefined;
+  const suit = obj.suit as BidSuit;
+  const hand = validateHand10CardIds(obj.hand);
+  if (!hand) return undefined;
+  const achievedAtRaw = Number(obj.achievedAt);
+  if (!Number.isFinite(achievedAtRaw) || achievedAtRaw <= 0) return undefined;
+
+  const solo = Boolean(obj.solo);
+  const callCardId = solo
+    ? null
+    : (typeof obj.callCardId === 'string' && VALID_52_CARD_ID_SET.has(obj.callCardId) ? obj.callCardId : null);
+  const roundRaw = Number(obj.round);
+  const round = Number.isFinite(roundRaw) ? Math.max(1, Math.min(30, Math.trunc(roundRaw))) : 1;
+  const mode = obj.mode === 'com' || obj.mode === 'ranked' || obj.mode === 'friend' ? obj.mode : fallbackMode;
+
+  const out: PeakTrophyShape = {
+    axisValue: computeNapoleonPeakAxisValue(declarationRaw, solo, suit),
+    label: formatPeakDeclarationLabel(declarationRaw, suit, solo),
+    declaration: declarationRaw,
+    suit,
+    solo,
+    callCardId,
+    hand,
+    points: pointsRaw,
+    round,
+    achievedAt: Math.trunc(achievedAtRaw),
+  };
+  if (mode) out.mode = mode;
+  return out;
+}
+
+export function updateMatchPeakTrophy(
+  current: PeakTrophyShape | undefined,
+  candidate: PeakTrophyShape | undefined,
+): PeakTrophyShape | undefined {
+  if (!candidate) return current;
+  if (!current) return candidate;
+  return candidate.axisValue > current.axisValue ? candidate : current;
+}
+
+export function selectCareerPeakTrophy(
+  games: ReadonlyArray<{ peakTrophy?: unknown; mode?: 'com' | 'ranked' | 'friend' }>,
+): PeakTrophyShape | null {
+  if (!Array.isArray(games) || games.length === 0) return null;
+  let best: PeakTrophyShape | null = null;
+  for (const g of games) {
+    const normalized = normalizePeakTrophy(g?.peakTrophy, g?.mode);
+    if (!normalized) continue;
+    if (
+      !best ||
+      normalized.axisValue > best.axisValue ||
+      (normalized.axisValue === best.axisValue && normalized.achievedAt < best.achievedAt)
+    ) {
+      best = normalized;
+    }
+  }
+  return best;
+}
+
 export interface MatchRatingChange {
   outcome: 'win' | 'draw' | 'loss';
   delta: number;
@@ -610,15 +1003,43 @@ export interface MatchRatingChange {
   abandoned: boolean;
   abandonPenalty: number;
   baseDelta: number;
-  scoreDelta?: number;
-  declarationDelta?: number;
-  breakdown: { rank: number; declarationDelta?: number; rounds: any[] };
+  scoreDelta: number;
+  declarationDelta: number;
+  peakDelta: number;
+  peakValue: number;
+  peakDeclaration: number | null;
+  peakRole: PeakRole | null;
+  peakSolo: boolean;
+  peakSuit: BidSuit | null;
+  peakRank: number;
+  blunderDelta: number;
+  capAdjustment: number;
+  stands: number;
+  standWins: number;
+  standLosses: number;
+  blunderNotices: any[];
+  breakdown: {
+    rank: number;
+    baseDelta: number;
+    scoreDelta: number;
+    declarationDelta: number;
+    peakDelta: number;
+    blunderDelta: number;
+    capAdjustment: number;
+    rounds: Array<{ round: number; declarationDelta: number; blunderDelta: number }>;
+    allBlunders: any[];
+  };
 }
 
 export const matchRatingChanges = (
   matchScores: number[],
   abandonedSeats: number[] = [],
-  options: { forceBreakTie?: boolean; rounds?: Array<HighBidBonusInput & { round?: number }> } = {},
+  options: {
+    forceBreakTie?: boolean;
+    rounds?: Array<PeakRoundInput>;
+    peakWeight?: number;
+    cap?: number;
+  } = {},
 ): MatchRatingChange[] => {
   const abandoned = new Set(Array.isArray(abandonedSeats) ? abandonedSeats : []);
   const forceBreak = options.forceBreakTie === true;
@@ -649,24 +1070,37 @@ export const matchRatingChanges = (
     pos = end + 1;
   }
 
+  const stands = [0, 0, 0, 0, 0];
+  const standWins = [0, 0, 0, 0, 0];
+  const standLosses = [0, 0, 0, 0, 0];
   const declarationDeltas = [0, 0, 0, 0, 0];
-  const roundBreakdowns: Array<Array<{ round: number; declarationDelta: number }>> = Array.from({ length: 5 }, () => []);
+  const roundBreakdowns: Array<Array<{ round: number; declarationDelta: number; blunderDelta: number }>> = Array.from({ length: 5 }, () => []);
   rounds.forEach((rd, idx) => {
+    if (rd.nap >= 0 && rd.nap <= 4) {
+      stands[rd.nap] += 1;
+      if (rd.made && !rd.allTakeLoss) standWins[rd.nap] += 1;
+      else standLosses[rd.nap] += 1;
+    }
     const bonus = computeHighBidBonusDeltas(rd);
     const roundNo = Number(rd.round) || idx + 1;
     for (let s = 0; s < 5; s++) {
       declarationDeltas[s] += bonus[s];
-      roundBreakdowns[s].push({ round: roundNo, declarationDelta: bonus[s] });
+      roundBreakdowns[s].push({ round: roundNo, declarationDelta: bonus[s], blunderDelta: 0 });
     }
   });
 
+  const peakAxis = computePeakAxisEvaluation(rounds, options.peakWeight);
+
   return matchScores.map((score, i) => {
     const r = results[i];
+    const peak = peakAxis[i];
     const isAbandoned = abandoned.has(i);
     const abandonPenalty = isAbandoned ? -30 : 0;
     const scoreDelta = Math.round(score * SCORE_RATE_MULTIPLIER * 10) / 10;
     const declDelta = Math.round(declarationDeltas[i] * 10) / 10;
-    const delta = Math.round((r.delta + scoreDelta + declDelta + abandonPenalty) * 10) / 10;
+    const rawTotal = r.delta + scoreDelta + declDelta + peak.peakDelta + abandonPenalty;
+    const roundedDelta = Math.round(rawTotal * 10) / 10;
+    const delta = Object.is(roundedDelta, -0) ? 0 : roundedDelta;
     let outcome: 'win' | 'draw' | 'loss' = 'loss';
     if (r.placement === 1) outcome = 'win';
     else if (r.placement === 2 || r.placement === 3) outcome = 'draw';
@@ -682,7 +1116,30 @@ export const matchRatingChanges = (
       baseDelta: r.delta,
       scoreDelta,
       declarationDelta: declDelta,
-      breakdown: { rank: r.placement, declarationDelta: declDelta, rounds: roundBreakdowns[i] },
+      peakDelta: peak.peakDelta,
+      peakValue: peak.peakValue,
+      peakDeclaration: peak.peakDeclaration,
+      peakRole: peak.peakRole,
+      peakSolo: peak.peakSolo,
+      peakSuit: peak.peakSuit,
+      peakRank: peak.peakRank,
+      blunderDelta: 0,
+      capAdjustment: 0,
+      stands: stands[i],
+      standWins: standWins[i],
+      standLosses: standLosses[i],
+      blunderNotices: [],
+      breakdown: {
+        rank: r.placement,
+        baseDelta: r.delta,
+        scoreDelta,
+        declarationDelta: declDelta,
+        peakDelta: peak.peakDelta,
+        blunderDelta: 0,
+        capAdjustment: 0,
+        rounds: roundBreakdowns[i],
+        allBlunders: [],
+      },
     };
   });
 };

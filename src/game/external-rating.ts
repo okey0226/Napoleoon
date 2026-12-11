@@ -4,19 +4,75 @@
 import {
   FACE,
   HIGH_BID_BONUS_TABLE,
+  PEAK_ADJUTANT_CREDIT,
+  PEAK_AXIS_WEIGHT,
   RANKS,
   RATING_BASE,
   SCORE_RATE_MULTIPLIER,
   SOLO_HIGH_BID_BONUS,
   SUITS,
+  buildPeakTrophyCandidate,
   cardPowerCanonical,
+  computeDeputyPeakAxisValue,
   computeHighBidBonusDeltas,
+  computeNapoleonPeakAxisValue,
+  computePeakAxisEvaluation,
+  computePeakStandings,
+  computeSoloHighBidBonuses,
+  formatPeakAxisDisplayText,
+  formatPeakDeclarationLabel,
   isSameColorSuit,
+  matchRatingChanges,
+  normalizePeakTrophy,
+  selectCareerPeakTrophy,
+  updateMatchPeakTrophy,
+  validateHand10CardIds,
 } from './constants.ts';
-import type { BidSuit, Card, Contract, HighBidBonusRow, Rank, Suit, TrickEntry } from './constants.ts';
+import type {
+  BidSuit,
+  Card,
+  Contract,
+  HighBidBonusRow,
+  MatchRatingChange,
+  PeakAxisSeatResult,
+  PeakCumulativeStanding,
+  PeakRole,
+  PeakRoundInput,
+  PeakTrophyShape,
+  Rank,
+  Suit,
+  TrickEntry,
+} from './constants.ts';
 
-export { HIGH_BID_BONUS_TABLE, SOLO_HIGH_BID_BONUS, computeHighBidBonusDeltas };
-export type { HighBidBonusRow };
+export {
+  HIGH_BID_BONUS_TABLE,
+  PEAK_ADJUTANT_CREDIT,
+  PEAK_AXIS_WEIGHT,
+  SOLO_HIGH_BID_BONUS,
+  buildPeakTrophyCandidate,
+  computeDeputyPeakAxisValue,
+  computeHighBidBonusDeltas,
+  computeNapoleonPeakAxisValue,
+  computePeakAxisEvaluation,
+  computePeakStandings,
+  computeSoloHighBidBonuses,
+  formatPeakAxisDisplayText,
+  formatPeakDeclarationLabel,
+  matchRatingChanges,
+  normalizePeakTrophy,
+  selectCareerPeakTrophy,
+  updateMatchPeakTrophy,
+  validateHand10CardIds,
+};
+export type {
+  HighBidBonusRow,
+  MatchRatingChange,
+  PeakAxisSeatResult,
+  PeakCumulativeStanding,
+  PeakRole,
+  PeakRoundInput,
+  PeakTrophyShape,
+};
 
 // ==========================================
 // 1. Exact Declaration Rate Table (Zero-Sum per round)
@@ -609,6 +665,7 @@ export interface ExternalMatchRatingOptions {
   forceBreakTie?: boolean;
   rounds?: RoundRatingRecord[];
   cap?: number;
+  peakWeight?: number;
 }
 
 export interface SeatBlunderNotice {
@@ -621,139 +678,12 @@ export interface SeatBlunderNotice {
   reason: string;
 }
 
-export interface MatchRatingChange {
-  outcome: 'win' | 'draw' | 'loss';
-  delta: number;
-  placement: number;
-  tie: { group: number[]; count: number; broken?: boolean } | null;
-  abandoned: boolean;
-  abandonPenalty: number;
-  baseDelta: number;
-  scoreDelta: number;
-  declarationDelta: number;
-  blunderDelta: number;
-  capAdjustment: number;
-  stands: number;
-  standWins: number;
-  standLosses: number;
-  blunderNotices: SeatBlunderNotice[];
-  breakdown: {
-    rank: number;
-    baseDelta: number;
-    scoreDelta: number;
-    declarationDelta: number;
-    blunderDelta: number;
-    capAdjustment: number;
-    rounds: Array<{ round: number; declarationDelta: number; blunderDelta: number }>;
-    allBlunders: BlunderEvent[];
-  };
-}
-
 export function computeExternalMatchRating(
   matchScores: number[],
   abandonedSeats: number[] = [],
   options: ExternalMatchRatingOptions = {},
 ): MatchRatingChange[] {
-  const abandoned = new Set(Array.isArray(abandonedSeats) ? abandonedSeats : []);
-  const forceBreak = options.forceBreakTie === true;
-  const rounds = Array.isArray(options.rounds) ? options.rounds : [];
-
-  // 1. Mahjong-style placement points (1st:+20, 2nd:+8, 3rd:0, 4th:-8, 5th:-20 with exact tie averaging)
-  const sorted = matchScores
-    .map((s, i) => ({ score: s, seat: i }))
-    .sort((a, b) => b.score - a.score || a.seat - b.seat);
-
-  const placementResults: Array<{ delta: number; placement: number; tie: { group: number[]; count: number } | null }> = Array(5);
-  let pos = 0;
-  while (pos < 5) {
-    let end = pos;
-    while (end + 1 < 5 && sorted[end + 1].score === sorted[pos].score) end++;
-    const ranks: number[] = [];
-    for (let r = pos + 1; r <= end + 1; r++) ranks.push(r);
-    const totalPts = ranks.reduce((sum, r) => sum + RATING_BASE[r], 0);
-    const avgPts = Math.round((totalPts / ranks.length) * 10) / 10;
-    const displayRank = pos + 1;
-
-    for (let i = pos; i <= end; i++) {
-      const seat = sorted[i].seat;
-      placementResults[seat] = {
-        delta: avgPts,
-        placement: displayRank,
-        tie: ranks.length > 1 ? { group: ranks.slice(), count: ranks.length } : null,
-      };
-    }
-    pos = end + 1;
-  }
-
-  // 2. Track Napoleon stand stats and high-declaration win bonuses (16:+3/-1, 17:+6/-2, 18-20:+9/-3)
-  const stands = [0, 0, 0, 0, 0];
-  const standWins = [0, 0, 0, 0, 0];
-  const standLosses = [0, 0, 0, 0, 0];
-  const declarationDeltas = [0, 0, 0, 0, 0];
-  const roundBreakdowns: Array<Array<{ round: number; declarationDelta: number; blunderDelta: number }>> = Array.from(
-    { length: 5 },
-    () => [],
-  );
-
-  for (const r of rounds) {
-    if (r.nap >= 0 && r.nap <= 4) {
-      stands[r.nap] += 1;
-      if (r.made && !r.allTakeLoss) standWins[r.nap] += 1;
-      else standLosses[r.nap] += 1;
-    }
-    const bonusDeltas = computeHighBidBonusDeltas(r);
-    for (let s = 0; s < 5; s++) {
-      declarationDeltas[s] += bonusDeltas[s];
-      roundBreakdowns[s].push({
-        round: r.round,
-        declarationDelta: bonusDeltas[s],
-        blunderDelta: 0,
-      });
-    }
-  }
-
-  // 3. Linear Mahjong-style zero-sum rating: placement + 0.5 * score + high-declaration win bonuses
-  return matchScores.map((score, i) => {
-    const r = placementResults[i];
-    const isAbandoned = abandoned.has(i);
-    const abandonPenalty = isAbandoned ? ABANDON_PENALTY : 0;
-    const scoreDelta = Math.round(score * SCORE_RATE_MULTIPLIER * 10) / 10;
-    const declDelta = Math.round(declarationDeltas[i] * 10) / 10;
-    const delta = Math.round((r.delta + scoreDelta + declDelta + abandonPenalty) * 10) / 10;
-
-    let outcome: 'win' | 'draw' | 'loss' = 'loss';
-    if (r.placement === 1) outcome = 'win';
-    else if (r.placement === 2 || r.placement === 3) outcome = 'draw';
-    if (isAbandoned) outcome = 'loss';
-
-    return {
-      outcome,
-      delta,
-      placement: r.placement,
-      tie: forceBreak && r.tie ? { ...r.tie, broken: true } : r.tie,
-      abandoned: isAbandoned,
-      abandonPenalty,
-      baseDelta: r.delta,
-      scoreDelta,
-      declarationDelta: declDelta,
-      blunderDelta: 0,
-      capAdjustment: 0,
-      stands: stands[i],
-      standWins: standWins[i],
-      standLosses: standLosses[i],
-      blunderNotices: [],
-      breakdown: {
-        rank: r.placement,
-        baseDelta: r.delta,
-        scoreDelta,
-        declarationDelta: declDelta,
-        blunderDelta: 0,
-        capAdjustment: 0,
-        rounds: roundBreakdowns[i],
-        allBlunders: [],
-      },
-    };
-  });
+  return matchRatingChanges(matchScores, abandonedSeats, options);
 }
 
 // ==========================================
@@ -793,7 +723,7 @@ export function computeDeclarationBidExpectedRate(
   const riskWeight = options.fifthPlaceRiskWeight ?? 1.0;
 
   const highWinBonus = options.solo
-    ? (b >= SOLO_HIGH_BID_BONUS.minBid ? SOLO_HIGH_BID_BONUS.napoleon : 0)
+    ? computeSoloHighBidBonuses(b).napoleon
     : (HIGH_BID_BONUS_TABLE[b]?.napoleon ?? 0);
   const winGain = (options.solo ? -4 * row.coalition : row.napoleon) + highWinBonus;
   const loseFixed = options.solo ? -4 * DECLARATION_RATE_TABLE.lose.coalition : DECLARATION_RATE_TABLE.lose.napoleon; // negative
@@ -869,6 +799,294 @@ export function computeComAbandonRatingChange(
   const rawDelta = Math.round((rc[seat]?.delta ?? ABANDON_PENALTY) * 10) / 10;
   const delta = Math.max(-120, Math.min(ABANDON_PENALTY, rawDelta));
   return { delta, placement: 5 };
+}
+
+// ==========================================
+// 8. v2 Rating-Accurate COM Decision Helpers
+// ==========================================
+export interface V2BidRatingContext {
+  suit?: BidSuit;
+  solo?: boolean;
+  round?: number;
+  mult?: number;
+  mySeat?: number;
+  matchScores?: readonly number[] | null;
+  matchRatingRounds?: readonly PeakRoundInput[];
+  fifthPlaceRiskWeight?: number;
+}
+
+export interface V2BidRatingBreakdown {
+  ev: number;
+  winGainR: number;
+  loseLossR: number;
+  directScoreR: number;
+  winPlaceR: number;
+  losePlaceR: number;
+  highWinBonus: number;
+  marginalPeakGain: number;
+}
+
+function rankBaseDeltaForScores(scores: readonly number[], seat: number): number {
+  const safeSeat = Math.max(0, Math.min(4, Math.trunc(seat)));
+  const sorted = scores
+    .slice(0, 5)
+    .map((score, i) => ({ score: Number.isFinite(score) ? score : 0, seat: i }))
+    .sort((a, b) => b.score - a.score || a.seat - b.seat);
+
+  let pos = 0;
+  while (pos < sorted.length) {
+    let end = pos;
+    while (end + 1 < sorted.length && sorted[end + 1].score === sorted[pos].score) end++;
+    let sumBase = 0;
+    let containsSeat = false;
+    for (let i = pos; i <= end; i++) {
+      sumBase += RATING_BASE[i + 1] ?? 0;
+      if (sorted[i].seat === safeSeat) containsSeat = true;
+    }
+    if (containsSeat) {
+      return sumBase / (end - pos + 1);
+    }
+    pos = end + 1;
+  }
+  return 0;
+}
+
+/**
+ * Expected final Peak Declaration Axis rating contribution [~ -6R .. +10R] in a typical 10-round match
+ * given a seat reaches `peakValue`. Monotonically reflects Solo16+ > Solo15 > NT20 (20.5) > Trump20 (20) > 19..12.
+ */
+export function expectedFinalPeakRankR(peakValue: number): number {
+  const v = Number.isFinite(peakValue) ? peakValue : 12;
+  if (v <= 12) return -6.0;
+  const anchors: Array<[number, number]> = [
+    [12, -6.0],
+    [13, -3.6],
+    [14, -2.0],
+    [15, -0.6],
+    [16, 0.8],
+    [17, 2.4],
+    [18, 4.0],
+    [19, 5.6],
+    [20, 7.4],
+    [20.5, 8.4],
+    [21, 9.2],
+    [22, 9.8],
+  ];
+  for (let i = 1; i < anchors.length; i++) {
+    const [x1, y1] = anchors[i];
+    if (v <= x1) {
+      const [x0, y0] = anchors[i - 1];
+      const t = (v - x0) / Math.max(1e-9, x1 - x0);
+      return y0 + t * (y1 - y0);
+    }
+  }
+  return Math.min(10.0, 9.8 + (v - 22) * 0.05);
+}
+
+/**
+ * Computes marginal expected Peak Declaration Axis gain (in Rating points) of winning at `(bid, suit, solo)`
+ * relative to the seat's already-recorded Peak Axis value in `matchRatingRounds`.
+ */
+export function computeV2MarginalPeakGain(
+  bid: number,
+  suit: BidSuit = '♠',
+  solo = false,
+  ctx: V2BidRatingContext = {},
+  isDeputyCredit = false,
+): number {
+  if (isDeputyCredit) return 0;
+  const b = Math.max(13, Math.min(20, Math.round(Number(bid) || 13)));
+  const mySeat = Math.max(0, Math.min(4, Math.trunc(ctx.mySeat ?? 0)));
+  const round = Math.max(1, Math.min(10, Math.round(Number(ctx.round) || 1)));
+  const rounds = Array.isArray(ctx.matchRatingRounds) ? ctx.matchRatingRounds : [];
+
+  const curEval = computePeakAxisEvaluation(rounds);
+  const curPeak = curEval[mySeat]?.peakValue ?? 12;
+  const curPeakDelta = curEval[mySeat]?.peakDelta ?? 0;
+
+  const nextPeak = computeNapoleonPeakAxisValue(b, solo, suit);
+
+  if (nextPeak <= curPeak) return 0;
+
+  const hypoRound: PeakRoundInput = { round, nap: mySeat, deputy: -1, solo, bid: b, suit, made: true, points: b };
+
+  const hypoEval = computePeakAxisEvaluation([...rounds, hypoRound]);
+  const immediateGain = Math.max(0, (hypoEval[mySeat]?.peakDelta ?? 0) - curPeakDelta);
+  const finalFieldGain = Math.max(0, expectedFinalPeakRankR(nextPeak) - expectedFinalPeakRankR(curPeak));
+
+  const immediateWeight = round >= 10 ? 1.0 : Math.max(0.22, (round - 1) / 9);
+  return immediateWeight * immediateGain + (1 - immediateWeight) * finalFieldGain;
+}
+
+/**
+ * Computes expected match Rating ΔR of standing and declaring `(bid, suit, solo)` with win probability `pMake`
+ * under the exact v2 rating formula:
+ *   ΔR = 順位点 [20, 8, 0, -8, -20] + 0.5 * score + 高宣言成功ボーナス + 最高成功宣言軸 [10, 4, 0, -4, -10].
+ */
+export function computeV2BidRatingEV(
+  bid: number,
+  pMake: number,
+  ctx: V2BidRatingContext = {},
+): V2BidRatingBreakdown {
+  const b = Math.max(13, Math.min(20, Math.round(Number(bid) || 13)));
+  const p = Math.max(0, Math.min(1, Number(pMake) || 0));
+  const suit: BidSuit = ctx.suit ?? '♠';
+  const solo = Boolean(ctx.solo);
+  const round = Math.max(1, Math.min(10, Math.round(Number(ctx.round) || 1)));
+  const mult = Math.max(1, Math.round(Number(ctx.mult) || 1));
+  const mySeat = Math.max(0, Math.min(4, Math.trunc(ctx.mySeat ?? 0)));
+
+  const roundScoreMult = round >= 10 ? 2 : 1;
+  const effectiveMult = mult * roundScoreMult;
+  const unit = (b - 12) * effectiveMult;
+  const napMatchScoreAbs = (solo ? 4 : 2) * unit;
+  const directScoreR = SCORE_RATE_MULTIPLIER * napMatchScoreAbs;
+
+  let winPlaceR = 0;
+  let losePlaceR = 0;
+  const hasScores = Array.isArray(ctx.matchScores) && ctx.matchScores.length === 5;
+
+  if (round >= 10 && hasScores) {
+    const baseScores = ctx.matchScores!.slice(0, 5).map(s => (Number.isFinite(s) ? s : 0));
+    const baseNow = rankBaseDeltaForScores(baseScores, mySeat);
+
+    if (solo) {
+      const winScores = baseScores.map((s, idx) => s + (idx === mySeat ? napMatchScoreAbs : -unit));
+      const loseScores = baseScores.map((s, idx) => s + (idx === mySeat ? -napMatchScoreAbs : unit));
+      winPlaceR = Math.max(0, rankBaseDeltaForScores(winScores, mySeat) - baseNow);
+      losePlaceR = Math.max(0, baseNow - rankBaseDeltaForScores(loseScores, mySeat));
+    } else {
+      let sumWin = 0;
+      let sumLose = 0;
+      for (let dep = 0; dep < 5; dep++) {
+        if (dep === mySeat) continue;
+        const winScores = baseScores.map((s, idx) =>
+          s + (idx === mySeat ? napMatchScoreAbs : idx === dep ? unit : -unit),
+        );
+        const loseScores = baseScores.map((s, idx) =>
+          s + (idx === mySeat ? -napMatchScoreAbs : idx === dep ? -unit : unit),
+        );
+        sumWin += rankBaseDeltaForScores(winScores, mySeat);
+        sumLose += rankBaseDeltaForScores(loseScores, mySeat);
+      }
+      winPlaceR = Math.max(0, sumWin / 4 - baseNow);
+      losePlaceR = Math.max(0, baseNow - sumLose / 4);
+    }
+  } else {
+    let slopeWin = 0.42;
+    let slopeLose = 0.44;
+    if (hasScores) {
+      const myScore = ctx.matchScores![mySeat] ?? 0;
+      const others = ctx.matchScores!.filter((_, idx) => idx !== mySeat);
+      const maxOther = Math.max(...others);
+      const minGap = Math.min(...others.map(s => Math.abs(s - myScore)));
+      if (round >= 6 && minGap <= 16) {
+        slopeWin = 0.48;
+        slopeLose = 0.48;
+      }
+      if (round >= 8 && myScore - maxOther >= 28) {
+        slopeWin = 0.25;
+        slopeLose = 0.56;
+      } else if (round >= 8 && maxOther - myScore >= 25) {
+        slopeWin = 0.52;
+      }
+    }
+    const riskW = ctx.fifthPlaceRiskWeight ?? 1.0;
+    const dropRisk = riskW * (unit >= 4 ? 1.2 : 0.6);
+    winPlaceR = napMatchScoreAbs * slopeWin;
+    losePlaceR = napMatchScoreAbs * slopeLose + dropRisk;
+  }
+
+  const highWinBonus = solo
+    ? computeSoloHighBidBonuses(b).napoleon
+    : (HIGH_BID_BONUS_TABLE[b]?.napoleon ?? 0);
+  const marginalPeakGain = computeV2MarginalPeakGain(b, suit, solo, ctx, false);
+
+  const winGainR = directScoreR + winPlaceR + highWinBonus + marginalPeakGain;
+  const loseLossR = directScoreR + losePlaceR;
+  const ev = p * winGainR - (1 - p) * loseLossR;
+
+  return {
+    ev,
+    winGainR,
+    loseLossR,
+    directScoreR,
+    winPlaceR,
+    losePlaceR,
+    highWinBonus,
+    marginalPeakGain,
+  };
+}
+
+/**
+ * Computes expected match Rating ΔR of passing against `currentHighBid` under v2 rating rules,
+ * accounting for Deputy score share, zero Deputy high-bid bonus, Coalition bonus loss, and zero Deputy peak credit.
+ */
+export function computeV2PassRatingEV(
+  currentHighBid: number,
+  oppPMake: number,
+  pDeputy: number,
+  ctx: V2BidRatingContext = {},
+): number {
+  if (!Number.isFinite(currentHighBid) || currentHighBid < 13) return -0.3;
+  const b = Math.max(13, Math.min(20, Math.round(currentHighBid)));
+  const pOpp = Math.max(0, Math.min(1, oppPMake));
+  const pDep = Math.max(0, Math.min(1, pDeputy));
+  const round = Math.max(1, Math.min(10, Math.round(Number(ctx.round) || 1)));
+  const mult = Math.max(1, Math.round(Number(ctx.mult) || 1));
+  const effectiveMult = mult * (round >= 10 ? 2 : 1);
+  const unit = (b - 12) * effectiveMult;
+
+  const scorePlacePerUnit = 0.92 * unit;
+  const coalitionBonus = HIGH_BID_BONUS_TABLE[b]?.coalition ?? 0; // negative on opp win
+
+  const depEV = pOpp * scorePlacePerUnit - (1 - pOpp) * scorePlacePerUnit;
+  const coalitionEV = pOpp * (-scorePlacePerUnit + coalitionBonus) + (1 - pOpp) * scorePlacePerUnit;
+
+  return pDep * depEV + (1 - pDep) * coalitionEV;
+}
+
+export interface V2RateCeilingOptions extends V2BidRatingContext {
+  minBid?: number;
+  desperateAllLast?: boolean;
+}
+
+/**
+ * Evaluates candidate bids [minBid..20] under MIN_BID_WIN_RATE_FLOOR and exact v2 rating EV.
+ */
+export function evaluateV2RateSafeBidCeiling(
+  pMakeByBid: Record<number, number>,
+  options: V2RateCeilingOptions = {},
+): {
+  bestBid: number;
+  bestEV: number;
+  maxSafeBid: number;
+  evaluated: Array<{ bid: number; pMake: number; floor: number; passedFloor: boolean; ev: number }>;
+} {
+  const minBid = Math.max(13, Math.min(20, Math.round(options.minBid ?? 13)));
+  const floorRelax = options.desperateAllLast ? 0.08 : 0;
+
+  let bestBid = 0;
+  let bestEV = -Infinity;
+  let maxSafeBid = 0;
+  const evaluated: Array<{ bid: number; pMake: number; floor: number; passedFloor: boolean; ev: number }> = [];
+
+  for (let bid = minBid; bid <= 20; bid++) {
+    const pMake = Math.max(0, Math.min(1, Number(pMakeByBid[bid]) || 0));
+    const floor = Math.max(0.28, (MIN_BID_WIN_RATE_FLOOR[bid] ?? 0.55) - floorRelax);
+    const ev = computeV2BidRatingEV(bid, pMake, options).ev;
+    const passedFloor = pMake >= floor;
+    evaluated.push({ bid, pMake, floor, passedFloor, ev });
+    if (passedFloor) {
+      maxSafeBid = bid;
+      if (ev > bestEV && ev > 0) {
+        bestEV = ev;
+        bestBid = bid;
+      }
+    }
+  }
+
+  return { bestBid, bestEV: bestBid > 0 ? bestEV : 0, maxSafeBid, evaluated };
 }
 
 /** Utility: builds a fresh 52-card list of IDs for unseen-card computation in audit logs. */

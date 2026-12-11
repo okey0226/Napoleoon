@@ -6,6 +6,7 @@ import {
   MessageSquare,
   RefreshCw,
   ScrollText,
+  Trophy,
   Volume2,
   VolumeX,
   WifiOff,
@@ -23,8 +24,15 @@ import {
   legalCardsFor,
   sortHand,
   sortFaceCards,
+  buildPeakTrophyCandidate,
+  computePeakAxisEvaluation,
+  computePeakStandings,
+  computeSoloHighBidBonuses,
+  formatPeakAxisDisplayText,
+  updateMatchPeakTrophy,
+  validateHand10CardIds,
 } from '../game/constants.ts';
-import type { BidSuit, Card, Rank, StrategyParams, Suit } from '../game/constants.ts';
+import type { BidSuit, Card, PeakRoundInput, Rank, StrategyParams, Suit } from '../game/constants.ts';
 import {
   createMatchState,
   dealRound,
@@ -57,8 +65,7 @@ import {
   determineRole,
   decideNextBid,
   chooseDiscard,
-  chooseDeputyCall,
-  chooseSoloCall,
+  chooseNapoleonCall,
   chooseCardToPlay,
   chooseCardWithMCTS,
   canDeclareWin,
@@ -75,9 +82,10 @@ import {
 } from '../game/online-room-utils.ts';
 import { computeComAbandonRatingChange } from '../game/external-rating.ts';
 import { mergePlayShardResults, type PlayShardResult } from '../game/ai-superhuman.ts';
-import type { GameLogItem, OnlineGameSession, PastGameRecord, PastGameRoundRecord, RoleKey, UserProfile } from '../types/app.ts';
+import type { GameLogItem, OnlineGameSession, PastGameRecord, PastGameRoundRecord, PeakTrophyRecord, RoleKey, UserProfile } from '../types/app.ts';
 import type { RematchPublicView } from '../game/rematch.ts';
 import { PlayingCard } from './PlayingCard.tsx';
+import { PeakRankingView } from './PeakRankingView.tsx';
 import { soundFX } from '../utils/sound.ts';
 import { diffTableSoundEvents, type TableSoundSnapshot } from '../utils/onlineSoundEvents.ts';
 import {
@@ -202,6 +210,7 @@ export function GameTable({
     typeof navigator !== 'undefined' ? navigator.onLine === false : false,
   );
   const [trackerOpen, setTrackerOpen] = useState(false);
+  const [peakRankingOpen, setPeakRankingOpen] = useState(false);
   const [stampMenuOpen, setStampMenuOpen] = useState(false);
   const [confirmLeaveOpen, setConfirmLeaveOpen] = useState(false);
   const [seatStamps, setSeatStamps] = useState<Record<number, { stamp: BankaraStamp; name: string; at: number }>>({});
@@ -327,6 +336,8 @@ export function GameTable({
   const recordedMatchRef = useRef(false);
   const learnedRoundKeyRef = useRef<string | null>(null);
   const lastOnlineMatchIdRef = useRef<string | null>(null);
+  const postDiscardMyHandRef = useRef<{ dealKey: string; hand: string[] } | null>(null);
+  const matchPeakTrophyRef = useRef<PeakTrophyRecord | undefined>(undefined);
 
   useEffect(() => {
     const mid = mode === 'online' ? (onlineSession?.matchId ?? null) : null;
@@ -335,6 +346,8 @@ export function GameTable({
       roundHistoryRef.current = [];
       roundKeysRef.current.clear();
       recordedMatchRef.current = false;
+      postDiscardMyHandRef.current = null;
+      matchPeakTrophyRef.current = undefined;
     }
   }, [mode, onlineSession?.matchId]);
 
@@ -422,6 +435,7 @@ export function GameTable({
         myLegalIds: new Set<string>(onlineSession.privateLegal || []),
         bidHistory: s.bidHistory || [],
         result: s.result || null,
+        matchRatingRounds: Array.isArray(s.matchRatingRounds) ? s.matchRatingRounds : null,
         playoff: !!s.playoff,
       };
     }
@@ -471,6 +485,7 @@ export function GameTable({
         myLegalIds: new Set<string>(),
         bidHistory: [] as any[],
         result: null,
+        matchRatingRounds: null as any[] | null,
         playoff: false,
       };
     }
@@ -550,9 +565,114 @@ export function GameTable({
       myLegalIds: new Set<string>(myLegal),
       bidHistory: comState.bidHistory,
       result: comState.lastResult,
+      matchRatingRounds: comState.matchRatingRounds || [],
       playoff: comState.playoff,
     };
   }, [mode, onlineSession, comState, effectiveComRating]);
+
+  // Snapshot the player's post-discard 10-card play hand at start of play phase
+  useEffect(() => {
+    if (viewState.phase === 'play' && viewState.myHand.length === 10) {
+      const dealKey = `${viewState.round}:${viewState.dealSeq}`;
+      if (postDiscardMyHandRef.current?.dealKey !== dealKey) {
+        const ids = validateHand10CardIds(viewState.myHand);
+        if (ids) {
+          postDiscardMyHandRef.current = { dealKey, hand: ids };
+        }
+      }
+    }
+  }, [viewState.phase, viewState.myHand, viewState.round, viewState.dealSeq]);
+
+  const completedRatingRounds = useMemo<PeakRoundInput[]>(() => {
+    if (mode === 'com' && Array.isArray(viewState.matchRatingRounds)) {
+      return viewState.matchRatingRounds.map((r: any) => ({
+        round: r.round,
+        nap: r.nap,
+        deputy: r.deputy,
+        solo: Boolean(r.solo),
+        bid: r.bid,
+        suit: r.suit,
+        made: Boolean(r.made),
+        points: r.points,
+        allTakeLoss: Boolean(r.allTakeLoss),
+      }));
+    }
+    if (Array.isArray(viewState.matchRatingRounds) && viewState.matchRatingRounds.length > 0) {
+      return viewState.matchRatingRounds.map((r: any) => ({
+        round: r.round,
+        nap: r.nap,
+        deputy: r.deputy,
+        solo: Boolean(r.solo),
+        bid: r.bid,
+        suit: r.suit,
+        made: Boolean(r.made),
+        points: r.points,
+        allTakeLoss: Boolean(r.allTakeLoss),
+      }));
+    }
+    const seen = new Set<string>();
+    const out: PeakRoundInput[] = [];
+    for (const rd of roundHistoryRef.current) {
+      const key = `${rd.round}:${rd.nap}:${rd.deputy}:${rd.num}:${rd.suit}:${rd.points}`;
+      seen.add(key);
+      out.push({
+        round: rd.round,
+        nap: rd.nap,
+        deputy: rd.deputy,
+        solo: Boolean(rd.solo),
+        bid: rd.num,
+        suit: rd.suit,
+        made: Boolean(rd.made),
+        points: rd.points,
+        allTakeLoss: Boolean(rd.num < 20 && rd.points === 20),
+      });
+    }
+    const cur = viewState.result;
+    if ((viewState.phase === 'round-result' || viewState.phase === 'result') && cur) {
+      const rNo = Number(cur.round) || viewState.round;
+      const nap = typeof cur.nap === 'number' ? cur.nap : (viewState.contract?.nap ?? 0);
+      const solo = Boolean(cur.solo);
+      const deputy = typeof cur.deputy === 'number' ? cur.deputy : (solo ? nap : (viewState.contract?.deputy ?? nap));
+      const bid = Number(cur.bid) || 13;
+      const suit = cur.suit || '♠';
+      const pts = Number(cur.points) || 0;
+      const key = `${rNo}:${nap}:${deputy}:${bid}:${suit}:${pts}`;
+      if (!seen.has(key)) {
+        out.push({
+          round: rNo,
+          nap,
+          deputy,
+          solo,
+          bid,
+          suit,
+          made: Boolean(cur.made),
+          points: pts,
+          allTakeLoss: Boolean(cur.allTakeLoss),
+        });
+      }
+    }
+    return out;
+  }, [mode, viewState.matchRatingRounds, viewState.phase, viewState.result, viewState.round, viewState.contract]);
+
+  const peakStandings = useMemo(() => {
+    const base = computePeakStandings(completedRatingRounds, viewState.players.map(p => p.name));
+    if (viewState.phase !== 'result' || !Array.isArray(viewState.result?.ratingChanges)) {
+      return base;
+    }
+    return base.map(item => {
+      const rc = viewState.result?.ratingChanges?.[item.seat];
+      if (!rc) return item;
+      return {
+        ...item,
+        peakRank: typeof rc.peakRank === 'number' ? rc.peakRank : item.peakRank,
+        peakDelta: typeof rc.peakDelta === 'number' ? rc.peakDelta : item.peakDelta,
+      };
+    });
+  }, [completedRatingRounds, viewState.players, viewState.phase, viewState.result]);
+  const myCurrentPeak = useMemo(
+    () => peakStandings.find(s => s.seat === mySeat) ?? null,
+    [peakStandings, mySeat],
+  );
 
   const lastAuctionKeyRef = useRef<string>('');
   const [bidLockUntilMs, setBidLockUntilMs] = useState<number>(0);
@@ -782,6 +902,8 @@ export function GameTable({
             matchScores: prev.matchScores,
             round: prev.round,
             minBid: pa.minBid,
+            mult: prev.mult,
+            matchRatingRounds: prev.matchRatingRounds || [],
           });
           const myRoundBids = prev.bidHistory.filter(b => b.round === prev.round && b.seat === seat && b.num >= 13);
           const lastMyBid = myRoundBids.length > 0 ? myRoundBids[myRoundBids.length - 1] : null;
@@ -886,13 +1008,24 @@ export function GameTable({
           const hand = prev.players[seat].hand;
           const forceSolo = isSoloForced(prev) || prev.contract.solo;
           const receivedSignals = extractReceivedSignals(prev.bidHistory || [], seat, prev.round, aiWeights);
-          const chosenCall = forceSolo
-            ? (chooseSoloCall(hand, prev.contract.suit) || hand[hand.length - 1])
-            : chooseDeputyCall(hand, prev.discardedKitty, prev.contract.suit, 3, prev.contract.num, aiWeights, null, receivedSignals, {
+          const chosenCall = chooseNapoleonCall(
+            hand,
+            prev.discardedKitty,
+            prev.contract.suit,
+            prev.contract.num,
+            aiWeights,
+            receivedSignals,
+            {
               seat,
               bidHistory: prev.bidHistory,
               rolloutBudgetMs: fastMode ? 220 : 600,
-            });
+              forceSolo,
+              round: prev.round,
+              mult: prev.mult,
+              matchScores: prev.matchScores,
+              matchRatingRounds: prev.matchRatingRounds || [],
+            },
+          );
           return applyDeputyCall(prev, seat, chosenCall);
         });
       }, thinkDelay);
@@ -1345,10 +1478,39 @@ export function GameTable({
       return next;
     };
 
+    const captureRoundTrophy = (res: any, seat: number, gameMode: 'com' | 'ranked' | 'friend') => {
+      const nap = typeof res.nap === 'number' ? res.nap : (viewState.contract?.nap ?? 0);
+      const solo = Boolean(res.solo);
+      const made = Boolean(res.made);
+      const allTakeLoss = Boolean(res.allTakeLoss);
+      if (nap !== seat || !made || allTakeLoss) return;
+      const dealKey = `${viewState.round}:${viewState.dealSeq}`;
+      const fromRoundHands = Array.isArray(res.roundHands) ? res.roundHands[seat]?.cards : null;
+      const rawHand = validateHand10CardIds(fromRoundHands)
+        ?? (postDiscardMyHandRef.current?.dealKey === dealKey ? postDiscardMyHandRef.current.hand : null);
+      if (!rawHand) return;
+      const candidate = buildPeakTrophyCandidate({
+        isNapoleon: true,
+        made,
+        allTakeLoss,
+        declaration: Number(res.bid) || 13,
+        suit: res.suit || '♠',
+        solo,
+        callCardId: solo ? null : (viewState.contract?.call?.id ?? null),
+        hand: rawHand,
+        points: Number(res.points) || 0,
+        round: Number(res.round) || viewState.round,
+        achievedAt: Date.now(),
+        mode: gameMode,
+      });
+      matchPeakTrophyRef.current = updateMatchPeakTrophy(matchPeakTrophyRef.current, candidate);
+    };
+
     if (mode === 'com' && comState.lastResult) {
       const lr = comState.lastResult;
       const entry = buildRoundEntry(lr, 0);
       const allRounds = upsertRound(entry);
+      captureRoundTrophy(lr, 0, 'com');
       const learnKey = `${comState.round}-${comState.dealSeq}`;
       if (
         onComRoundLearned &&
@@ -1386,11 +1548,16 @@ export function GameTable({
           myPlacement: myRC.placement,
           ratingDelta: myRC.delta,
           rounds: allRounds,
+          ...(typeof myRC.peakDeclaration === 'number' ? { peakDeclaration: myRC.peakDeclaration } : {}),
+          ...(typeof myRC.peakDelta === 'number' ? { peakDelta: myRC.peakDelta } : {}),
+          ratingFormulaVersion: 2,
+          ...(matchPeakTrophyRef.current ? { peakTrophy: matchPeakTrophyRef.current } : {}),
         });
       }
     } else if (mode === 'online' && onlineSession && (viewState.phase === 'round-result' || viewState.phase === 'result')) {
       const entry = buildRoundEntry(r, mySeat);
       const localRounds = upsertRound(entry);
+      captureRoundTrophy(r, mySeat, onlineSession.mode);
       if (viewState.phase === 'result' && !recordedMatchRef.current) {
         recordedMatchRef.current = true;
         const myRC = Array.isArray(r.ratingChanges) ? r.ratingChanges[mySeat] : null;
@@ -1410,6 +1577,10 @@ export function GameTable({
           myPlacement: placement,
           ratingDelta: delta,
           rounds: allRounds,
+          ...(typeof myRC?.peakDeclaration === 'number' ? { peakDeclaration: myRC.peakDeclaration } : {}),
+          ...(typeof myRC?.peakDelta === 'number' ? { peakDelta: myRC.peakDelta } : {}),
+          ratingFormulaVersion: 2,
+          ...(matchPeakTrophyRef.current ? { peakTrophy: matchPeakTrophyRef.current } : {}),
         });
       }
     }
@@ -1483,6 +1654,8 @@ export function GameTable({
       recordedMatchRef.current = false;
       roundHistoryRef.current = [];
       roundKeysRef.current.clear();
+      postDiscardMyHandRef.current = null;
+      matchPeakTrophyRef.current = undefined;
       setComState(
         createMatchState(
           [profile?.id || 'あなた', 'COM 1', 'COM 2', 'COM 3', 'COM 4'],
@@ -1597,7 +1770,8 @@ export function GameTable({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       if (e.key === 'Escape') {
-        if (confirmLeaveOpen) setConfirmLeaveOpen(false);
+        if (peakRankingOpen) setPeakRankingOpen(false);
+        else if (confirmLeaveOpen) setConfirmLeaveOpen(false);
         else if (trackerOpen) setTrackerOpen(false);
         else if (stampMenuOpen) setStampMenuOpen(false);
         else if (selectedPlayCardId) setSelectedPlayCardId(null);
@@ -1613,7 +1787,7 @@ export function GameTable({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [confirmLeaveOpen, trackerOpen, stampMenuOpen, selectedPlayCardId, viewState.phase, viewState.activeSeat, mySeat]);
+  }, [peakRankingOpen, confirmLeaveOpen, trackerOpen, stampMenuOpen, selectedPlayCardId, viewState.phase, viewState.activeSeat, mySeat]);
 
   const comAbandonOutcome = useMemo(
     () => computeComAbandonRatingChange(comState.matchScores, 0),
@@ -1784,6 +1958,10 @@ export function GameTable({
             <span data-testid="table-header-rating" className="hidden sm:inline font-mono-num text-[#e1bc70] shrink-0">
               {mode === 'com' ? `COM RATE ${effectiveComRating}` : `RATE ${profile?.rating ?? 1000}`}
             </span>
+            <span className="hidden md:inline text-[#567164] shrink-0">·</span>
+            <span data-testid="table-header-peak" className="hidden md:inline font-mono-num text-[#cbd8d1] shrink-0">
+              最高成功宣言 <strong className="text-[#f4d78e]">{myCurrentPeak?.peakValue ?? 12}</strong>
+            </span>
           </div>
         </div>
 
@@ -1813,6 +1991,18 @@ export function GameTable({
             <Layers className="w-4 h-4 text-[#e1bc70]" />
             <span className="hidden sm:inline">残札</span>
             <span className="font-mono-num text-[11px] text-[#f4d78e]">{faceTracker.unseenCount}</span>
+          </button>
+          <button
+            type="button"
+            data-testid="open-peak-ranking-btn"
+            onClick={() => setPeakRankingOpen(true)}
+            aria-label="最高成功宣言ランキング"
+            className={`min-h-[36px] min-w-[36px] flex items-center justify-center gap-1 px-1.5 rounded text-xs transition-colors whitespace-nowrap cursor-pointer ${
+              peakRankingOpen ? 'bg-[#e1bc70]/20 text-[#f4d78e]' : 'text-[#cbd8d1] hover:text-white'
+            }`}
+          >
+            <Trophy className="w-4 h-4 text-[#e1bc70]" />
+            <span className="hidden sm:inline">宣言順位</span>
           </button>
           <button type="button" onClick={onOpenLogs} aria-label="ログ" className="min-h-[36px] min-w-[36px] flex items-center justify-center gap-1 px-1.5 text-xs text-[#cbd8d1] hover:text-white whitespace-nowrap">
             <ScrollText className="w-4 h-4 text-[#e1bc70]" />
@@ -3035,6 +3225,7 @@ export function GameTable({
                   onClick={() => {
                     if (mode === 'com' && !recordedMatchRef.current) {
                       recordedMatchRef.current = true;
+                      const abandonPeak = computePeakAxisEvaluation(completedRatingRounds)[0];
                       onSavePastGame({
                         id: `com-abandon-${Date.now()}`,
                         endedAt: Date.now(),
@@ -3045,6 +3236,14 @@ export function GameTable({
                         myPlacement: comAbandonOutcome.placement,
                         ratingDelta: comAbandonOutcome.delta,
                         rounds: roundHistoryRef.current,
+                        ...(typeof abandonPeak?.peakDeclaration === 'number'
+                          ? { peakDeclaration: abandonPeak.peakDeclaration }
+                          : {}),
+                        ...(typeof abandonPeak?.peakDelta === 'number'
+                          ? { peakDelta: abandonPeak.peakDelta }
+                          : {}),
+                        ratingFormulaVersion: 2,
+                        ...(matchPeakTrophyRef.current ? { peakTrophy: matchPeakTrophyRef.current } : {}),
                       });
                     }
                     setConfirmLeaveOpen(false);
@@ -3094,9 +3293,10 @@ export function GameTable({
               </p>
               {viewState.result.made && !viewState.result.allTakeLoss && (viewState.result.solo ? viewState.result.bid >= 15 : viewState.result.bid >= 16) && (() => {
                 if (viewState.result.solo) {
+                  const { napoleon: napBonus, coalition: otherPenalty } = computeSoloHighBidBonuses(viewState.result.bid);
                   return (
                     <p className="mt-1.5 text-[11px] font-bold text-[#83e3b4] font-mono-num tabular-nums">
-                      一人立ちボーナス（{viewState.result.bid}勝）：ナポレオン +8R / 他全員 -2R
+                      一人立ちボーナス（{viewState.result.bid}勝）：ナポレオン +{napBonus}R / 他全員 {otherPenalty}R
                     </p>
                   );
                 }
@@ -3113,11 +3313,23 @@ export function GameTable({
               {viewState.phase === 'result' && Array.isArray(viewState.result.ratingChanges) && (() => {
                 const myRC = viewState.result.ratingChanges[mySeat];
                 if (!myRC) return null;
+                const myAxis = peakStandings.find(s => s.seat === mySeat);
                 const currentRating = mode === 'com' ? effectiveComRating : (profile?.rating ?? 1000);
                 const isFriend = mode === 'online' && onlineSession?.mode === 'friend';
                 const baseD = Number(myRC.baseDelta ?? 0);
                 const scoreD = Number(myRC.scoreDelta ?? 0);
                 const declD = Number(myRC.declarationDelta ?? 0);
+                const peakD = Number(myRC.peakDelta ?? myAxis?.peakDelta ?? 0);
+                const peakDisplay = myRC.peakRole !== undefined
+                  ? formatPeakAxisDisplayText({
+                      peakValue: Number(myRC.peakValue ?? 12),
+                      peakDeclaration: myRC.peakDeclaration ?? null,
+                      peakRole: myRC.peakRole ?? null,
+                      peakSolo: Boolean(myRC.peakSolo),
+                      peakSuit: myRC.peakSuit ?? null,
+                    })
+                  : (myAxis?.displayText ?? '成功なし');
+                const peakDisplayLabel = peakDisplay === '成功なし' ? 'なし' : peakDisplay;
                 const stands = Number(myRC.stands ?? 0);
                 const standWins = Number(myRC.standWins ?? 0);
                 const standLosses = Number(myRC.standLosses ?? 0);
@@ -3154,6 +3366,13 @@ export function GameTable({
                           </span>
                         </>
                       )}
+                      <span className="text-[#5e786c]" aria-hidden="true">·</span>
+                      <span>
+                        最高成功宣言{' '}
+                        <strong className={peakD > 0 ? 'text-[#83e3b4]' : peakD < 0 ? 'text-[#ff9e82]' : 'text-[#cbd8d1]'}>
+                          {fmtSigned(peakD)}
+                        </strong>
+                      </span>
                       {myRC.abandonPenalty < 0 && (
                         <>
                           <span className="text-[#5e786c]" aria-hidden="true">·</span>
@@ -3161,8 +3380,12 @@ export function GameTable({
                         </>
                       )}
                     </div>
-                    <div className="text-[11px] text-[#9eb5a9] font-mono-num tabular-nums">
-                      立ち戦績：{stands}回（{standWins}勝{standLosses}敗）
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-[#9eb5a9] font-mono-num tabular-nums">
+                      <span>立ち戦績：{stands}回（{standWins}勝{standLosses}敗）</span>
+                      <span aria-hidden="true" className="text-[#5e786c]">·</span>
+                      <span>
+                        最高成功宣言：<strong className="text-[#f4d78e]">{peakDisplayLabel}</strong>
+                      </span>
                     </div>
                   </div>
                 );
@@ -3174,6 +3397,16 @@ export function GameTable({
                     const rc = viewState.phase === 'result' && Array.isArray(viewState.result.ratingChanges)
                       ? viewState.result.ratingChanges[idx]
                       : null;
+                    const seatAxis = peakStandings.find(s => s.seat === idx);
+                    const peakDisplayRaw = rc && rc.peakRole !== undefined
+                      ? formatPeakAxisDisplayText({
+                          peakValue: Number(rc.peakValue ?? 12),
+                          peakDeclaration: rc.peakDeclaration ?? null,
+                          peakRole: rc.peakRole ?? null,
+                          peakSolo: Boolean(rc.peakSolo),
+                          peakSuit: rc.peakSuit ?? null,
+                        })
+                      : (seatAxis?.displayText ?? '成功なし');
                     return {
                       idx,
                       name: pl.name,
@@ -3192,6 +3425,8 @@ export function GameTable({
                       baseDelta: rc ? (rc.baseDelta ?? 0) : null,
                       scoreDelta: rc ? (rc.scoreDelta ?? 0) : null,
                       declarationDelta: rc ? Number(rc.declarationDelta ?? 0) : null,
+                      peakDelta: rc ? Number(rc.peakDelta ?? seatAxis?.peakDelta ?? 0) : null,
+                      peakDisplay: peakDisplayRaw === '成功なし' ? 'なし' : peakDisplayRaw,
                     };
                   })
                   .sort((a: { total: number }, b: { total: number }) => b.total - a.total)
@@ -3205,6 +3440,8 @@ export function GameTable({
                     baseDelta: number | null;
                     scoreDelta: number | null;
                     declarationDelta: number | null;
+                    peakDelta: number | null;
+                    peakDisplay: string;
                   }, rank: number) => (
                     <div
                       key={row.idx}
@@ -3230,18 +3467,29 @@ export function GameTable({
                         </div>
                       </div>
                       {row.ratingDelta !== null && row.baseDelta !== null && row.scoreDelta !== null && (
-                        <div className="mt-1 flex items-center justify-end gap-1.5 text-[10px] font-mono-num tabular-nums text-[#8da79a]">
-                          <span>順位 {row.baseDelta >= 0 ? `+${row.baseDelta}` : row.baseDelta}</span>
-                          <span aria-hidden="true">·</span>
-                          <span>素点 {row.scoreDelta >= 0 ? `+${row.scoreDelta}` : row.scoreDelta}</span>
-                          {row.declarationDelta !== null && row.declarationDelta !== 0 && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span className={row.declarationDelta >= 0 ? 'text-[#83e3b4]' : 'text-[#ff9e82]'}>
-                                高宣言 {row.declarationDelta >= 0 ? `+${row.declarationDelta}` : row.declarationDelta}
-                              </span>
-                            </>
-                          )}
+                        <div className="mt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[10px] font-mono-num tabular-nums text-[#8da79a]">
+                          <span>最高成功宣言：{row.peakDisplay}</span>
+                          <div className="flex flex-wrap items-center justify-end gap-1.5">
+                            <span>順位 {row.baseDelta >= 0 ? `+${row.baseDelta}` : row.baseDelta}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>素点 {row.scoreDelta >= 0 ? `+${row.scoreDelta}` : row.scoreDelta}</span>
+                            {row.declarationDelta !== null && row.declarationDelta !== 0 && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className={row.declarationDelta >= 0 ? 'text-[#83e3b4]' : 'text-[#ff9e82]'}>
+                                  高宣言 {row.declarationDelta >= 0 ? `+${row.declarationDelta}` : row.declarationDelta}
+                                </span>
+                              </>
+                            )}
+                            {row.peakDelta !== null && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className={row.peakDelta > 0 ? 'text-[#83e3b4]' : row.peakDelta < 0 ? 'text-[#ff9e82]' : 'text-[#9eb5a9]'}>
+                                  最高成功宣言 {row.peakDelta > 0 ? `+${row.peakDelta}` : row.peakDelta}
+                                </span>
+                              </>
+                            )}
+                          </div>
                         </div>
                       )}
                     </div>
@@ -3304,17 +3552,28 @@ export function GameTable({
                     (Array.isArray(viewState.result.roundTrickLogs) && viewState.result.roundTrickLogs.length > 0));
                 return (
                   <div className="mt-3 pt-3 border-t border-[#e1bc70]/20 shrink-0 flex flex-wrap items-center gap-2 justify-end">
-                    {canOpenDetail && (
+                    <div className="mr-auto flex items-center gap-2">
+                      {canOpenDetail && (
+                        <button
+                          type="button"
+                          data-testid="open-round-detail-btn"
+                          onClick={() => setResultDetailOpen(true)}
+                          className="min-h-[40px] px-4 py-2 rounded-lg border border-[#e1bc70]/45 bg-[#102c23] hover:bg-[#173c30] text-xs font-bold text-[#f4d78e] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                        >
+                          <ScrollText className="w-3.5 h-3.5" />
+                          詳細
+                        </button>
+                      )}
                       <button
                         type="button"
-                        data-testid="open-round-detail-btn"
-                        onClick={() => setResultDetailOpen(true)}
-                        className="mr-auto min-h-[40px] px-4 py-2 rounded-lg border border-[#e1bc70]/45 bg-[#102c23] hover:bg-[#173c30] text-xs font-bold text-[#f4d78e] inline-flex items-center gap-1.5 cursor-pointer"
+                        data-testid="overlay-open-peak-ranking-btn"
+                        onClick={() => setPeakRankingOpen(true)}
+                        className="min-h-[40px] px-3.5 py-2 rounded-lg border border-[#e1bc70]/45 bg-[#102c23] hover:bg-[#173c30] text-xs font-bold text-[#f4d78e] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
                       >
-                        <ScrollText className="w-3.5 h-3.5" />
-                        詳細
+                        <Trophy className="w-3.5 h-3.5" />
+                        最高宣言ランキング
                       </button>
-                    )}
+                    </div>
                     {viewState.phase === 'result' ? (
                       <>
                         <button
@@ -3673,36 +3932,40 @@ export function GameTable({
             data-testid="bankara-stamp-menu"
             className="absolute bottom-full left-1 mb-2 z-40 w-[min(440px,95vw)] p-2.5 rounded-xl border border-[#e1bc70]/50 bg-[#071813]/98 shadow-[0_20px_50px_rgba(0,0,0,0.75)] backdrop-blur-md"
           >
-            <div className="grid grid-cols-2 gap-1.5">
-              {BANKARA_STAMPS.map((stamp, idx) => {
-                const onCooldown = stampCooldownUntil > 0;
-                const spanFull = BANKARA_STAMPS.length % 2 === 1 && idx === BANKARA_STAMPS.length - 1;
-                return (
-                  <button
-                    key={stamp.id}
-                    type="button"
-                    disabled={onCooldown}
-                    data-testid={`bankara-stamp-option-${stamp.id}`}
-                    onClick={() => handleSendStamp(stamp)}
-                    className={`group min-h-[42px] px-2 py-1.5 rounded-lg border border-white/12 bg-[#0e2a22] hover:border-[#e1bc70]/70 hover:bg-[#14392e] disabled:opacity-45 text-left flex items-center gap-1.5 transition-colors cursor-pointer ${
-                      spanFull ? 'col-span-2 justify-center' : ''
-                    }`}
-                  >
-                    <span
-                      className="w-6 h-6 rounded border flex items-center justify-center font-display text-[10px] font-extrabold shrink-0 bg-[#2d1212] text-[#ffe5c0]"
-                      style={{ borderColor: `${stamp.accentHex}99` }}
-                    >
-                      {stamp.seal}
-                    </span>
-                    <span
-                      className="text-[10.5px] sm:text-[11px] font-extrabold leading-tight whitespace-nowrap"
-                      style={{ color: stamp.accentHex }}
-                    >
-                      {stamp.text}
-                    </span>
-                  </button>
-                );
-              })}
+            <div className="grid grid-cols-2 gap-1.5 items-start">
+              {[
+                BANKARA_STAMPS.filter(s => /[！!]/.test(s.text)),
+                BANKARA_STAMPS.filter(s => !/[！!]/.test(s.text)),
+              ].map((colStamps, colIdx) => (
+                <div key={colIdx} className="flex flex-col gap-1.5" data-testid={`bankara-stamp-col-${colIdx}`}>
+                  {colStamps.map(stamp => {
+                    const onCooldown = stampCooldownUntil > 0;
+                    return (
+                      <button
+                        key={stamp.id}
+                        type="button"
+                        disabled={onCooldown}
+                        data-testid={`bankara-stamp-option-${stamp.id}`}
+                        onClick={() => handleSendStamp(stamp)}
+                        className="group min-h-[42px] px-2 py-1.5 rounded-lg border border-white/12 bg-[#0e2a22] hover:border-[#e1bc70]/70 hover:bg-[#14392e] disabled:opacity-45 text-left flex items-center gap-1.5 transition-colors cursor-pointer"
+                      >
+                        <span
+                          className="w-6 h-6 rounded border flex items-center justify-center font-display text-[10px] font-extrabold shrink-0 bg-[#2d1212] text-[#ffe5c0]"
+                          style={{ borderColor: `${stamp.accentHex}99` }}
+                        >
+                          {stamp.seal}
+                        </span>
+                        <span
+                          className="text-[10.5px] sm:text-[11px] font-extrabold leading-tight whitespace-nowrap"
+                          style={{ color: stamp.accentHex }}
+                        >
+                          {stamp.text}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ))}
             </div>
           </div>
         )}
@@ -3842,6 +4105,17 @@ export function GameTable({
           );
         })()}
       </div>
+
+      {peakRankingOpen && (
+        <PeakRankingView
+          standings={peakStandings}
+          mySeat={mySeat}
+          completedRoundCount={completedRatingRounds.length}
+          isMatchFinished={viewState.phase === 'result'}
+          currentMatchRound={viewState.round}
+          onClose={() => setPeakRankingOpen(false)}
+        />
+      )}
     </div>
   );
 }

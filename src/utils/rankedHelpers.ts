@@ -36,25 +36,11 @@ export const BANKARA_STAMPS: readonly BankaraStamp[] = [
     accentHex: '#ff9b6a',
   },
   {
-    id: 'narazenbu',
-    text: 'なら全部やん',
-    seal: '全',
-    effect: 'shockwave',
-    accentHex: '#ff8e7a',
-  },
-  {
     id: 'kabutta',
     text: '被った！',
     seal: '被',
     effect: 'steam',
     accentHex: '#9ec5ff',
-  },
-  {
-    id: 'omaedare',
-    text: 'お前誰？',
-    seal: '誰',
-    effect: 'tremor',
-    accentHex: '#f4d78e',
   },
   {
     id: 'yoromeki',
@@ -64,13 +50,6 @@ export const BANKARA_STAMPS: readonly BankaraStamp[] = [
     accentHex: '#f3b7d2',
   },
   {
-    id: 'kakkoii',
-    text: 'かっこいい',
-    seal: '粋',
-    effect: 'goldburst',
-    accentHex: '#ffd978',
-  },
-  {
     id: 'kiretemasu',
     text: '切れてます！',
     seal: '切',
@@ -78,11 +57,32 @@ export const BANKARA_STAMPS: readonly BankaraStamp[] = [
     accentHex: '#6be6a8',
   },
   {
-    id: 'rasumaefo',
-    text: 'ラス前フォーメーション',
-    seal: '陣',
+    id: 'make',
+    text: '負け！',
+    seal: '負',
     effect: 'sakura',
     accentHex: '#e1bc70',
+  },
+  {
+    id: 'narazenbu',
+    text: 'なら全部やん',
+    seal: '全',
+    effect: 'shockwave',
+    accentHex: '#ff8e7a',
+  },
+  {
+    id: 'omaedare',
+    text: 'お前誰？',
+    seal: '誰',
+    effect: 'tremor',
+    accentHex: '#f4d78e',
+  },
+  {
+    id: 'kakkoii',
+    text: 'かっこいい',
+    seal: '粋',
+    effect: 'goldburst',
+    accentHex: '#ffd978',
   },
 ];
 

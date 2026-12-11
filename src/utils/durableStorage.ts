@@ -1,6 +1,7 @@
-import type { BidSuit } from '../game/constants.ts';
+import { normalizePeakTrophy, type BidSuit } from '../game/constants.ts';
 import type { PastGameRecord, PastGameRoundRecord, RoleKey } from '../types/app.ts';
 import {
+  COM_RATING_SEASON,
   DEFAULT_GUEST_COM_STATS,
   MAX_DETAILED_PAST_GAMES,
   MAX_PAST_GAMES,
@@ -10,7 +11,8 @@ import {
 } from './profileHelpers.ts';
 
 export const PAST_GAMES_KEY = 'nap_past_games_v1';
-export const GUEST_COM_STATS_KEY = 'nap_guest_com_stats_v1';
+export const GUEST_COM_STATS_KEY = 'nap_guest_com_stats_v2';
+export const LEGACY_GUEST_COM_STATS_KEY = 'nap_guest_com_stats_v1';
 export const PENDING_PAST_GAMES_KEY = 'nap_pending_past_games_v1';
 export const PENDING_OUTCOMES_KEY = 'nap_pending_outcomes_v1';
 
@@ -33,6 +35,7 @@ export interface PendingOutcomeRecord {
   placement: number;
   delta: number;
   createdAt: number;
+  comRatingSeason?: number;
 }
 
 function normalizeSuit(raw: unknown): BidSuit {
@@ -116,6 +119,22 @@ export function normalizePastGameRecord(raw: unknown): PastGameRecord | null {
   };
   if (typeof g.ownerUid === 'string' && g.ownerUid.trim()) {
     rec.ownerUid = g.ownerUid.trim().slice(0, 128);
+  }
+  if (g.peakDeclaration !== undefined && Number.isFinite(Number(g.peakDeclaration))) {
+    const val = Math.round(Number(g.peakDeclaration) * 10) / 10;
+    if (val >= 0 && val <= 30) rec.peakDeclaration = val;
+  }
+  if (g.peakDelta !== undefined && Number.isFinite(Number(g.peakDelta))) {
+    const val = Math.round(Number(g.peakDelta) * 10) / 10;
+    if (val >= -50 && val <= 50) rec.peakDelta = val;
+  }
+  if (g.ratingFormulaVersion !== undefined && Number.isInteger(Number(g.ratingFormulaVersion))) {
+    const ver = Number(g.ratingFormulaVersion);
+    if (ver >= 1 && ver <= 10) rec.ratingFormulaVersion = ver;
+  }
+  const normalizedTrophy = normalizePeakTrophy(g.peakTrophy, mode);
+  if (normalizedTrophy) {
+    rec.peakTrophy = normalizedTrophy;
   }
   return rec;
 }
@@ -321,12 +340,20 @@ export async function loadDurablePastGames(): Promise<PastGameRecord[]> {
   return merged;
 }
 
+function removeLocalStorageKey(key: string): void {
+  try {
+    localStorage.removeItem(key);
+  } catch {}
+}
+
 export function loadLocalGuestComStatsSync(): GuestComStats {
+  removeLocalStorageKey(LEGACY_GUEST_COM_STATS_KEY);
   return normalizeGuestComStats(readLocalStorageJson<unknown>(GUEST_COM_STATS_KEY));
 }
 
 export async function saveDurableGuestComStats(stats: GuestComStats): Promise<void> {
   const normalized = normalizeGuestComStats(stats);
+  removeLocalStorageKey(LEGACY_GUEST_COM_STATS_KEY);
   writeLocalStorageJson(GUEST_COM_STATS_KEY, normalized);
   await idbSet(GUEST_COM_STATS_KEY, normalized);
 }
@@ -383,6 +410,7 @@ export async function loadDurablePendingOutcomes(): Promise<PendingOutcomeRecord
   const ls = readLocalStorageJson<unknown>(PENDING_OUTCOMES_KEY);
   const idb = await idbGet<unknown>(PENDING_OUTCOMES_KEY);
   const byKey = new Map<string, PendingOutcomeRecord>();
+  let droppedStaleCom = false;
   for (const src of [ls, idb]) {
     if (!Array.isArray(src)) continue;
     for (const raw of src) {
@@ -392,6 +420,11 @@ export async function loadDurablePendingOutcomes(): Promise<PendingOutcomeRecord
       const matchId = typeof item.matchId === 'string' ? item.matchId : '';
       const mode = item.mode === 'ranked' ? 'ranked' : item.mode === 'com' ? 'com' : null;
       if (!uid || !matchId || !mode) continue;
+      const season = Number(item.comRatingSeason) || 1;
+      if (mode === 'com' && season < COM_RATING_SEASON) {
+        droppedStaleCom = true;
+        continue;
+      }
       byKey.set(`${uid}:${matchId}`, {
         uid,
         matchId,
@@ -399,10 +432,15 @@ export async function loadDurablePendingOutcomes(): Promise<PendingOutcomeRecord
         placement: Number(item.placement) || 1,
         delta: Number(item.delta) || 0,
         createdAt: Number(item.createdAt) || Date.now(),
+        ...(mode === 'com' ? { comRatingSeason: season } : {}),
       });
     }
   }
-  return Array.from(byKey.values());
+  const result = Array.from(byKey.values());
+  if (droppedStaleCom) {
+    await saveDurablePendingOutcomes(result);
+  }
+  return result;
 }
 
 export async function saveDurablePendingOutcomes(queue: PendingOutcomeRecord[]): Promise<void> {

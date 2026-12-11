@@ -1,14 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  GUEST_COM_STATS_KEY,
+  LEGACY_GUEST_COM_STATS_KEY,
   computeUnuploadedPastGames,
   enqueuePendingOutcome,
   enqueuePendingPastGame,
+  loadDurablePendingOutcomes,
+  loadLocalGuestComStatsSync,
   normalizePastGamesList,
   parseImportedPastGamesJson,
   removePendingOutcome,
   removePendingPastGame,
+  saveDurablePendingOutcomes,
 } from './durableStorage.ts';
+import { COM_RATING_SEASON } from './profileHelpers.ts';
 import type { PastGameRecord } from '../types/app.ts';
 
 function makeGame(id: string, endedAt: number, ownerUid?: string): PastGameRecord {
@@ -104,4 +110,34 @@ test('pending queues deduplicate by id/matchId and computeUnuploadedPastGames re
 
   const toUpload = computeUnuploadedPastGames([g1, g2, g3], [g1], 'u1');
   assert.deepEqual(toUpload.map(g => g.id), ['m2']);
+});
+
+test('COM rating season reset rotates guest storage key to v2, deletes legacy v1, and drops pre-season COM pending outcomes', async () => {
+  assert.equal(COM_RATING_SEASON, 2);
+  assert.equal(LEGACY_GUEST_COM_STATS_KEY, 'nap_guest_com_stats_v1');
+  assert.equal(GUEST_COM_STATS_KEY, 'nap_guest_com_stats_v2');
+
+  const store = new Map<string, string>();
+  const origLs = (globalThis as any).localStorage;
+  (globalThis as any).localStorage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => { store.set(k, v); },
+    removeItem: (k: string) => { store.delete(k); },
+  };
+  try {
+    store.set(LEGACY_GUEST_COM_STATS_KEY, JSON.stringify({ comRating: 1350, comGames: 22, comWins: 9 }));
+    const freshStats = loadLocalGuestComStatsSync();
+    assert.deepEqual(freshStats, { comRating: 1000, comGames: 0, comWins: 0 });
+    assert.equal(store.has(LEGACY_GUEST_COM_STATS_KEY), false);
+
+    await saveDurablePendingOutcomes([
+      { uid: 'u1', matchId: 'old-com', mode: 'com', placement: 1, delta: 24, createdAt: 100 },
+      { uid: 'u1', matchId: 'new-com', mode: 'com', placement: 1, delta: 18, createdAt: 200, comRatingSeason: COM_RATING_SEASON },
+      { uid: 'u1', matchId: 'ranked-1', mode: 'ranked', placement: 2, delta: 10, createdAt: 150 },
+    ]);
+    const loaded = await loadDurablePendingOutcomes();
+    assert.deepEqual(loaded.map(o => o.matchId), ['new-com', 'ranked-1']);
+  } finally {
+    (globalThis as any).localStorage = origLs;
+  }
 });

@@ -22,17 +22,18 @@ test('isValidQuickStamp and findBankaraStamp validate the 8 configured stamps cl
   assert.equal(QUICK_STAMPS.length, BANKARA_STAMPS.length);
   const expectedTexts = [
     '2周ゥッッー！！',
-    'なら全部やん',
     '被った！',
-    'お前誰？',
     'よろめいた！',
-    'かっこいい',
     '切れてます！',
-    'ラス前フォーメーション',
+    '負け！',
+    'なら全部やん',
+    'お前誰？',
+    'かっこいい',
   ];
   assert.deepEqual(BANKARA_STAMPS.map(s => s.text), expectedTexts);
   assert.equal(findBankaraStamp('2周ゥッッー！！')?.id, 'nishuu');
-  assert.equal(findBankaraStamp('ラス前フォーメーション')?.id, 'rasumaefo');
+  assert.equal(findBankaraStamp('負け！')?.id, 'make');
+  assert.equal(findBankaraStamp('ラス前フォーメーション'), null);
   assert.equal(isValidQuickStamp('なら全部やん'), true);
   assert.equal(isValidQuickStamp('よろしく！'), false);
   assert.ok(STAMP_COOLDOWN_MS >= 1000);

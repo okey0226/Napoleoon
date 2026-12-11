@@ -24,6 +24,7 @@ export interface UserProfile {
   comRating: number;
   comGames: number;
   comWins: number;
+  comRatingSeason?: number;
   stats?: Record<string, number>;
 }
 
@@ -64,6 +65,20 @@ export interface PastGameRoundRecord {
   myTricksByLeadSuit?: SuitTrickCounts;
 }
 
+export interface PeakTrophyRecord {
+  axisValue: number;
+  label: string;
+  declaration: number;
+  suit: BidSuit;
+  solo: boolean;
+  callCardId: string | null;
+  hand: string[];
+  points: number;
+  round: number;
+  achievedAt: number;
+  mode?: 'com' | 'ranked' | 'friend';
+}
+
 export interface PastGameRecord {
   id: string;
   endedAt: number;
@@ -75,6 +90,10 @@ export interface PastGameRecord {
   ratingDelta: number;
   rounds: PastGameRoundRecord[];
   ownerUid?: string;
+  peakDeclaration?: number;
+  peakDelta?: number;
+  ratingFormulaVersion?: number;
+  peakTrophy?: PeakTrophyRecord;
 }
 
 export interface GameLogItem {

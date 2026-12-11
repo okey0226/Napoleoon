@@ -8,6 +8,7 @@ import {
   getRoundRoleForSeat,
   didSeatWinRound,
 } from './stats.ts';
+import { normalizePeakTrophy } from './constants.ts';
 
 export type AnalysisGrade = 'S' | 'A+' | 'A' | 'B+' | 'B' | 'C+' | 'C' | 'D';
 export type MistakeSeverity = 'critical' | 'major' | 'minor';
@@ -200,7 +201,7 @@ export function parsePastGamePayload(raw: unknown): PastGameRecord | null {
 
   if (rounds.length === 0) return null;
 
-  return {
+  const recOut: PastGameRecord = {
     id,
     endedAt,
     mode,
@@ -211,6 +212,23 @@ export function parsePastGamePayload(raw: unknown): PastGameRecord | null {
     ratingDelta,
     rounds,
   };
+  if (obj.peakDeclaration !== undefined && Number.isFinite(Number(obj.peakDeclaration))) {
+    const val = Math.round(Number(obj.peakDeclaration) * 10) / 10;
+    if (val >= 0 && val <= 30) recOut.peakDeclaration = val;
+  }
+  if (obj.peakDelta !== undefined && Number.isFinite(Number(obj.peakDelta))) {
+    const val = Math.round(Number(obj.peakDelta) * 10) / 10;
+    if (val >= -50 && val <= 50) recOut.peakDelta = val;
+  }
+  if (obj.ratingFormulaVersion !== undefined && Number.isInteger(Number(obj.ratingFormulaVersion))) {
+    const ver = Number(obj.ratingFormulaVersion);
+    if (ver >= 1 && ver <= 10) recOut.ratingFormulaVersion = ver;
+  }
+  const normalizedTrophy = normalizePeakTrophy(obj.peakTrophy, mode);
+  if (normalizedTrophy) {
+    recOut.peakTrophy = normalizedTrophy;
+  }
+  return recOut;
 }
 
 export function extractMatchTelemetry(game: PastGameRecord): MatchTelemetry {

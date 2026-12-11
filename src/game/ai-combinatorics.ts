@@ -778,12 +778,351 @@ export interface EndgameEnumInput {
   callAlreadyRevealed: boolean;
 }
 
+function allocateGroupQuotas(shares: number[], totalQuota: number, guaranteeOne: boolean): number[] {
+  const n = shares.length;
+  const quotas = new Array<number>(n).fill(0);
+  if (n === 0 || totalQuota <= 0) return quotas;
+
+  // When more groups exist than totalQuota slots, give 1 slot each to the highest-mass
+  // `totalQuota` groups (tie-breaking stably by index) so weighted coverage loses only the smallest tails.
+  if (n >= totalQuota) {
+    const idx = new Array<number>(n);
+    for (let i = 0; i < n; i++) idx[i] = i;
+    idx.sort((a, b) => (shares[b] - shares[a]) || (a - b));
+    for (let k = 0; k < totalQuota; k++) quotas[idx[k]] = 1;
+    return quotas;
+  }
+
+  if (guaranteeOne && n <= totalQuota) {
+    const pinned = new Uint8Array(n);
+    let remBudget = totalQuota;
+    let unpinnedShareSum = 1;
+
+    // Water-fill pin any group whose proportional share would fall below 1 slot
+    let changed = true;
+    while (changed) {
+      changed = false;
+      let nextShareSum = 0;
+      for (let i = 0; i < n; i++) {
+        if (!pinned[i]) nextShareSum += shares[i];
+      }
+      unpinnedShareSum = nextShareSum;
+      if (unpinnedShareSum <= 0) break;
+      for (let i = 0; i < n; i++) {
+        if (pinned[i]) continue;
+        if ((shares[i] / unpinnedShareSum) * remBudget < 1) {
+          pinned[i] = 1;
+          quotas[i] = 1;
+          remBudget -= 1;
+          changed = true;
+        }
+      }
+    }
+
+    const unpinnedIdx: number[] = [];
+    unpinnedShareSum = 0;
+    for (let i = 0; i < n; i++) {
+      if (!pinned[i]) {
+        unpinnedIdx.push(i);
+        unpinnedShareSum += shares[i];
+      }
+    }
+
+    if (unpinnedIdx.length > 0 && remBudget > 0) {
+      if (unpinnedShareSum <= 0) {
+        for (let r = 0; r < remBudget; r++) {
+          quotas[unpinnedIdx[r % unpinnedIdx.length]] += 1;
+        }
+      } else {
+        const rems: Array<{ idx: number; rem: number; share: number }> = [];
+        let assignedRem = 0;
+        for (const i of unpinnedIdx) {
+          const exact = (shares[i] / unpinnedShareSum) * remBudget;
+          const fl = Math.max(1, Math.floor(exact));
+          quotas[i] = fl;
+          assignedRem += fl;
+          rems.push({ idx: i, rem: exact - fl, share: shares[i] });
+        }
+        let leftover = remBudget - assignedRem;
+        if (leftover > 0) {
+          rems.sort((a, b) => (b.rem - a.rem) || (b.share - a.share) || (a.idx - b.idx));
+          for (let r = 0; r < leftover; r++) {
+            quotas[rems[r % rems.length].idx] += 1;
+          }
+        } else if (leftover < 0) {
+          rems.sort((a, b) => (a.rem - b.rem) || (a.share - b.share) || (b.idx - a.idx));
+          for (let r = 0; r < rems.length && leftover < 0; r++) {
+            const idx = rems[r].idx;
+            if (quotas[idx] > 1) {
+              const take = Math.min(quotas[idx] - 1, -leftover);
+              quotas[idx] -= take;
+              leftover += take;
+            }
+          }
+        }
+      }
+    }
+    return quotas;
+  }
+
+  // Standard Largest Remainder (when !guaranteeOne)
+  let shareSum = 0;
+  for (let i = 0; i < n; i++) shareSum += shares[i];
+  if (shareSum <= 0) {
+    for (let r = 0; r < totalQuota; r++) quotas[r % n] += 1;
+    return quotas;
+  }
+  const rems: Array<{ idx: number; rem: number; share: number }> = [];
+  let assigned = 0;
+  for (let i = 0; i < n; i++) {
+    const exact = (shares[i] / shareSum) * totalQuota;
+    const fl = Math.floor(exact);
+    quotas[i] = fl;
+    assigned += fl;
+    rems.push({ idx: i, rem: exact - fl, share: shares[i] });
+  }
+  const leftover = totalQuota - assigned;
+  rems.sort((a, b) => (b.rem - a.rem) || (b.share - a.share) || (a.idx - b.idx));
+  for (let r = 0; r < leftover; r++) {
+    quotas[rems[r % rems.length].idx] += 1;
+  }
+  return quotas;
+}
+
+// Reusable scratch buffers for zero-alloc endgame DP & DFS (single-threaded synchronous call)
+const ENUM_EXP_MIN = Math.exp(-20);
+const ENUM_EXP_MAX = Math.exp(20);
+let enumDpCur = new Float64Array(512);
+let enumDpNext = new Float64Array(512);
+let enumNextState = new Int32Array(2048);
+let enumStepStates = new Int32Array(13 * 512);
+let enumStepCounts = new Int32Array(13);
+let enumScratchBuf = new Uint8Array(8192 * 12);
+let enumScratchW = new Float64Array(8192);
+let enumScratchOrder = new Int32Array(8192);
+let enumScratchCum = new Float64Array(8192);
+let enumScratchUsed = new Uint8Array(8192);
+let enumPickedBuf = new Uint8Array(256 * 12);
+const enumScratchSeats = new Uint8Array(16);
+const enumCapSeat = new Int32Array(5);
+const enumGroupFaces = new Int32Array(16);
+const enumRemIndices = new Int32Array(16);
+const enumSortStackL = new Int32Array(128);
+const enumSortStackR = new Int32Array(128);
+
+// Flat typed candidate tables for up to 16 cards x 4 opponent seats
+const enumCandLen = new Int32Array(16);
+const enumCandSeat = new Int32Array(16 * 4);
+const enumCandOpp = new Int32Array(16 * 4);
+const enumCandW = new Float64Array(16 * 4);
+
+function ensureEnumDpCapacity(totalStates: number, oppCount: number, totalNeeded: number): void {
+  if (enumDpCur.length < totalStates) {
+    enumDpCur = new Float64Array(totalStates);
+    enumDpNext = new Float64Array(totalStates);
+  }
+  const tableLen = totalStates * oppCount;
+  if (enumNextState.length < tableLen) {
+    enumNextState = new Int32Array(tableLen);
+  }
+  const stepCap = (totalNeeded + 1) * totalStates;
+  if (enumStepStates.length < stepCap) {
+    enumStepStates = new Int32Array(stepCap);
+  }
+}
+
+function ensureEnumLeafCapacity(cap: number, totalNeeded: number): void {
+  const bytes = cap * totalNeeded;
+  if (enumScratchBuf.length < bytes) enumScratchBuf = new Uint8Array(bytes);
+  if (enumScratchW.length < cap) {
+    enumScratchW = new Float64Array(cap);
+    enumScratchOrder = new Int32Array(cap);
+    enumScratchCum = new Float64Array(cap);
+    enumScratchUsed = new Uint8Array(cap);
+  }
+}
+
+function sortOrderDesc(n: number): void {
+  if (n <= 1) return;
+  let sp = 0;
+  enumSortStackL[0] = 0;
+  enumSortStackR[0] = n - 1;
+  sp = 1;
+  while (sp > 0) {
+    sp--;
+    let lo = enumSortStackL[sp];
+    let hi = enumSortStackR[sp];
+    while (hi - lo > 16) {
+      const mid = (lo + hi) >> 1;
+      const pIdx = enumScratchOrder[mid];
+      const pivot = enumScratchW[pIdx];
+      let i = lo;
+      let j = hi;
+      while (i <= j) {
+        while (enumScratchW[enumScratchOrder[i]] > pivot) i++;
+        while (enumScratchW[enumScratchOrder[j]] < pivot) j--;
+        if (i <= j) {
+          const tmp = enumScratchOrder[i];
+          enumScratchOrder[i] = enumScratchOrder[j];
+          enumScratchOrder[j] = tmp;
+          i++;
+          j--;
+        }
+      }
+      if (j - lo < hi - i) {
+        if (i < hi) { enumSortStackL[sp] = i; enumSortStackR[sp] = hi; sp++; }
+        hi = j;
+      } else {
+        if (lo < j) { enumSortStackL[sp] = lo; enumSortStackR[sp] = j; sp++; }
+        lo = i;
+      }
+    }
+    for (let i = lo + 1; i <= hi; i++) {
+      const keyIdx = enumScratchOrder[i];
+      const keyW = enumScratchW[keyIdx];
+      let j = i - 1;
+      while (j >= lo && enumScratchW[enumScratchOrder[j]] < keyW) {
+        enumScratchOrder[j + 1] = enumScratchOrder[j];
+        j--;
+      }
+      enumScratchOrder[j + 1] = keyIdx;
+    }
+  }
+}
+
+// Active DFS state for hoisted group DFS
+interface CandEdge { seat: number; oppIdx: number; w: number; wEdge: number }
+let dfsTotalNeeded = 0;
+let dfsPerGroupCollectCap = 0;
+let dfsPerGroupNodeBudget = 0;
+let dfsCount = 0;
+let dfsNodes = 0;
+let dfsMinW = Infinity;
+let dfsMaxW = -Infinity;
+
+function runHoistedDfsGroup(pos: number, remTotal: number, prodW: number): void {
+  if (dfsNodes >= dfsPerGroupNodeBudget || dfsCount >= dfsPerGroupCollectCap) return;
+  dfsNodes++;
+
+  // 公開情報への条件付け。葉判定より前に置くこと（順序が本質）。
+  // 葉判定（remTotal === 0）の後に置くと「スポット札が最後の手札スロットを埋めて
+  // 未処理の絵札が暗黙に捨て札へ回る」経路が残り不可能世界が13%残存する（283局面検証: 未修正57% -> 後置13% -> 前置0%）。
+  if (enumGroupFaces[pos] > remTotal) return;
+
+  if (remTotal === 0) {
+    const base = dfsCount * dfsTotalNeeded;
+    for (let p = 0; p < dfsTotalNeeded; p++) {
+      enumScratchBuf[base + p] = enumScratchSeats[p];
+    }
+    const clampedW = prodW < ENUM_EXP_MIN ? ENUM_EXP_MIN : (prodW > ENUM_EXP_MAX ? ENUM_EXP_MAX : prodW);
+    enumScratchW[dfsCount] = clampedW;
+    if (clampedW < dfsMinW) dfsMinW = clampedW;
+    if (clampedW > dfsMaxW) dfsMaxW = clampedW;
+    dfsCount++;
+    return;
+  }
+
+  if (pos >= dfsTotalNeeded) return;
+  if (dfsTotalNeeded - pos < remTotal) return;
+
+  const cardIdx = enumRemIndices[pos];
+  const nCands = enumCandLen[cardIdx];
+  const candOff = cardIdx * 4;
+  if (remTotal === 1) {
+    for (let i = 0; i < nCands; i++) {
+      const s = enumCandSeat[candOff + i];
+      if (enumCapSeat[s] <= 0) continue;
+      if (dfsNodes >= dfsPerGroupNodeBudget || dfsCount >= dfsPerGroupCollectCap) return;
+      dfsNodes++;
+      enumScratchSeats[pos] = s;
+      const base = dfsCount * dfsTotalNeeded;
+      for (let p = 0; p < dfsTotalNeeded; p++) {
+        enumScratchBuf[base + p] = enumScratchSeats[p];
+      }
+      const prodLeaf = prodW * enumCandW[candOff + i];
+      const clampedW = prodLeaf < ENUM_EXP_MIN ? ENUM_EXP_MIN : (prodLeaf > ENUM_EXP_MAX ? ENUM_EXP_MAX : prodLeaf);
+      enumScratchW[dfsCount] = clampedW;
+      if (clampedW < dfsMinW) dfsMinW = clampedW;
+      if (clampedW > dfsMaxW) dfsMaxW = clampedW;
+      dfsCount++;
+    }
+    return;
+  }
+
+  for (let i = 0; i < nCands; i++) {
+    const s = enumCandSeat[candOff + i];
+    if (enumCapSeat[s] <= 0) continue;
+    enumScratchSeats[pos] = s;
+    enumCapSeat[s]--;
+    runHoistedDfsGroup(pos + 1, remTotal - 1, prodW * enumCandW[candOff + i]);
+    enumCapSeat[s]++;
+    if (dfsNodes >= dfsPerGroupNodeBudget || dfsCount >= dfsPerGroupCollectCap) return;
+  }
+}
+
+/**
+ * Computes exact seat-capacity DP likelihood sum for placing `totalNeeded` cards in `enumRemIndices`
+ * across opponent seats respecting capacities and hard void/placement weights.
+ */
+function computeExactGroupMassDP(
+  totalNeeded: number,
+  oppCount: number,
+  totalStates: number,
+  targetState: number,
+): number {
+  if (totalStates <= 0 || targetState < 0) return 0;
+  let cur = enumDpCur;
+  let nxt = enumDpNext;
+  cur.fill(0, 0, totalStates);
+  cur[0] = 1;
+
+  for (let step = 0; step < totalNeeded; step++) {
+    const stepOff = step * totalStates;
+    const activeCount = enumStepCounts[step];
+    if (activeCount === 0) return 0;
+    const cardIdx = enumRemIndices[step];
+    const nCands = enumCandLen[cardIdx];
+    if (nCands === 0) return 0;
+    const candOff = cardIdx * 4;
+
+    nxt.fill(0, 0, totalStates);
+    let anyReached = false;
+    for (let si = 0; si < activeCount; si++) {
+      const st = enumStepStates[stepOff + si];
+      const v = cur[st];
+      if (v === 0) continue;
+      const baseOff = st * oppCount;
+      for (let ci = 0; ci < nCands; ci++) {
+        const ns = enumNextState[baseOff + enumCandOpp[candOff + ci]];
+        if (ns >= 0) {
+          nxt[ns] += v * enumCandW[candOff + ci];
+          anyReached = true;
+        }
+      }
+    }
+    if (!anyReached) return 0;
+    const tmp = cur;
+    cur = nxt;
+    nxt = tmp;
+  }
+  return cur[targetState];
+}
+
 /**
  * Endgame Exact Constrained Combo Enumeration (<= 12 unseen opponent cards / last 3 tricks).
  *
- * Uses MRV (Most Restricted Card First) backtracking with hard void constraints and forced-suit pruning
- * to enumerate exact distinct valid opponent deals, weighted by their Bayesian/combo log-likelihood.
- * Returns null if the combinatorial space is too large (caller seamlessly falls back to CRN sampling).
+ * Production path (kittySlots <= 2 && unseens.length <= 14):
+ *   1. Public discarded-kitty conditioning: outer loop over valid non-face, non-unrevealed-callCard
+ *      kitty subsets (up to C(14,2)=91), plus pre-leaf `facesLeftFrom[cardIdx] > remTotal` pruning.
+ *   2. Exact seat-capacity DP mass per kitty group + Largest Remainder quota allocation
+ *      (guaranteeing >= 1 world per feasible group when feasibleGroups <= maxWorlds).
+ *   3. Equal per-group collection cap ((maxWorlds*3)*60 split across groups) and equal node budget
+ *      (maxNodes*6 split across groups), with intra-group systematic quantile selection
+ *      (weight = groupMassShare / selectedCount; zero top-weight truncation) and group interleaving.
+ *
+ * Off-spec fallback (kittySlots > 2):
+ *   Falls back to stratified DFS with pre-leaf `facesLeftFrom[cardIdx] > remTotal` pruning,
+ *   (maxWorlds*3)*60 collectCap, maxNodes*6 node budget, and systematic quantile selection.
  */
 export function enumerateEndgameWorlds(
   belief: EndgameEnumInput,
@@ -807,17 +1146,15 @@ export function enumerateEndgameWorlds(
   const totalNeeded = handCounts.reduce((a, b) => a + b, 0);
   // Only activate exact enumeration in the true endgame (<= 12 opponent cards = last ~3 tricks)
   if (totalNeeded <= 0 || totalNeeded > 12 || unseens.length < totalNeeded) return null;
-  // If extra unseen cards exist (e.g., 2 unseen kitty cards), skip exact full-deck enumeration unless <= 14
+  // Production ceiling: up to 14 unseen cards (12 opponent cards + 2 unseen kitty)
   if (unseens.length > 14) return null;
 
+  const kittySlots = unseens.length - totalNeeded;
+  const oppCount = otherSeats.length;
+
   const remCap: number[] = [0, 0, 0, 0, 0];
-  for (let i = 0; i < otherSeats.length; i++) remCap[otherSeats[i]] = handCounts[i];
+  for (let i = 0; i < oppCount; i++) remCap[otherSeats[i]] = handCounts[i];
 
-  const assigned: Card[][] = [[], [], [], [], []];
-  assigned[mySeat] = myHand.slice();
-
-  // Compute eligible seats per card & score each (card, seat) placement
-  const cardEligibleSeats = new Map<string, number[]>();
   const cardPlacementWeight = (card: Card, seat: number): number => {
     let w = suitWeights[seat]?.[card.suit] ?? 1.0;
     if (w <= 0) return 0;
@@ -829,104 +1166,426 @@ export function enumerateEndgameWorlds(
     return w;
   };
 
-  // Sort cards by Most-Restricted-Variable (fewest eligible non-void seats first, then key role/call cards first)
-  const orderedCards = unseens.slice();
-  for (const c of orderedCards) {
-    const elig: number[] = [];
-    for (let i = 0; i < otherSeats.length; i++) {
+  // Sort cards by Most-Restricted-Variable (fewest eligible non-void seats first, then call card first)
+  const numCards = unseens.length;
+  const cardOrder = new Array<number>(numCards);
+  const eligCounts = new Int32Array(numCards);
+  for (let idx = 0; idx < numCards; idx++) {
+    cardOrder[idx] = idx;
+    const c = unseens[idx];
+    let cnt = 0;
+    for (let i = 0; i < oppCount; i++) {
       const s = otherSeats[i];
-      if (remCap[s] > 0 && !voids[s]?.[c.suit]) elig.push(s);
+      if (remCap[s] > 0 && !voids[s]?.[c.suit] && cardPlacementWeight(c, s) > 0) cnt++;
     }
-    cardEligibleSeats.set(c.id, elig);
+    eligCounts[idx] = cnt;
   }
-
-  orderedCards.sort((a, b) => {
-    const ea = cardEligibleSeats.get(a.id)?.length ?? 0;
-    const eb = cardEligibleSeats.get(b.id)?.length ?? 0;
-    if (ea !== eb) return ea - eb;
-    const aCall = (!callAlreadyRevealed && a.id === callCardId) ? 1 : 0;
-    const bCall = (!callAlreadyRevealed && b.id === callCardId) ? 1 : 0;
+  cardOrder.sort((ia, ib) => {
+    const diff = eligCounts[ia] - eligCounts[ib];
+    if (diff !== 0) return diff;
+    const aCall = (!callAlreadyRevealed && unseens[ia].id === callCardId) ? 1 : 0;
+    const bCall = (!callAlreadyRevealed && unseens[ib].id === callCardId) ? 1 : 0;
     return bCall - aCall;
   });
 
-  const buryableFrom = new Array<number>(orderedCards.length + 1).fill(0);
-  for (let i = orderedCards.length - 1; i >= 0; i--) {
-    const c = orderedCards[i];
-    const okSpot = !['10', 'J', 'Q', 'K', 'A'].includes(c.rank) && !(!callAlreadyRevealed && c.id === callCardId);
-    buryableFrom[i] = buryableFrom[i + 1] + (okSpot ? 1 : 0);
-  }
-
-  // Allow up to `kittySkip = unseens.length - totalNeeded` cards to remain unassigned (buried in kitty)
-  const kittySlots = unseens.length - totalNeeded;
-  const results: EnumeratedEndgameWorld[] = [];
-  const seenKeys = new Set<string>();
-  let nodes = 0;
-  const collectCap = maxWorlds * 3;
-
-  function backtrack(cardIdx: number, remTotal: number, remKitty: number, logW: number): void {
-    if (nodes >= maxNodes || results.length >= collectCap) return;
-    nodes++;
-
-    if (remTotal === 0) {
-      const key = otherSeats
-        .map(s => assigned[s].map(c => c.id).sort().join(','))
-        .join('|');
-      if (!seenKeys.has(key)) {
-        seenKeys.add(key);
-        results.push({
-          hands: assigned.map(h => h.slice()),
-          weight: Math.exp(Math.max(-20, Math.min(20, logW))),
-        });
+  const orderedCards = new Array<Card>(numCards);
+  const isFaceArr = new Uint8Array(numCards);
+  const isSpotBuryableArr = new Uint8Array(numCards);
+  const cardCands: CandEdge[][] = kittySlots > 2 ? new Array(numCards) : [];
+  for (let i = 0; i < numCards; i++) {
+    const c = unseens[cardOrder[i]];
+    orderedCards[i] = c;
+    const isFaceCard = c.rank === '10' || c.rank === 'J' || c.rank === 'Q' || c.rank === 'K' || c.rank === 'A';
+    isFaceArr[i] = isFaceCard ? 1 : 0;
+    isSpotBuryableArr[i] = (!isFaceCard && !(!callAlreadyRevealed && c.id === callCardId)) ? 1 : 0;
+    const cands: CandEdge[] = [];
+    for (let oi = 0; oi < oppCount; oi++) {
+      const s = otherSeats[oi];
+      if (remCap[s] <= 0 || voids[s]?.[c.suit]) continue;
+      const w = cardPlacementWeight(c, s);
+      if (w > 0) {
+        cands.push({ seat: s, oppIdx: oi, w, wEdge: Math.max(1e-4, w) });
       }
-      return;
+    }
+    if (cands.length > 1) cands.sort((a, b) => b.w - a.w);
+    enumCandLen[i] = cands.length;
+    const off = i * 4;
+    for (let ci = 0; ci < cands.length; ci++) {
+      enumCandSeat[off + ci] = cands[ci].seat;
+      enumCandOpp[off + ci] = cands[ci].oppIdx;
+      enumCandW[off + ci] = cands[ci].wEdge;
+    }
+    if (kittySlots > 2) cardCands[i] = cands;
+  }
+
+  const totalCollectCap = (maxWorlds * 3) * 60;
+  const totalNodeBudget = maxNodes * 6;
+
+  // Off-spec fallback path (e.g. kittySlots > 2): DFS with pre-leaf facesLeftFrom pruning + stratified quantile selection
+  if (kittySlots > 2) {
+    const facesLeftFrom = new Int32Array(numCards + 1);
+    for (let i = numCards - 1; i >= 0; i--) {
+      facesLeftFrom[i] = facesLeftFrom[i + 1] + isFaceArr[i];
+    }
+    const assigned: Card[][] = [[], [], [], [], []];
+    assigned[mySeat] = myHand.slice();
+    const rawResults: Array<{ hands: Card[][]; weight: number }> = [];
+    const seenKeys = new Set<string>();
+    let nodes = 0;
+    const kittyLog = Math.log(Math.exp(-0.15));
+
+    const fallbackBacktrack = (cardIdx: number, remTotal: number, remKitty: number, logW: number): void => {
+      if (nodes >= totalNodeBudget || rawResults.length >= totalCollectCap) return;
+      nodes++;
+
+      // 公開情報への条件付け。葉判定より前に置くこと（順序が本質）。
+      if (facesLeftFrom[cardIdx] > remTotal) return;
+
+      if (remTotal === 0) {
+        const key = otherSeats.map(s => assigned[s].map(c => c.id).sort().join(',')).join('|');
+        if (!seenKeys.has(key)) {
+          seenKeys.add(key);
+          rawResults.push({
+            hands: assigned.map(h => h.slice()),
+            weight: Math.exp(Math.max(-20, Math.min(20, logW))),
+          });
+        }
+        return;
+      }
+
+      if (cardIdx >= numCards || numCards - cardIdx < remTotal) return;
+
+      const card = orderedCards[cardIdx];
+      const cands = cardCands[cardIdx];
+      for (let i = 0; i < cands.length; i++) {
+        const { seat, wEdge } = cands[i];
+        if (remCap[seat] <= 0) continue;
+        assigned[seat].push(card);
+        remCap[seat]--;
+        fallbackBacktrack(cardIdx + 1, remTotal - 1, remKitty, logW + Math.log(wEdge));
+        remCap[seat]++;
+        assigned[seat].pop();
+        if (nodes >= totalNodeBudget || rawResults.length >= totalCollectCap) return;
+      }
+
+      if (remKitty > 0 && isSpotBuryableArr[cardIdx]) {
+        fallbackBacktrack(cardIdx + 1, remTotal, remKitty - 1, logW + kittyLog);
+      }
+    };
+
+    fallbackBacktrack(0, totalNeeded, kittySlots, 0);
+    if (rawResults.length === 0) return null;
+
+    rawResults.sort((a, b) => b.weight - a.weight);
+    if (rawResults.length <= maxWorlds) {
+      const sumW = rawResults.reduce((s, r) => s + r.weight, 0);
+      if (sumW > 0) for (const item of rawResults) item.weight /= sumW;
+      return rawResults;
     }
 
-    if (cardIdx >= orderedCards.length) return;
-    const cardsLeft = orderedCards.length - cardIdx;
-    if (cardsLeft < remTotal) return;
-
-    const card = orderedCards[cardIdx];
-    const elig = cardEligibleSeats.get(card.id) || [];
-
-    // Order eligible seats by highest placement likelihood so best combos are found first!
-    const candidates: Array<{ seat: number; w: number }> = [];
-    for (let i = 0; i < elig.length; i++) {
-      const s = elig[i];
-      if (remCap[s] <= 0) continue;
-      const w = cardPlacementWeight(card, s);
-      if (w > 0) candidates.push({ seat: s, w });
+    const totalRawW = rawResults.reduce((s, r) => s + r.weight, 0);
+    const chosen: EnumeratedEndgameWorld[] = [];
+    const used = new Uint8Array(rawResults.length);
+    const cum = new Float64Array(rawResults.length);
+    let acc = 0;
+    for (let i = 0; i < rawResults.length; i++) {
+      acc += totalRawW > 0 ? rawResults[i].weight / totalRawW : 1 / rawResults.length;
+      cum[i] = acc;
     }
-    candidates.sort((a, b) => b.w - a.w);
-
-    for (let i = 0; i < candidates.length; i++) {
-      const { seat, w } = candidates[i];
-      assigned[seat].push(card);
-      remCap[seat]--;
-      backtrack(cardIdx + 1, remTotal - 1, remKitty, logW + Math.log(Math.max(1e-4, w)));
-      remCap[seat]++;
-      assigned[seat].pop();
-      if (nodes >= maxNodes || results.length >= collectCap) return;
+    for (let m = 0; m < maxWorlds; m++) {
+      const q = (m + 0.5) / maxWorlds;
+      let lo = 0;
+      let hi = rawResults.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (cum[mid] < q) lo = mid + 1;
+        else hi = mid;
+      }
+      let pick = lo;
+      if (used[pick]) {
+        let f = pick + 1;
+        let b = pick - 1;
+        while (f < rawResults.length || b >= 0) {
+          if (f < rawResults.length && !used[f]) { pick = f; break; }
+          if (b >= 0 && !used[b]) { pick = b; break; }
+          f++;
+          b--;
+        }
+      }
+      used[pick] = 1;
+      chosen.push({ hands: rawResults[pick].hands, weight: 1 / maxWorlds });
     }
+    return chosen;
+  }
 
-    // Optional kitty burial branch: discarded face cards are public & callCard cannot be buried
-    const isSpotBuryable = !['10', 'J', 'Q', 'K', 'A'].includes(card.rank) && !(!callAlreadyRevealed && card.id === callCardId);
-    if (remKitty > 0 && (isSpotBuryable || buryableFrom[cardIdx] < remKitty)) {
-      backtrack(cardIdx + 1, remTotal, remKitty - 1, logW - (isSpotBuryable ? 0.15 : 4.5));
+  // Production path (0 <= kittySlots <= 2 && unseens.length <= 14):
+  // Enumerate all non-face, non-unrevealed-callCard kitty subsets (up to C(14,2) = 91 subsets).
+  const buryIndices: number[] = [];
+  for (let i = 0; i < numCards; i++) {
+    if (isSpotBuryableArr[i]) buryIndices.push(i);
+  }
+  if (buryIndices.length < kittySlots) return null;
+
+  const subsetA: number[] = [];
+  const subsetB: number[] = [];
+  if (kittySlots === 0) {
+    subsetA.push(-1);
+    subsetB.push(-1);
+  } else if (kittySlots === 1) {
+    for (let i = 0; i < buryIndices.length; i++) {
+      subsetA.push(buryIndices[i]);
+      subsetB.push(-1);
+    }
+  } else {
+    for (let i = 0; i < buryIndices.length; i++) {
+      for (let j = i + 1; j < buryIndices.length; j++) {
+        subsetA.push(buryIndices[i]);
+        subsetB.push(buryIndices[j]);
+      }
     }
   }
 
-  backtrack(0, totalNeeded, kittySlots, 0);
-
-  if (results.length === 0) return null;
-
-  // Sort by combo-likelihood weight descending and keep top `maxWorlds`
-  results.sort((a, b) => b.weight - a.weight);
-  const top = results.slice(0, maxWorlds);
-  const sumW = top.reduce((s, r) => s + r.weight, 0);
-  if (sumW > 0) {
-    for (const item of top) item.weight /= sumW;
+  // Precompute mixed-radix seat-capacity DP index tables (<= 256 states since sum(cap) <= 12 across <= 4 seats)
+  const stride = new Int32Array(oppCount);
+  let totalStates = 1;
+  for (let i = 0; i < oppCount; i++) {
+    stride[i] = totalStates;
+    totalStates *= (handCounts[i] + 1);
   }
-  return top;
+  let targetState = 0;
+  for (let i = 0; i < oppCount; i++) {
+    targetState += handCounts[i] * stride[i];
+  }
+
+  ensureEnumDpCapacity(totalStates, oppCount, totalNeeded);
+  enumStepCounts.fill(0, 0, totalNeeded + 1);
+  for (let st = 0; st < totalStates; st++) {
+    let rem = st;
+    let sum = 0;
+    for (let i = 0; i < oppCount; i++) {
+      const capI = handCounts[i] + 1;
+      const cntI = rem % capI;
+      rem = (rem - cntI) / capI;
+      sum += cntI;
+      enumNextState[st * oppCount + i] = cntI < handCounts[i] ? st + stride[i] : -1;
+    }
+    if (sum <= totalNeeded) {
+      const c = enumStepCounts[sum];
+      enumStepStates[sum * totalStates + c] = st;
+      enumStepCounts[sum] = c + 1;
+    }
+  }
+
+  interface FeasibleGroup {
+    skipA: number;
+    skipB: number;
+    mass: number;
+    share: number;
+    quota: number;
+    pickOffset: number;
+    pickCount: number;
+    remIdxCopy: Int32Array;
+  }
+
+  const feasibleGroups: FeasibleGroup[] = [];
+  let totalMass = 0;
+  for (let gi = 0; gi < subsetA.length; gi++) {
+    const skipA = subsetA[gi];
+    const skipB = subsetB[gi];
+    let p = 0;
+    for (let i = 0; i < numCards; i++) {
+      if (i !== skipA && i !== skipB) enumRemIndices[p++] = i;
+    }
+    const mass = computeExactGroupMassDP(totalNeeded, oppCount, totalStates, targetState);
+    if (mass > 0) {
+      totalMass += mass;
+      feasibleGroups.push({
+        skipA,
+        skipB,
+        mass,
+        share: 0,
+        quota: 0,
+        pickOffset: 0,
+        pickCount: 0,
+        remIdxCopy: new Int32Array(0),
+      });
+    }
+  }
+
+  if (feasibleGroups.length === 0 || totalMass <= 0) return null;
+
+  const sharesArr = new Array<number>(feasibleGroups.length);
+  for (let gi = 0; gi < feasibleGroups.length; gi++) {
+    const sh = feasibleGroups[gi].mass / totalMass;
+    feasibleGroups[gi].share = sh;
+    sharesArr[gi] = sh;
+  }
+
+  // Allocate quotas via Largest Remainder with guaranteed min 1 when groupCount <= maxWorlds
+  const initialQuotas = allocateGroupQuotas(sharesArr, maxWorlds, feasibleGroups.length <= maxWorlds);
+  const activeGroups: FeasibleGroup[] = [];
+  let maxPossiblePicked = 0;
+  for (let gi = 0; gi < feasibleGroups.length; gi++) {
+    const q = initialQuotas[gi];
+    if (q > 0) {
+      feasibleGroups[gi].quota = q;
+      activeGroups.push(feasibleGroups[gi]);
+      maxPossiblePicked += q;
+    }
+  }
+  if (activeGroups.length === 0) return null;
+
+  // Equal per-group collection cap ((maxWorlds*3)*60 / G) & equal per-group node budget (maxNodes*6 / G)
+  const groupDiv = activeGroups.length;
+  const perGroupCollectCap = Math.max(1, Math.floor(totalCollectCap / groupDiv));
+  const perGroupNodeBudget = Math.max(totalNeeded + 1, Math.floor(totalNodeBudget / groupDiv));
+  const kittyWeightMult = Math.exp(-0.15 * kittySlots);
+
+  ensureEnumLeafCapacity(perGroupCollectCap, totalNeeded);
+  const pickedBytesNeeded = maxPossiblePicked * totalNeeded;
+  if (enumPickedBuf.length < pickedBytesNeeded) {
+    enumPickedBuf = new Uint8Array(pickedBytesNeeded);
+  }
+
+  dfsTotalNeeded = totalNeeded;
+  dfsPerGroupCollectCap = perGroupCollectCap;
+  dfsPerGroupNodeBudget = perGroupNodeBudget;
+
+  let pickedCursor = 0;
+  const nonEmptyGroups: FeasibleGroup[] = [];
+  for (let gi = 0; gi < activeGroups.length; gi++) {
+    const g = activeGroups[gi];
+    let p = 0;
+    for (let i = 0; i < numCards; i++) {
+      if (i !== g.skipA && i !== g.skipB) enumRemIndices[p++] = i;
+    }
+    enumGroupFaces[totalNeeded] = 0;
+    for (let i = totalNeeded - 1; i >= 0; i--) {
+      enumGroupFaces[i] = enumGroupFaces[i + 1] + isFaceArr[enumRemIndices[i]];
+    }
+    for (let s = 0; s < 5; s++) enumCapSeat[s] = remCap[s];
+
+    dfsCount = 0;
+    dfsNodes = 0;
+    dfsMinW = Infinity;
+    dfsMaxW = -Infinity;
+    runHoistedDfsGroup(0, totalNeeded, kittyWeightMult);
+
+    const mCount = dfsCount;
+    if (mCount === 0) continue;
+
+    g.remIdxCopy = new Int32Array(totalNeeded);
+    for (let i = 0; i < totalNeeded; i++) g.remIdxCopy[i] = enumRemIndices[i];
+
+    const want = mCount <= g.quota ? mCount : g.quota;
+    g.pickOffset = pickedCursor;
+    g.pickCount = want;
+
+    if (mCount <= want) {
+      for (let i = 0; i < mCount; i++) {
+        const src = i * totalNeeded;
+        const dst = pickedCursor * totalNeeded;
+        for (let k = 0; k < totalNeeded; k++) enumPickedBuf[dst + k] = enumScratchBuf[src + k];
+        pickedCursor++;
+      }
+    } else if (dfsMaxW - dfsMinW <= 1e-12) {
+      // Uniform-weight fast path: O(1) evenly spaced quantile indices without sorting
+      for (let k = 0; k < want; k++) {
+        const pick = Math.min(mCount - 1, Math.floor(((k + 0.5) / want) * mCount));
+        const src = pick * totalNeeded;
+        const dst = pickedCursor * totalNeeded;
+        for (let t = 0; t < totalNeeded; t++) enumPickedBuf[dst + t] = enumScratchBuf[src + t];
+        pickedCursor++;
+      }
+    } else {
+      for (let i = 0; i < mCount; i++) enumScratchOrder[i] = i;
+      sortOrderDesc(mCount);
+
+      let rawSum = 0;
+      for (let i = 0; i < mCount; i++) rawSum += enumScratchW[enumScratchOrder[i]];
+      let acc = 0;
+      for (let i = 0; i < mCount; i++) {
+        acc += rawSum > 0 ? enumScratchW[enumScratchOrder[i]] / rawSum : 1 / mCount;
+        enumScratchCum[i] = acc;
+        enumScratchUsed[i] = 0;
+      }
+      for (let k = 0; k < want; k++) {
+        const q = (k + 0.5) / want;
+        let lo = 0;
+        let hi = mCount - 1;
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1;
+          if (enumScratchCum[mid] < q) lo = mid + 1;
+          else hi = mid;
+        }
+        let pick = lo;
+        if (enumScratchUsed[pick]) {
+          let f = pick + 1;
+          let b = pick - 1;
+          while (f < mCount || b >= 0) {
+            if (f < mCount && !enumScratchUsed[f]) { pick = f; break; }
+            if (b >= 0 && !enumScratchUsed[b]) { pick = b; break; }
+            f++;
+            b--;
+          }
+        }
+        enumScratchUsed[pick] = 1;
+        const src = enumScratchOrder[pick] * totalNeeded;
+        const dst = pickedCursor * totalNeeded;
+        for (let t = 0; t < totalNeeded; t++) enumPickedBuf[dst + t] = enumScratchBuf[src + t];
+        pickedCursor++;
+      }
+    }
+    nonEmptyGroups.push(g);
+  }
+
+  if (nonEmptyGroups.length === 0) return null;
+
+  let nonEmptyShareSum = 0;
+  for (let gi = 0; gi < nonEmptyGroups.length; gi++) nonEmptyShareSum += nonEmptyGroups[gi].share;
+  for (let gi = 0; gi < nonEmptyGroups.length; gi++) {
+    nonEmptyGroups[gi].share = nonEmptyShareSum > 0 ? nonEmptyGroups[gi].share / nonEmptyShareSum : 1 / nonEmptyGroups.length;
+  }
+
+  // Order groups descending by share so prefixes stay highest-mass representative under deadline cutoff
+  nonEmptyGroups.sort((a, b) => b.share - a.share);
+
+  // Group-interleaved output assembly with exact weight = groupMassShare / selectedCount
+  const baseHands: Card[][] = [[], [], [], [], []];
+  baseHands[mySeat] = myHand.slice();
+  let maxRound = 0;
+  for (let gi = 0; gi < nonEmptyGroups.length; gi++) {
+    if (nonEmptyGroups[gi].pickCount > maxRound) maxRound = nonEmptyGroups[gi].pickCount;
+  }
+  const results: EnumeratedEndgameWorld[] = [];
+
+  for (let roundIdx = 0; roundIdx < maxRound; roundIdx++) {
+    for (let gi = 0; gi < nonEmptyGroups.length; gi++) {
+      const g = nonEmptyGroups[gi];
+      if (roundIdx >= g.pickCount) continue;
+      const worldWeight = g.share / g.pickCount;
+      const hands: Card[][] = [
+        baseHands[0].slice(),
+        baseHands[1].slice(),
+        baseHands[2].slice(),
+        baseHands[3].slice(),
+        baseHands[4].slice(),
+      ];
+      const off = (g.pickOffset + roundIdx) * totalNeeded;
+      for (let p = 0; p < totalNeeded; p++) {
+        const s = enumPickedBuf[off + p];
+        hands[s].push(orderedCards[g.remIdxCopy[p]]);
+      }
+      results.push({ hands, weight: worldWeight });
+    }
+  }
+
+  let finalSum = 0;
+  for (let i = 0; i < results.length; i++) finalSum += results[i].weight;
+  if (finalSum > 0 && Math.abs(finalSum - 1) > 1e-9) {
+    for (let i = 0; i < results.length; i++) results[i].weight /= finalSum;
+  }
+  return results;
 }
 
 // ============================================================================

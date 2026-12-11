@@ -27,6 +27,7 @@ import {
 } from './firebase.ts';
 import {
   applyGuestComOutcome,
+  COM_RATING_SEASON,
   MAX_PAST_GAMES,
   mergePastGames,
   normalizeRoomCode,
@@ -1102,6 +1103,7 @@ export default function App() {
           placement: enrichedRec.myPlacement,
           delta: enrichedRec.ratingDelta,
           createdAt: Date.now(),
+          ...(enrichedRec.mode === 'com' ? { comRatingSeason: COM_RATING_SEASON } : {}),
         });
         void saveDurablePendingOutcomes(pendingOutcomesRef.current);
       }

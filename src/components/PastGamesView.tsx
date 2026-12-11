@@ -1,6 +1,7 @@
 import { useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { ArrowLeft, ChevronDown, ChevronUp, Download, History, Sparkles, Upload } from 'lucide-react';
 import type { PastGameRecord, RoleKey } from '../types/app.ts';
+import { cardById, selectCareerPeakTrophy } from '../game/constants.ts';
 import { parseImportedPastGamesJson } from '../utils/durableStorage.ts';
 import { MAX_DETAILED_PAST_GAMES, MAX_PAST_GAMES } from '../utils/profileHelpers.ts';
 import {
@@ -17,6 +18,7 @@ import {
   type GameAnalysisReport,
 } from '../game/game-analysis.ts';
 import { apiUrl } from '../utils/network.ts';
+import { PlayingCard } from './PlayingCard.tsx';
 import { MatchAnalysisPanel } from './MatchAnalysisPanel.tsx';
 import {
   PerformanceTrendChart,
@@ -88,6 +90,7 @@ export function PastGamesView({ games, onBack, onImportGames }: PastGamesViewPro
 
   const aggregate = useMemo(() => computeAggregateStats(filteredGames), [filteredGames]);
   const trendData = useMemo(() => buildMatchTrendData(filteredGames), [filteredGames]);
+  const careerPeakTrophy = useMemo(() => selectCareerPeakTrophy(games), [games]);
   const detailedMatchList = useMemo(
     () =>
       filteredGames
@@ -276,6 +279,60 @@ export function PastGamesView({ games, onBack, onImportGames }: PastGamesViewPro
             </div>
           )}
         </div>
+
+        {/* Personal Best Peak Declaration Winning Hand (All Modes Combined) */}
+        <section
+          aria-label="最高成功宣言の手札"
+          data-testid="career-peak-trophy-panel"
+          className="game-panel-surface mb-6 p-5 sm:p-6 rounded-2xl border border-[#e1bc70]/35 space-y-4"
+        >
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <h2 className="text-sm sm:text-base font-bold text-[#f4d78e]">最高成功宣言の手札</h2>
+            <span className="text-[11px] text-[#8fa59a]">全モード通算（自己ベスト）</span>
+          </div>
+
+          {!careerPeakTrophy ? (
+            <p className="text-xs text-[#9eb2a7]">
+              ナポレオンで立ち成功した記録がまだありません（本機能導入後の対局から記録されます）。
+            </p>
+          ) : (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-baseline justify-between gap-3">
+                <div className="flex items-baseline gap-3">
+                  <span
+                    data-testid="career-peak-trophy-label"
+                    className="font-display text-3xl sm:text-4xl font-extrabold text-[#f4d78e] tracking-tight"
+                  >
+                    {careerPeakTrophy.label}
+                  </span>
+                  <span className="font-mono-num text-sm font-bold text-[#83e3b4]">
+                    獲得 {careerPeakTrophy.points}点
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-mono-num text-[#cbd8d1]">
+                  <span>
+                    指名札：
+                    <strong className="text-white">
+                      {careerPeakTrophy.solo ? 'ひとり立ち' : (careerPeakTrophy.callCardId || '不明')}
+                    </strong>
+                  </span>
+                  <span aria-hidden="true" className="text-[#5e776a]">·</span>
+                  <span>達成日：{new Date(careerPeakTrophy.achievedAt).toLocaleDateString('ja-JP')}</span>
+                  <span aria-hidden="true" className="text-[#5e776a]">·</span>
+                  <span>モード：{careerPeakTrophy.mode ? (MODE_LABELS[careerPeakTrophy.mode] || 'COM戦') : '—'}</span>
+                  <span aria-hidden="true" className="text-[#5e776a]">·</span>
+                  <span>第{careerPeakTrophy.round}局</span>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                {careerPeakTrophy.hand.map(cardId => (
+                  <PlayingCard key={cardId} card={cardById(cardId)} size="sm" />
+                ))}
+              </div>
+            </div>
+          )}
+        </section>
 
         {games.length === 0 ? (
           <div className="game-panel-surface p-12 rounded-2xl border border-[#e1bc70]/20 text-center">

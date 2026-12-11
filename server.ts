@@ -37,8 +37,7 @@ import {
   winningEntry,
   canDeclareWin,
   chooseDiscard,
-  chooseDeputyCall,
-  chooseSoloCall,
+  chooseNapoleonCall,
   chooseCardToPlay,
   chooseCardWithMCTS,
   strongestSuit,
@@ -196,6 +195,7 @@ interface UserRecord {
   comRating: number;
   comGames: number;
   comWins: number;
+  comRatingSeason?: number;
   stats: Record<string, number>;
   createdAt: number;
 }
@@ -251,9 +251,26 @@ function loadStore(): StoreData {
       const base = defaultStore();
       const expEpochValid = Number(parsed?.aiExperience?.ruleVersion) === AI_RULE_VERSION;
       const weightsEpochValid = Number(parsed?.aiTopWeights?.ruleVersion) === AI_RULE_VERSION;
+      const rawUsers = (parsed.users && typeof parsed.users === 'object') ? parsed.users as Record<string, UserRecord> : {};
+      const migratedUsers: Record<string, UserRecord> = {};
+      for (const [k, u] of Object.entries(rawUsers)) {
+        if (!u || typeof u !== 'object') continue;
+        if ((Number(u.comRatingSeason) || 1) < 2) {
+          migratedUsers[k] = {
+            ...u,
+            comRating: 1000,
+            comGames: 0,
+            comWins: 0,
+            comRatingSeason: 2,
+          };
+        } else {
+          migratedUsers[k] = u;
+        }
+      }
       return {
         ...base,
         ...parsed,
+        users: migratedUsers,
         aiHallOfFame: Array.isArray(parsed.aiHallOfFame)
           ? [...parsed.aiHallOfFame]
               .sort((a: any, b: any) => (Number(b?.avg_rating_delta) || 0) - (Number(a?.avg_rating_delta) || 0))
@@ -2196,7 +2213,14 @@ function runOnlineBotAuctionSeat(m: any, seat: number) {
   const role = determineRole(m.seats[seat].hand, params, m.kitty || []);
   const receivedSignals = extractReceivedSignals(m.bidHistory || [], seat, m.round, params);
   const dec = decideNextBid(m.seats[seat].hand, m.auction.high, role, params, receivedSignals, {
-    bidHistory: m.bidHistory, mySeat: seat, openKitty: m.kitty, matchScores: m.matchScores, round: m.round, minBid: m.auction.minBid,
+    bidHistory: m.bidHistory,
+    mySeat: seat,
+    openKitty: m.kitty,
+    matchScores: m.matchScores,
+    round: m.round,
+    minBid: m.auction.minBid,
+    mult: m.mult,
+    matchRatingRounds: m.matchRatingRounds || [],
   });
   const myRoundBids = (m.bidHistory || []).filter((b: any) => b.round === m.round && b.seat === seat && Number(b.num) >= 13);
   const lastMyBid = myRoundBids.length > 0 ? myRoundBids[myRoundBids.length - 1] : null;
@@ -2325,11 +2349,24 @@ function runOnlineBotStep(m: any, forceSeat?: number) {
     const forceSolo = Boolean(m.contract.solo) || isOnlineSoloForced(m.matchScores, m.mult, m.round, targetSeat);
     const receivedSignals = extractReceivedSignals(m.bidHistory || [], targetSeat, m.round, params);
     const rolloutBudgetMs = (m.kind === 'friend' && !isForced) ? 600 : 350;
-    const call = forceSolo
-      ? (chooseSoloCall(hand, m.contract.suit) || hand[hand.length - 1])
-      : chooseDeputyCall(hand, m.discardedKitty, m.contract.suit, 3, m.contract.num, params, null, receivedSignals, {
-        seat: targetSeat, bidHistory: m.bidHistory, rolloutBudgetMs,
-      });
+    const call = chooseNapoleonCall(
+      hand,
+      m.discardedKitty,
+      m.contract.suit,
+      m.contract.num,
+      params,
+      receivedSignals,
+      {
+        seat: targetSeat,
+        bidHistory: m.bidHistory,
+        rolloutBudgetMs,
+        forceSolo,
+        round: m.round,
+        mult: m.mult,
+        matchScores: m.matchScores,
+        matchRatingRounds: m.matchRatingRounds || [],
+      },
+    );
     onlineCallCard(m, targetSeat, call.suit, call.rank);
     return;
   }

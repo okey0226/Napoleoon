@@ -63,6 +63,7 @@ import {
   filterDominatedBlunders,
   isAceVulnerableToSameTwo,
   verifyBidWithGrandmasterRollout,
+  evaluateIntentionalSoloWithRollout,
   grandmasterChooseCard,
   mergePlayShardResults,
   type PlayShardResult,
@@ -83,7 +84,10 @@ import { classifyAuctionBid } from './online-room-utils.ts';
 export { extractAuctionRoleAppeals } from './ai-precision.ts';
 import {
   MIN_BID_WIN_RATE_FLOOR,
-  computeDeclarationBidExpectedRate,
+  computePeakAxisEvaluation,
+  computeV2BidRatingEV,
+  computeV2PassRatingEV,
+  type V2BidRatingContext,
 } from './external-rating.ts';
 
 // ============================================================
@@ -882,7 +886,7 @@ export function computeProperBid(
   bidHistory: any[],
   round = 1,
   currentHigh: any = null,
-  options?: { skipPlan?: boolean; useRollout?: boolean },
+  options?: { skipPlan?: boolean; useRollout?: boolean; mult?: number; matchRatingRounds?: any[] },
 ) {
   let plan: any = null;
   if (!options?.skipPlan) {
@@ -898,6 +902,7 @@ export function computeProperBid(
     const strategy = computeProperBidByStrategy(
       hand, trump, params, mySeat, bidSignals, matchScores,
       openKitty, playedCards, voids, bidHistory, round, currentHigh, rolloutFn,
+      { mult: options?.mult ?? 1, matchRatingRounds: options?.matchRatingRounds ?? [] },
     );
     if (strategy.error) return { properBid: 0, plan, error: strategy.error };
 
@@ -5546,8 +5551,16 @@ function estimatePDeputyIfLose(myHand: Card[]): number {
   return Math.min(0.48, pDeputy);
 }
 
-function computeBidEVFull(bid: number, pMake: number, oppMaxBids: Record<number, any>, myHand: Card[]): number {
-  const unit = bid - 12;
+function computeBidEVFull(
+  bid: number,
+  pMake: number,
+  oppMaxBids: Record<number, any>,
+  myHand: Card[],
+  v2Ctx: V2BidRatingContext = {},
+): number {
+  const round = Math.max(1, Math.min(10, Math.round(Number(v2Ctx.round) || 1)));
+  const mult = Math.max(1, Math.round(Number(v2Ctx.mult) || 1));
+  const unit = (bid - 12) * mult * (round >= 10 ? 2 : 1);
   const pWin = estimateAuctionWinProb(bid, oppMaxBids);
   const napEV = 2 * unit * (2 * pMake - 1);
   const oppPMake = estimateOpponentMakeProb(bid, oppMaxBids);
@@ -5557,14 +5570,26 @@ function computeBidEVFull(bid: number, pMake: number, oppMaxBids: Record<number,
   return pWin * napEV + (1 - pWin) * (pDeputy * deputyEV + (1 - pDeputy) * allianceEV);
 }
 
-function computePassEV(currentHigh: any, oppMaxBids: Record<number, any>, myHand: Card[]): number {
+function computePassEV(
+  currentHigh: any,
+  oppMaxBids: Record<number, any>,
+  myHand: Card[],
+  v2Ctx: V2BidRatingContext = {},
+): number {
   if (!currentHigh || currentHigh.num < 13) return -0.3;
-  const unit = currentHigh.num - 12;
+  const round = Math.max(1, Math.min(10, Math.round(Number(v2Ctx.round) || 1)));
+  const mult = Math.max(1, Math.round(Number(v2Ctx.mult) || 1));
+  const unit = (currentHigh.num - 12) * mult * (round >= 10 ? 2 : 1);
   const oppPMake = estimateOpponentMakeProb(currentHigh.num, oppMaxBids);
   const pDeputy = estimatePDeputyIfLose(myHand);
   const deputyEV = unit * (2 * oppPMake - 1);
   const allianceEV = -unit * (2 * oppPMake - 1);
-  return pDeputy * deputyEV + (1 - pDeputy) * allianceEV;
+  const basePass = pDeputy * deputyEV + (1 - pDeputy) * allianceEV;
+  const v2PassR = computeV2PassRatingEV(currentHigh.num, oppPMake, pDeputy, {
+    ...v2Ctx,
+    suit: (currentHigh.suit || '♠') as BidSuit,
+  });
+  return basePass * 0.72 + v2PassR * 0.28;
 }
 
 export function evaluateBidOptionsPrecise(
@@ -5577,6 +5602,7 @@ export function evaluateBidOptionsPrecise(
   playedCards: any[],
   voids: any[],
   signals: any,
+  v2Context: Omit<V2BidRatingContext, 'suit' | 'mySeat'> = {},
 ) {
   const currentHighNum = currentHigh?.num ?? 12;
   const currentHighSuit = currentHigh?.suit ?? '';
@@ -5597,6 +5623,7 @@ export function evaluateBidOptionsPrecise(
       suitPIMC[suit] = { pMake: a.bidOutcome?.pMake || {}, expectedWins: a.bidOutcome?.napExpected || 0 };
     } catch {}
   }
+  const v2BaseCtx: V2BidRatingContext = { ...v2Context, mySeat };
   const oppMaxBids = estimateOpponentMaxBids(mySeat, bidHistory, currentHigh, params);
   const options: any[] = [];
   for (const suit of topSuits) {
@@ -5609,15 +5636,14 @@ export function evaluateBidOptionsPrecise(
       const pMake = pimc.pMake[bid] || 0;
       const winRateFloor = MIN_BID_WIN_RATE_FLOOR[bid] ?? 0.55;
       if (pMake < winRateFloor) continue;
-      const baseEv = computeBidEVFull(bid, pMake, oppMaxBids, hand);
-      const rateEv = computeDeclarationBidExpectedRate(bid, pMake);
-      // Scale rateEv onto match-score EV scale and preserve baseEv comparability against passEV
-      const ev = baseEv + rateEv * 0.012;
+      const baseEv = computeBidEVFull(bid, pMake, oppMaxBids, hand, v2BaseCtx);
+      const rateEv = computeV2BidRatingEV(bid, pMake, { ...v2BaseCtx, suit }).ev;
+      const ev = baseEv * 0.65 + rateEv * 0.35;
       const pWin = estimateAuctionWinProb(bid, oppMaxBids);
       options.push({ bid, suit, ev, baseEv, rateEv, pMake, pWin, pimc });
     }
   }
-  const passEV = computePassEV(currentHigh, oppMaxBids, hand);
+  const passEV = computePassEV(currentHigh, oppMaxBids, hand, v2BaseCtx);
   options.sort((a, b) => b.ev - a.ev);
   return { bestOption: options[0] || null, options, passEV, oppMaxBids, suitPIMC, topSuits };
 }
@@ -5695,8 +5721,22 @@ export function decideNextBid(
     voids = [{}, {}, {}, {}, {}],
     matchScores = null,
     round = 1,
+    mult = 1,
+    matchRatingRounds = [],
     minBid: contextMinBid = 13,
   } = context;
+
+  const v2CtxBase: V2BidRatingContext = {
+    round,
+    mult,
+    mySeat,
+    matchScores,
+    matchRatingRounds,
+  };
+  const myPeakEval = Array.isArray(matchRatingRounds) && matchRatingRounds.length > 0
+    ? computePeakAxisEvaluation(matchRatingRounds)[mySeat]
+    : null;
+  const myCurPeakVal = myPeakEval?.peakValue ?? 12;
 
   const floorBid = Math.max(13, Number(contextMinBid) || (params.bidStartValue ?? 13));
   const roundBids = (bidHistory || []).filter((b: any) => {
@@ -5744,7 +5784,7 @@ export function decideNextBid(
       try {
         const res = computeProperBid(
           hand, s, params, mySeat, effectiveSignals, matchScores, openKitty, playedCards, voids, roundBids, round, highCtxForEval,
-          { skipPlan: true, useRollout: false },
+          { skipPlan: true, useRollout: false, mult, matchRatingRounds },
         );
         return {
           pb: res.properBid >= 13 ? res.properBid : 0,
@@ -5851,7 +5891,12 @@ export function decideNextBid(
   const getEffSuitLen = (s: BidSuit): number =>
     s === 'NT' ? 0 : effHandWithOpen.filter(c => c.suit === s).length;
   const isThinUnplayableTrump = (s: BidSuit): boolean => {
-    if (s === 'NT') return false;
+    if (s === 'NT') {
+      if (tournamentDesperateTrail) return false;
+      const effAces = effHandWithOpen.filter(c => c.rank === 'A').length;
+      const effNtCtrl = countNTControlCards(effHandWithOpen, playedCards);
+      return effAces <= 1 && effNtCtrl < 2;
+    }
     const ownLen = getOwnSuitLen(s);
     const effLen = getEffSuitLen(s);
     const sameColorAlt = sameColorSuitOf(s);
@@ -5863,11 +5908,11 @@ export function decideNextBid(
     let best: { suit: BidSuit; properBid: number; safeBid: number; pMakeFloor: number; ev: number; nScore: number } | null = null;
     for (let idx = 0; idx < candidateSuits.length; idx++) {
       const s = candidateSuits[idx];
-      if (s !== 'NT' && isThinUnplayableTrump(s)) continue;
+      if (isThinUnplayableTrump(s)) continue;
       try {
         const res = computeProperBid(
           hand, s, params, mySeat, effectiveSignals, matchScores, openKitty, playedCards, voids, roundBids, round, highCtx,
-          { skipPlan: true, useRollout: idx < 2 && shouldUseRolloutForBid(params) },
+          { skipPlan: true, useRollout: idx < 2 && shouldUseRolloutForBid(params), mult, matchRatingRounds },
         );
         const pb = res.properBid >= 13 ? res.properBid : 0;
         const pMakeFloor = res.analysis?.bidOutcome?.pMake?.[floorBid] ?? 0;
@@ -5886,52 +5931,77 @@ export function decideNextBid(
     return best;
   };
 
-  // Tournament match-score & late-round posture adjustment (All-Last / lead protection vs comeback aggression)
+  // Tournament match-score & late-round posture adjustment (All-Last / lead protection vs comeback & Peak catch-up)
   let tournamentLeadProtect = false;
   let tournamentDesperateTrail = false;
+  const needLatePeakCatchup = round >= 8 && myCurPeakVal <= 12;
   if (Array.isArray(matchScores) && matchScores.length === 5 && round >= 8) {
     const myScore = matchScores[mySeat] ?? 0;
     const sortedOthers = matchScores.filter((_, i) => i !== mySeat).sort((a, b) => b - a);
     const topOther = sortedOthers[0] ?? 0;
+    const higherSeats = matchScores.filter((s, i) => i !== mySeat && s > myScore).length;
     const leadMargin = myScore - topOther;
-    if (round >= 9 && leadMargin >= 40) tournamentLeadProtect = true;
-    else if (topOther - myScore >= 40) tournamentDesperateTrail = true;
+    const closeBelowGap = higherSeats > 0
+      ? Math.min(...matchScores.filter((s, i) => i !== mySeat && s > myScore).map(s => s - myScore))
+      : Infinity;
+    if ((round >= 9 && leadMargin >= 40) || (round >= 10 && higherSeats === 0 && leadMargin >= 12)) {
+      tournamentLeadProtect = true;
+    } else if (
+      topOther - myScore >= 40 ||
+      (round >= 10 && (higherSeats === 4 || topOther - myScore >= 30 || closeBelowGap <= 8 * Math.max(1, mult)))
+    ) {
+      tournamentDesperateTrail = true;
+    }
   }
 
   // Empty board (nobody has bid >= 13 yet)
   if (!currentHigh || (currentHigh.num || 0) < 13) {
     const best = evaluateBestSuitBid(null);
     if (best) {
-      // Standard strong open (protecting big late-round lead avoids marginal opens; desperate trail slightly widens)
-      const openPMakeReq = tournamentLeadProtect ? 0.42 : (tournamentDesperateTrail ? 0.28 : 0.34);
-      if (best.properBid >= floorBid || (role?.role === 'NAP' && best.pMakeFloor >= openPMakeReq)) {
+      // Standard strong open (protecting big late-round lead avoids marginal opens; desperate trail or Peak 12 catch-up widens slightly)
+      const openPMakeReq = tournamentLeadProtect
+        ? 0.48
+        : tournamentDesperateTrail
+          ? 0.28
+          : needLatePeakCatchup
+            ? 0.31
+            : 0.34;
+      const allowsFallbackNapOpen =
+        role?.role === 'NAP' &&
+        best.pMakeFloor >= openPMakeReq &&
+        (floorBid <= 14 || tournamentDesperateTrail || best.pMakeFloor >= (MIN_BID_WIN_RATE_FLOOR[floorBid] ?? 0.46));
+      if (best.properBid >= floorBid || allowsFallbackNapOpen) {
         let initBid = floorBid;
         let chosenSuit = best.suit;
         let effectiveProper = Math.max(best.properBid, initBid);
         let openedWithPowerJump = false;
 
-        // When openKitty is visible on an opening hand (properBid >= 13), verify top-2 suits with fast Grandmaster rollout
-        // to detect NT vs Color switches, higher rate-safe ceilings, and rare 17-20 monster jump-opens (preventing 4 card-starved
-        // opponents from instantly passing over 13 and trapping a true 18-20 monster at 13!).
-        if (openKitty.length === 2 && best.properBid >= 13 && hand.length === 10 && !(params as any)?.disableBidRollout) {
+        // When openKitty is visible on an opening hand, verify top-2 suits with Grandmaster rollout:
+        //  1) Allow a stronger second suit (including NT20 > Trump20 Peak edge) to overtake,
+        //  2) Veto suicidal lottery opens on weak hands unless desperate All-Last,
+        //  3) Jump cleanly on genuinely dominant 15-17 and exact-sweep 18-20 hands under exact v2 rating EV.
+        if (openKitty.length === 2 && hand.length === 10 && !(params as any)?.disableBidRollout) {
           try {
             const topSuits: BidSuit[] = [best.suit];
             for (const cand of candidateSuits) {
-              if (cand !== best.suit) { topSuits.push(cand); break; }
+              if (cand !== best.suit && !isThinUnplayableTrump(cand)) { topSuits.push(cand); break; }
             }
             const bidBudgetBase = params?.bidTimeBudgetMs ?? 900;
-            const openPrimaryMs = Math.max(30, Math.min(140, Math.round(bidBudgetBase * 0.095)));
-            const openAltMs = Math.max(26, Math.min(110, Math.round(bidBudgetBase * 0.075)));
-            let bestVerify = verifyBidWithGrandmasterRollout(hand, openKitty, topSuits[0], openPrimaryMs);
+            const openPrimaryMs = Math.max(36, Math.min(150, Math.round(bidBudgetBase * 0.105)));
+            const openAltMs = Math.max(28, Math.min(115, Math.round(bidBudgetBase * 0.08)));
+            let bestVerify = verifyBidWithGrandmasterRollout(hand, openKitty, topSuits[0], openPrimaryMs, 0, v2CtxBase);
             if (bestVerify.rateSafeCeiling > effectiveProper && bestVerify.samples >= 8) {
               effectiveProper = Math.min(20, Math.max(effectiveProper, bestVerify.rateSafeCeiling));
             }
             if (topSuits.length > 1) {
-              const altVerify = verifyBidWithGrandmasterRollout(hand, openKitty, topSuits[1], openAltMs);
+              const altVerify = verifyBidWithGrandmasterRollout(hand, openKitty, topSuits[1], openAltMs, 0, v2CtxBase);
+              const curOpenP = bestVerify.pMake[initBid] ?? 0;
+              const altOpenP = altVerify.pMake[initBid] ?? 0;
               if (
                 altVerify.samples >= 8 &&
                 (altVerify.rateSafeCeiling >= bestVerify.rateSafeCeiling + 1 ||
-                  (altVerify.rateSafeCeiling === bestVerify.rateSafeCeiling && altVerify.bestRateEv > bestVerify.bestRateEv + 2.5))
+                  (altVerify.rateSafeCeiling === bestVerify.rateSafeCeiling && altVerify.bestRateEv > bestVerify.bestRateEv + 0.8) ||
+                  (curOpenP < 0.40 && altOpenP >= curOpenP + 0.12 && altVerify.meanNapPts >= bestVerify.meanNapPts + 0.6))
               ) {
                 chosenSuit = topSuits[1];
                 effectiveProper = Math.max(initBid, altVerify.rateSafeCeiling);
@@ -5939,34 +6009,55 @@ export function decideNextBid(
               }
             }
 
-            // Direct monster jump-open:
-            //  - 18-20 exact-sweep kitties ALWAYS jump cleanly (including multi-role powerhouses like 9d/9e)
-            //  - 15-17 high-confidence powerhouses jump cleanly ONLY when NOT initiating a multi-suit ROLE_APPEAL chain
+            if (bestVerify.samples >= 8 && !tournamentDesperateTrail) {
+              const empOpenP = bestVerify.pMake[initBid] ?? 0;
+              const minOpenP = tournamentLeadProtect
+                ? Math.max(0.48, (MIN_BID_WIN_RATE_FLOOR[initBid] ?? 0.42))
+                : (initBid >= 15
+                    ? (MIN_BID_WIN_RATE_FLOOR[initBid] ?? 0.46) * 0.94
+                    : (role?.role === 'NAP' ? (needLatePeakCatchup ? 0.34 : 0.37) : 0.43));
+              if (empOpenP < minOpenP && bestVerify.rateSafeCeiling < initBid) {
+                return {
+                  type: 'PASS',
+                  num: 0,
+                  suit: '',
+                  intent: 'PASS',
+                  properBid: Math.max(12, bestVerify.rateSafeCeiling),
+                  reason: `初期立ちロールアウト検証で見送り(${initBid}${chosenSuit}: 勝率${Math.round(empOpenP * 100)}%)`,
+                };
+              }
+            }
+
+            // Direct monster jump-open under exact v2 rating EV:
+            //  - 18-20 exact-sweep kitties ALWAYS jump cleanly
+            //  - 15-17 jump-opens require clear statistical edge over staying at 13
             if (bestVerify.samples >= 8 && (effectiveProper >= 15 || bestVerify.rateSafeCeiling >= 15) && !tournamentLeadProtect) {
               const baseP = bestVerify.pMake[initBid] ?? 0;
               let bestOpenNum = initBid;
-              let bestOpenEv = 2 * (2 * baseP - 1) * (initBid - 12) + 0.40 * computeDeclarationBidExpectedRate(initBid, baseP);
+              let bestOpenEv = computeV2BidRatingEV(initBid, baseP, { ...v2CtxBase, suit: chosenSuit }).ev;
               const preAppealSeq = (initBid === 13 && myPriorBids.length === 0)
                 ? planRoleAppealSequence(chosenSuit, effectiveProper, true, null).sequence
                 : [chosenSuit];
+              const effSideAces = effHandWithOpen.filter(c => c.rank === 'A' && c.id !== '♠A').length;
+              const chosenRolesCount = getRoleCards(effHandWithOpen, chosenSuit).count;
               const minOpenScan = (effectiveProper >= 18) ? Math.max(18, initBid + 1) : Math.max(15, initBid + 1);
               const maxOpenScan = Math.min(20, Math.max(effectiveProper, bestVerify.rateSafeCeiling));
               for (let n = minOpenScan; n <= maxOpenScan; n++) {
                 const pN = bestVerify.pMake[n] ?? 0;
                 const kf = bestVerify.kittyFacesByBid?.[n] ?? 0;
                 if (n >= 18) {
-                  // Keiteki 18/19/20 Full-Sweep Kitty Principle (empty-board direct jump-open):
                   const matchesExactSweepKitty = (n === 20 && kf === 0) || (n === 19 && kf === 1) || (n === 18 && kf === 2);
-                  if (!matchesExactSweepKitty || pN < 0.68) continue;
+                  if (!matchesExactSweepKitty || pN < 0.66) continue;
                 } else {
-                  const canJump15to17Open = initBid === 13 && (preAppealSeq.length < 2 || n >= 16 || pN >= 0.52);
+                  const canJump15to17Open = initBid === 13 && (preAppealSeq.length < 2 || n >= 16 || pN >= 0.58);
                   if (!canJump15to17Open) continue;
-                  const reqP = n === 17 ? 0.57 : n === 16 ? 0.54 : 0.49;
-                  const meanMargin = n === 17 ? 0.25 : n === 16 ? 0.40 : 0.55;
-                  if (pN < reqP || bestVerify.meanNapPts < n - meanMargin || bestVerify.rateSafeCeiling < n) continue;
+                  if (n === 16 && !hasMightyCard && effSideAces === 0 && chosenRolesCount < 2) continue;
+                  const reqP = n === 17 ? 0.60 : n === 16 ? 0.58 : 0.55;
+                  const minMeanReq = n === 17 ? 16.8 : n === 16 ? 15.8 : 15.05;
+                  if (pN < reqP || bestVerify.meanNapPts < minMeanReq || bestVerify.rateSafeCeiling < n) continue;
                 }
-                const evN = 2 * (2 * pN - 1) * (n - 12) + 0.40 * computeDeclarationBidExpectedRate(n, pN);
-                const edgeReq = n >= 18 ? 0.50 : 0.15;
+                const evN = computeV2BidRatingEV(n, pN, { ...v2CtxBase, suit: chosenSuit }).ev;
+                const edgeReq = n >= 18 ? 0.45 : 0.25;
                 if (evN > bestOpenEv + edgeReq) {
                   bestOpenEv = evN;
                   bestOpenNum = n;
@@ -6008,7 +6099,7 @@ export function decideNextBid(
         };
       }
 
-      // Exploratory low-threshold 13 probe ("探りの13立ち") — requires real role/ace seed & minimum playable floor
+      // Exploratory low-threshold 13 probe ("探りの13立ち") — requires real role/ace seed & rollout verification when kitty visible
       if (floorBid === 13 && !tournamentLeadProtect && !isThinUnplayableTrump(best.suit)) {
         const probeSuit = best.suit;
         const roleInfo = getRoleCards(hand, probeSuit);
@@ -6017,37 +6108,48 @@ export function decideNextBid(
         const highCards = hand.filter(c => ['A', 'K', 'Q', 'J'].includes(c.rank)).length;
         const hasVisibleKitty = Array.isArray(openKitty) && openKitty.length === 2;
         const minProbeP = hasVisibleKitty
-          ? (tournamentDesperateTrail ? 0.20 : 0.24)
+          ? (tournamentDesperateTrail ? 0.22 : 0.26)
           : 0;
         const roleSeed = roleInfo.count >= 1 && (suitLen >= 3 || aces >= 1 || highCards >= 3);
         const aceSeed = aces >= 2 && highCards >= 3;
 
         const hasSynergySeed =
-          best.pMakeFloor >= (tournamentDesperateTrail ? 0.25 : 0.30) ||
+          best.pMakeFloor >= (tournamentDesperateTrail ? 0.26 : 0.32) ||
           (best.pMakeFloor >= minProbeP && (roleSeed || aceSeed));
 
         if (hasSynergySeed) {
-          const plannedProbe = myPriorBids.length === 0
-            ? planRoleAppealSequence(probeSuit, 13, true, null)
-            : { finalSuit: probeSuit, finalProper: 13, sequence: [probeSuit] };
-          if (plannedProbe.sequence.length >= 2 && myPriorBids.length === 0) {
+          let probeVerified = true;
+          if (hasVisibleKitty && hand.length === 10 && !(params as any)?.disableBidRollout) {
+            try {
+              const pv = verifyBidWithGrandmasterRollout(hand, openKitty, probeSuit, 50, 13, v2CtxBase);
+              if (pv.samples >= 8 && (pv.pMake[13] ?? 0) < (tournamentDesperateTrail ? 0.30 : 0.38) && pv.meanNapPts < 11.8) {
+                probeVerified = false;
+              }
+            } catch {}
+          }
+          if (probeVerified) {
+            const plannedProbe = myPriorBids.length === 0
+              ? planRoleAppealSequence(probeSuit, 13, true, null)
+              : { finalSuit: probeSuit, finalProper: 13, sequence: [probeSuit] };
+            if (plannedProbe.sequence.length >= 2 && myPriorBids.length === 0) {
+              return {
+                type: 'BID',
+                num: 13,
+                suit: plannedProbe.sequence[0],
+                intent: 'ROLE_APPEAL',
+                properBid: Math.max(13, plannedProbe.finalProper),
+                reason: `役札アピール開始(探り): ${plannedProbe.sequence.join('→')} の順で宣言`,
+              };
+            }
             return {
               type: 'BID',
               num: 13,
-              suit: plannedProbe.sequence[0],
-              intent: 'ROLE_APPEAL',
-              properBid: Math.max(13, plannedProbe.finalProper),
-              reason: `役札アピール開始(探り): ${plannedProbe.sequence.join('→')} の順で宣言`,
+              suit: probeSuit,
+              intent: 'PROBE',
+              properBid: 13,
+              reason: `探りの13立ち: ${probeSuit}で周囲の連携反応を確認`,
             };
           }
-          return {
-            type: 'BID',
-            num: 13,
-            suit: probeSuit,
-            intent: 'PROBE',
-            properBid: 13,
-            reason: `探りの13立ち: ${probeSuit}で周囲の連携反応を確認`,
-          };
         }
       }
     }
@@ -6124,7 +6226,7 @@ export function decideNextBid(
     try {
       const res = computeProperBid(
         hand, s, params, mySeat, effectiveSignals, matchScores, openKitty, playedCards, voids, roundBids, round, currentHigh,
-        { skipPlan: true, useRollout: idx < 2 && shouldUseRolloutForBid(params) },
+        { skipPlan: true, useRollout: idx < 2 && shouldUseRolloutForBid(params), mult, matchRatingRounds },
       );
       let pb = res.properBid >= 13 ? res.properBid : 0;
       const partnerCount = countPartnerSignalsForSuit(s);
@@ -6157,8 +6259,8 @@ export function decideNextBid(
 
       const canSuitUpgrade = SV[s] > (SV[currentHigh.suit] || 0);
       const minLegalNum = canSuitUpgrade ? Math.max(floorBid, currentHigh.num) : Math.max(floorBid, currentHigh.num + 1);
-      // Never make a standalone overcall in a thin <=2-card suit (especially when holding only 裏J/正J while another suit is thick!)
-      if (s !== 'NT' && !isMyColor && !partnerBoosted && isThinUnplayableTrump(s)) {
+      // Never make a standalone overcall in a thin/unplayable trump or 0-1 Ace NT
+      if (!isMyColor && !partnerBoosted && isThinUnplayableTrump(s)) {
         continue;
       }
       // Guard against piling into an already-contested same color OR ignoring another seat's appealed role cards
@@ -6215,18 +6317,22 @@ export function decideNextBid(
         !(params as any)?.disableBidRollout;
       if (minLegalNum > 20 || (minLegalNum > pb && !highMonsterStretch)) continue;
 
-      // Avoid hijacking or over-pushing my own partner's same-color cooperation stand at 13 (e.g., my 13♣ -> partner's 13♠ S2 -> avoid 14♣ unless pb>=15, and never switch out of color on weak pb<16!)
+      // Avoid hijacking or over-pushing my own partner's same-color cooperation stand at 13-14
       const highPartnerSig = effectiveSignals.find(
         (sig: any) =>
           ['S1', 'S2', 'S3', 'S4'].includes(sig.intent || sig.type) &&
           sig.seat === currentHigh.player &&
           (sig.targetSeat === mySeat || Boolean(sig.targetSuit && myPriorSuits.has(sig.targetSuit))),
       );
-      if (highPartnerSig && currentHigh.num === 13) {
-        if (!isMyColor && pb < 16) continue;
-        if (isMyColor && minLegalNum > currentHigh.num) {
+      if (highPartnerSig && currentHigh.num <= 14) {
+        if (!isMyColor && pb < Math.max(16, currentHigh.num + 2)) continue;
+        if (isMyColor) {
           const mySuitLen = s === 'NT' ? 0 : hand.filter(c => c.suit === s).length;
-          if (pb < 15 && mySuitLen < 5) continue;
+          if (currentHigh.num === 14) {
+            if (pb < 15 || minLegalNum < 15) continue;
+          } else if (minLegalNum > currentHigh.num && pb < 15 && mySuitLen < 5) {
+            continue;
+          }
         }
       }
 
@@ -6269,16 +6375,15 @@ export function decideNextBid(
     const gap = bestOvercall.properBid - currentHigh.num;
     if (!bestOvercall.partnerBoosted && ((gap <= 1 && bestOvercall.properBid < 15 && bestOvercall.num <= 14) || round >= 8)) {
       try {
-        const evResult = evaluateBidOptionsPrecise(hand, currentHigh, params, roundBids, mySeat, openKitty, playedCards, voids, effectiveSignals);
-        if (evResult.bestOption && (evResult.bestOption.ev <= evResult.passEV + 0.02 || (bestOvercall.num <= 14 && (evResult.bestOption.baseEv ?? evResult.bestOption.ev) <= evResult.passEV - 0.06))) {
+        const evResult = evaluateBidOptionsPrecise(hand, currentHigh, params, roundBids, mySeat, openKitty, playedCards, voids, effectiveSignals, v2CtxBase);
+        const leadProtectEdge = tournamentLeadProtect ? 0.14 : (needLatePeakCatchup ? -0.05 : 0.02);
+        if (evResult.bestOption && (evResult.bestOption.ev <= evResult.passEV + leadProtectEdge || (bestOvercall.num <= 14 && (evResult.bestOption.baseEv ?? evResult.bestOption.ev) <= evResult.passEV - 0.04))) {
           return { type: 'PASS', num: 0, suit: '', intent: 'PASS', properBid: bestOvercall.properBid, reason: `情報統合EV判定でパス有利` };
         }
       } catch {}
     }
 
-    // Grandmaster Rollout Verification & EV-Optimal Power Jump across top-2 distinct suit candidates:
-    // 1. Compare top-2 suits (e.g. Color vs NT) so stronger second suit can overtake before committing.
-    // 2. On powerhouse hands (properBid >= 15 or rateSafeCeiling >= 15), step/jump cleanly to Keiteki EV-maximizing targets (15-20); veto unsafe high overbids.
+    // Grandmaster Rollout Verification & v2-Rating EV-Optimal Power Jump across top-2 distinct suit candidates:
     let jumpedToPowerBid = false;
     if (
       hand.length === 10 &&
@@ -6288,20 +6393,20 @@ export function decideNextBid(
     ) {
       try {
         const bidBudgetBase = params?.bidTimeBudgetMs ?? 900;
-        const overPrimaryMs = Math.max(36, Math.min(160, Math.round(bidBudgetBase * 0.11)));
-        const overAltMs = Math.max(28, Math.min(120, Math.round(bidBudgetBase * 0.08)));
+        const overPrimaryMs = Math.max(40, Math.min(165, Math.round(bidBudgetBase * 0.115)));
+        const overAltMs = Math.max(30, Math.min(125, Math.round(bidBudgetBase * 0.085)));
         const probeTarget = Math.max(bestOvercall.num, Math.min(20, bestOvercall.properBid));
-        let verified = verifyBidWithGrandmasterRollout(hand, openKitty, bestOvercall.suit, overPrimaryMs, probeTarget);
+        let verified = verifyBidWithGrandmasterRollout(hand, openKitty, bestOvercall.suit, overPrimaryMs, probeTarget, v2CtxBase);
         const secondSuitCand = overcallCandidates.find(c => c.suit !== bestOvercall!.suit && c.num <= bestOvercall!.num + 1);
         if (secondSuitCand) {
           const altTarget = Math.max(secondSuitCand.num, Math.min(20, secondSuitCand.properBid));
-          const altVerified = verifyBidWithGrandmasterRollout(hand, openKitty, secondSuitCand.suit, overAltMs, altTarget);
+          const altVerified = verifyBidWithGrandmasterRollout(hand, openKitty, secondSuitCand.suit, overAltMs, altTarget, v2CtxBase);
           const curP = verified.pMake[bestOvercall.num] ?? 0;
           const altP = altVerified.pMake[secondSuitCand.num] ?? 0;
           if (
             altVerified.samples >= 8 &&
             (altVerified.rateSafeCeiling >= verified.rateSafeCeiling + 1 ||
-              (secondSuitCand.num <= bestOvercall.num && altP >= curP + 0.08 && altVerified.bestRateEv > verified.bestRateEv + 1.5))
+              (secondSuitCand.num <= bestOvercall.num && altP >= curP + 0.08 && altVerified.bestRateEv > verified.bestRateEv + 0.8))
           ) {
             bestOvercall = secondSuitCand;
             verified = altVerified;
@@ -6309,38 +6414,52 @@ export function decideNextBid(
         }
         if (verified.samples >= 8) {
           const partnerAllowance = bestOvercall.partnerBoosted ? 0.08 : 0;
+          const isTargetMyColor = myPriorSuits.has(bestOvercall.suit) || Array.from(myPriorSuits).some(ps => ps !== 'NT' && bestOvercall!.suit !== 'NT' && isSameColorSuit(ps, bestOvercall!.suit));
+          let contestedJackDiscount = 0;
+          if (bestOvercall.suit !== 'NT' && !isTargetMyColor) {
+            const scTarget = sameColorSuitOf(bestOvercall.suit);
+            const rivalSameColorCount = new Set(
+              roundBids
+                .filter((b: any) => b.seat !== mySeat && (b.num || 0) >= 13 && (b.suit === bestOvercall!.suit || b.suit === scTarget))
+                .map((b: any) => b.seat),
+            ).size;
+            const ownColorJacks = (hand.some(c => c.id === `${bestOvercall!.suit}J`) ? 1 : 0) + (hand.some(c => c.id === `${scTarget}J`) ? 1 : 0);
+            if (rivalSameColorCount >= 1 && ownColorJacks === 0) {
+              contestedJackDiscount = rivalSameColorCount >= 2 ? 0.08 : 0.05;
+            }
+          }
 
-          // Step A: EV-optimal step/jump for strong 15-20 hands (blended Keiteki match EV + declaration rate EV, strictly gated by empirical win rate!)
-          if ((bestOvercall.properBid >= 15 || verified.rateSafeCeiling >= 15 || (bestOvercall.partnerBoosted && bestOvercall.properBid >= 14)) && bestOvercall.num < 20) {
+          // Step A: v2 Rating EV-optimal step/jump for strong 15-20 hands
+          const chosenRoles = getRoleCards(effHandWithOpen, bestOvercall.suit).count;
+          const eligibleForJump = bestOvercall.properBid >= 15 || role?.role === 'NAP' || chosenRoles >= 2;
+          if (eligibleForJump && (bestOvercall.properBid >= 15 || verified.rateSafeCeiling >= 15 || (bestOvercall.partnerBoosted && bestOvercall.properBid >= 14)) && bestOvercall.num < 20) {
             const baseAllow = bestOvercall.num === 20 ? (verified.pMake[20] >= 0.55 ? Math.min(0.05, partnerAllowance) : 0) : partnerAllowance;
-            const baseP = Math.min(0.98, (verified.pMake[bestOvercall.num] ?? 0) + baseAllow);
-            const baseEv = 2 * (2 * baseP - 1) * (bestOvercall.num - 12) + 0.40 * computeDeclarationBidExpectedRate(bestOvercall.num, baseP);
+            const baseP = Math.min(0.98, Math.max(0, (verified.pMake[bestOvercall.num] ?? 0) - contestedJackDiscount) + baseAllow);
+            const baseEv = computeV2BidRatingEV(bestOvercall.num, baseP, { ...v2CtxBase, suit: bestOvercall.suit }).ev;
             const contestedOrSynergy = bestOvercall.partnerBoosted || currentHigh.num >= 15;
             const partnerMeanCredit = bestOvercall.partnerBoosted ? 0.75 : 0;
             let bestJumpNum = bestOvercall.num;
             let bestJumpEv = baseEv;
             const maxScan = Math.min(20, Math.max(bestOvercall.properBid, verified.rateSafeCeiling));
             for (let n = Math.max(15, bestOvercall.num + 1); n <= maxScan; n++) {
-              const rawPN = verified.pMake[n] ?? 0;
+              const rawPN = Math.max(0, (verified.pMake[n] ?? 0) - contestedJackDiscount);
               const kf = verified.kittyFacesByBid?.[n] ?? 0;
               const allowN = n === 20 ? (rawPN >= 0.55 ? Math.min(0.05, partnerAllowance) : 0) : partnerAllowance;
               const pN = Math.min(0.98, rawPN + allowN);
               const multiTrickJump = n >= bestOvercall.num + 2 && bestOvercall.num <= 14;
               if (multiTrickJump && n <= 17) {
-                // Only jump +2..+4 tricks over a 13-14 contract straight to 15-17 on genuinely strong powerhouse hands
-                const meanReq = n === 17 ? 16.2 : n === 16 ? 15.4 : 14.7;
-                const jumpPFloor = n === 17 ? 0.56 : n === 16 ? 0.53 : 0.49;
+                const meanReq = n === 17 ? 16.3 : n === 16 ? 15.5 : 14.8;
+                const jumpPFloor = n === 17 ? 0.57 : n === 16 ? 0.54 : 0.51;
                 if (verified.meanNapPts + partnerMeanCredit < meanReq || pN < jumpPFloor || (verified.rateSafeCeiling < n && !bestOvercall.partnerBoosted)) continue;
               }
-              // Keiteki 18/19/20 Sweep Principle + 15-17 win-rate floors on overcalls:
               const strictPowerFloor = contestedOrSynergy
-                ? (n >= 20 ? 0.68 : n === 19 ? (kf === 1 ? 0.58 : 0.72) : n === 18 ? (kf >= 1 ? 0.54 : 0.60) : n === 17 ? 0.55 : n === 16 ? 0.52 : 0.47)
-                : (n >= 20 ? 0.68 : n === 19 ? (kf === 1 ? 0.60 : 0.74) : n === 18 ? (kf >= 1 ? 0.56 : 0.62) : n === 17 ? 0.57 : n === 16 ? 0.54 : 0.49);
+                ? (n >= 20 ? 0.68 : n === 19 ? (kf === 1 ? 0.58 : 0.72) : n === 18 ? (kf >= 1 ? 0.54 : 0.60) : n === 17 ? 0.56 : n === 16 ? 0.53 : 0.50)
+                : (n >= 20 ? 0.68 : n === 19 ? (kf === 1 ? 0.60 : 0.74) : n === 18 ? (kf >= 1 ? 0.56 : 0.62) : n === 17 ? 0.58 : n === 16 ? 0.55 : 0.51);
               if (pN < strictPowerFloor) continue;
-              const overMeanMargin = n === 17 ? 0.25 : n === 16 ? 0.40 : 0.50;
+              const overMeanMargin = n === 17 ? 0.25 : n === 16 ? 0.35 : 0.45;
               if (n <= 17 && verified.meanNapPts + partnerMeanCredit < n - overMeanMargin) continue;
-              const evN = 2 * (2 * pN - 1) * (n - 12) + 0.40 * computeDeclarationBidExpectedRate(n, pN);
-              const minEvEdge = n >= 18 ? 0.25 : 0.15;
+              const evN = computeV2BidRatingEV(n, pN, { ...v2CtxBase, suit: bestOvercall.suit }).ev;
+              const minEvEdge = n >= 18 ? 0.35 : 0.25;
               if (evN > bestJumpEv + minEvEdge) {
                 bestJumpEv = evN;
                 bestJumpNum = n;
@@ -6354,13 +6473,18 @@ export function decideNextBid(
 
           // Step B: Anti-lottery veto on marginal overbids (enforce real rollout floor for 14-20 overcalls)
           if (!jumpedToPowerBid && (bestOvercall.num >= 15 || (openKitty.length === 2 && bestOvercall.num >= 14))) {
-            const empP = verified.pMake[bestOvercall.num] ?? 0;
-            const floor = MIN_BID_WIN_RATE_FLOOR[bestOvercall.num] ?? 0.50;
+            const empP = Math.max(0, (verified.pMake[bestOvercall.num] ?? 0) - contestedJackDiscount);
+            const baseFloor = MIN_BID_WIN_RATE_FLOOR[bestOvercall.num] ?? 0.50;
+            const floor = tournamentLeadProtect ? Math.min(0.65, baseFloor + 0.05) : baseFloor;
             const effAllow = bestOvercall.num === 20 ? (empP >= 0.55 ? Math.min(0.05, partnerAllowance) : 0) : partnerAllowance;
             const requiredRatio =
-              (bestOvercall.num >= 18 && bestOvercall.num > bestOvercall.properBid) ? 0.96 :
-              bestOvercall.num >= 15 ? 0.92 : 0.88;
-            if (empP + effAllow < floor * requiredRatio && verified.rateSafeCeiling < bestOvercall.num) {
+              (bestOvercall.num >= 18 && bestOvercall.num > bestOvercall.properBid) ? 0.98 :
+              bestOvercall.num >= 15 ? 0.96 : 0.92;
+            const meanTooLow =
+              bestOvercall.num <= 17 &&
+              bestOvercall.num >= 15 &&
+              verified.meanNapPts + (bestOvercall.partnerBoosted ? 0.75 : 0) < bestOvercall.num - 0.85;
+            if ((empP + effAllow < floor * requiredRatio && verified.rateSafeCeiling < bestOvercall.num) || (contestedJackDiscount > 0 && empP + effAllow < floor) || meanTooLow) {
               return {
                 type: 'PASS',
                 num: 0,
@@ -6437,27 +6561,29 @@ export function decideNextBid(
     const sameColor = highSuit !== 'NT' ? sameColorSuitOf(highSuit) : 'NT';
     const sameColorCount = sameColor !== 'NT' ? hand.filter(c => c.suit === sameColor).length : 0;
 
-    // S2: Same-color higher suit at the SAME number (e.g. 13♣ -> 13♠, 15♦ -> 15♥, 16♣ -> 16♠) — zero extra trick risk!
-    // Guard: if caller's suit is already thick (>=4) while our higher same-color suit is thin (<=2, e.g. lone ♥J on thick ♦),
-    // do NOT step up into S2 with a 1-2 card suit (avoid getting trapped as Napoleon in a 1-2 trump suit!).
+    // S2: Same-color higher suit at the SAME number (e.g. 13♣ -> 13♠, 15♦ -> 15♥) — switches trump and may leave signer as Napoleon!
+    // Require genuine higher-suit playability (正J or 2 roles or >=3 trumps + Aces) so 1-role thin deputies don't hijack into unplayable trumps.
     if (sameColor !== 'NT' && SV[sameColor] > SV[highSuit] && !(highSuitCount >= 4 && sameColorCount <= 2) && sameColorCount >= 2) {
       const sameColorRoles = getRoleCards(hand, sameColor);
       const dScoreSame = computeDScore(hand, sameColor);
-      const hasSameColorAceOrTwo = hand.some(c => c.suit === sameColor && (c.rank === 'A' || c.rank === '2'));
       const s2Cap = (sameColorRoles.count >= 2 || dScoreSame >= 10)
         ? Math.min(17, Math.max(16, supportLimit))
         : Math.min(15, supportLimit);
       if (currentHigh.num <= s2Cap) {
         const strongColorSynergy =
           currentHigh.num >= 16
-            ? (sameColorRoles.count >= 2 && dScoreSame >= 11)
+            ? (sameColorRoles.count >= 2 && dScoreSame >= 11 && sameColorCount >= 3)
             : currentHigh.num === 15
-              ? (sameColorRoles.count >= 2 || (sameColorRoles.count >= 1 && dScoreSame >= 10 && (sameColorCount >= 2 || nonMightyAces >= 1)))
+              ? (sameColorRoles.count >= 2 && (sameColorCount >= 3 || (sameColorRoles.trumpJ && nonMightyAces >= 1)))
               : currentHigh.num === 14
-                ? ((sameColorRoles.count >= 1 && (nonMightyAces >= 1 || sameColorCount >= 2 || dScoreSame >= 8.5)) || (sameColorRoles.count >= 2))
+                ? ((sameColorRoles.count >= 2 && (sameColorCount >= 2 || nonMightyAces >= 1)) ||
+                   (sameColorRoles.trumpJ && (nonMightyAces >= 1 || sameColorRoles.mighty) && sameColorCount >= 3))
                 : (
-                  (sameColorRoles.count >= 1 && (sameColorRoles.trumpJ || sameColorRoles.sameColorJ || nonMightyAces >= 1 || sameColorCount >= 2 || highSuitCount <= 1)) ||
-                  (dScoreSame >= 8.0 && (sameColorCount >= 3 || hasSameColorAceOrTwo))
+                  (sameColorRoles.count >= 2 && sameColorCount >= 2) ||
+                  (sameColorRoles.trumpJ && (nonMightyAces >= 1 || sameColorRoles.mighty || sameColorCount >= 3)) ||
+                  (sameColorRoles.sameColorJ && (nonMightyAces >= 1 || sameColorRoles.mighty) && sameColorCount >= 3) ||
+                  (sameColorRoles.mighty && nonMightyAces >= 1 && sameColorCount >= 2) ||
+                  (dScoreSame >= 9.0 && sameColorCount >= 3 && (sameColorRoles.count >= 1 || nonMightyAces >= 1))
                 );
         if (strongColorSynergy) {
           return {
@@ -6471,11 +6597,22 @@ export function decideNextBid(
       }
     }
 
-    // S4: Balanced NT control support at the SAME number (requires ♠A + >=1 side Ace, never bare ♠A alone)
+    // S4: Balanced NT control support at the SAME number (never steal 15+ trump bids without >=2 side Aces & 3 NT stoppers!)
     if (highSuit !== 'NT' && hand.some(c => c.id === '♠A')) {
-      const s4Cap = ntControls >= 3 ? Math.min(17, Math.max(16, supportLimit)) : Math.min(15, supportLimit);
-      const reqNtControls = currentHigh.num >= 16 ? 3 : 2;
-      if (ntControls >= reqNtControls && currentHigh.num <= s4Cap) {
+      const s4Cap = ntControls >= 3 ? Math.min(17, Math.max(16, supportLimit)) : Math.min(14, supportLimit);
+      const ntVoidCount = SUITS.filter(su => !hand.some(c => c.suit === su)).length;
+      const ntStoppers = SUITS.filter(su => {
+        const sc = hand.filter(c => c.suit === su);
+        return sc.some(c => c.rank === 'A') || (sc.some(c => c.rank === 'K') && sc.length >= 2);
+      }).length;
+      const reqNtControls = currentHigh.num >= 14 ? 3 : 2;
+      const s4Playable =
+        currentHigh.num >= 15
+          ? (ntControls >= 3 && nonMightyAces >= 2 && ntStoppers >= 3 && ntVoidCount === 0)
+          : currentHigh.num === 14
+            ? (ntControls >= 3 && ntVoidCount === 0)
+            : (ntControls >= reqNtControls && (ntControls >= 3 || ntVoidCount <= 1));
+      if (s4Playable && currentHigh.num <= s4Cap) {
         if (currentHigh.num === 13 && floorBid === 13 && myPriorBids.length === 0 && heldJackSuits.length >= 1) {
           const validJ = heldJackSuits.find(j =>
             classifyAuctionBid({ minBid: floorBid, high: currentHigh }, mySeat, 13, j, null) === 'signal',
@@ -6500,27 +6637,26 @@ export function decideNextBid(
       }
     }
 
-    // S1: Same suit +1 support (e.g. 13♠ -> 14♠, 15♠ -> 16♠ with genuine 2-role deputy support)
+    // S1: Same suit +1 support (e.g. 13♠ -> 14♠, 15♠ -> 16♠ with genuine 2-role deputy support & playable shape)
     if (highSuit !== 'NT' && currentHigh.num < 20) {
       const dScoreHigh = computeDScore(hand, highSuit);
-      const strongDeputy16 = highRoles.count >= 2 || dScoreHigh >= 11;
+      const strongDeputy16 = highRoles.count >= 2 || dScoreHigh >= 11.5;
       const highCardCount = hand.filter(c => ['A', 'K', 'Q', 'J'].includes(c.rank)).length;
       const hasS1HighControl =
         highRoles.mighty ||
         highRoles.trumpJ ||
-        nonMightyAces >= 1 ||
-        (highRoles.sameColorJ && highSuitCount >= 2 && highCardCount >= 3);
-      const s1Cap = strongDeputy16 ? Math.min(16, Math.max(16, supportLimit)) : Math.min(15, supportLimit);
+        nonMightyAces >= 1;
+      const s1Cap = strongDeputy16 ? Math.min(16, Math.max(16, supportLimit)) : Math.min(14, supportLimit);
       if (currentHigh.num + 1 <= s1Cap) {
         const hasStrongS1 =
           currentHigh.num >= 15
-            ? strongDeputy16
+            ? (strongDeputy16 && (highRoles.mighty || nonMightyAces >= 1 || highSuitCount >= 3))
             : currentHigh.num === 14
-              ? (strongDeputy16 || (canSendS1(hand, highSuit, params) && (highRoles.mighty || nonMightyAces >= 1) && highSuitCount >= 2))
+              ? (strongDeputy16 && (highRoles.mighty || nonMightyAces >= 1 || highSuitCount >= 2))
               : (
-                (canSendS1(hand, highSuit, params) && hasS1HighControl) ||
-                highRoles.count >= 2 ||
-                (highRoles.count >= 1 && highSuitCount >= 3 && nonMightyAces >= 1)
+                (highRoles.count >= 2 && (highRoles.mighty || nonMightyAces >= 1 || highSuitCount >= 2)) ||
+                (canSendS1(hand, highSuit, params) && hasS1HighControl && highSuitCount >= 2 && highCardCount >= 4) ||
+                (highRoles.count >= 1 && highSuitCount >= 3 && nonMightyAces >= 1 && highCardCount >= 4)
               );
         if (hasStrongS1) {
           return {
@@ -6534,19 +6670,24 @@ export function decideNextBid(
       }
     }
 
-    // S3: Same-color lower suit +1 support (e.g. 13♠ -> 14♣, 15♠ -> 16♣ with 裏J+Ace or Mighty+sameColor support)
+    // S3: Same-color lower suit +1 support (only when playable if opener passes and leaves us in sameColor!)
     if (sameColor !== 'NT' && SV[sameColor] < SV[highSuit]) {
-      const strongS3For16 = highRoles.sameColorJ && (highRoles.mighty || nonMightyAces >= 2);
-      const s3Cap = strongS3For16 ? Math.min(16, Math.max(16, supportLimit)) : Math.min(15, supportLimit);
+      const highCardCount = hand.filter(c => ['A', 'K', 'Q', 'J'].includes(c.rank)).length;
+      const strongS3For16 = highRoles.sameColorJ && (highRoles.mighty || nonMightyAces >= 2) && sameColorCount >= 2;
+      const s3Cap = strongS3For16 ? Math.min(16, Math.max(16, supportLimit)) : Math.min(14, supportLimit);
       if (currentHigh.num + 1 <= s3Cap) {
         const hasStrongS3 =
           currentHigh.num >= 15
             ? strongS3For16
             : currentHigh.num === 14
-              ? (highRoles.sameColorJ && (highRoles.mighty || nonMightyAces >= 1) && (sameColorCount >= 2 || highSuitCount >= 2))
+              ? (highRoles.sameColorJ && (highRoles.mighty || nonMightyAces >= 1) && sameColorCount >= 2 && highCardCount >= 4)
               : (
-                canSendS3(hand, params, highSuit) ||
-                (highRoles.sameColorJ && (nonMightyAces >= 1 || highRoles.mighty))
+                sameColorCount >= 2 &&
+                highCardCount >= 4 &&
+                (
+                  canSendS3(hand, params, highSuit) ||
+                  (highRoles.sameColorJ && (nonMightyAces >= 1 || highRoles.mighty))
+                )
               );
         if (hasStrongS3) {
           return {
@@ -6662,6 +6803,61 @@ export function chooseDeputyCall(
     for (const r of RANKS) { const id = `${s}${r}`; if (!isIn(id) && !inKitty(id)) return { suit: s, rank: r, id }; }
   }
   return { suit: '♠', rank: '2', id: '♠2' };
+}
+
+export function chooseNapoleonCall(
+  hand: Card[],
+  kitty: Card[],
+  trump: BidSuit,
+  bidNum: number,
+  params: StrategyParams = defaultStrategy(),
+  receivedSignals: BidSignalInfo[] = [],
+  context?: {
+    seat?: number;
+    bidHistory?: any[];
+    rolloutBudgetMs?: number;
+    forceSolo?: boolean;
+    round?: number;
+    mult?: number;
+    matchScores?: number[] | null;
+    matchRatingRounds?: any[];
+  },
+): Card {
+  if (context?.forceSolo) {
+    return chooseSoloCall(hand, trump) || hand[hand.length - 1];
+  }
+  if (
+    bidNum >= 15 &&
+    hand.length === 10 &&
+    hand.some(c => c.id === '♠A') &&
+    !(params as any)?.disableCallRollout
+  ) {
+    try {
+      const soloCheck = evaluateIntentionalSoloWithRollout(
+        hand,
+        kitty || [],
+        trump,
+        bidNum,
+        Math.min(110, Math.max(55, Math.round((context?.rolloutBudgetMs ?? 200) * 0.35))),
+        {
+          suit: trump,
+          round: context?.round ?? 1,
+          mult: context?.mult ?? 1,
+          mySeat: context?.seat ?? 0,
+          matchScores: context?.matchScores ?? null,
+          matchRatingRounds: context?.matchRatingRounds ?? [],
+        },
+      );
+      if (soloCheck.recommendSolo) {
+        return chooseSoloCall(hand, trump) || hand[hand.length - 1];
+      }
+    } catch {}
+  }
+  return chooseDeputyCall(hand, kitty, trump, 3, bidNum, params, null, receivedSignals, {
+    seat: context?.seat,
+    bidHistory: context?.bidHistory,
+    rolloutBudgetMs: context?.rolloutBudgetMs,
+  });
 }
 
 export function canSendSignal(hand: Card[], currentHigh: any, _seat: number, bidSignals: any, params: StrategyParams, _matchScores?: number[] | null, role: any = null) {
