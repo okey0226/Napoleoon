@@ -245,7 +245,7 @@
     },
     "StampWallet": {
       "title": "StampWallet",
-      "description": "Owner-only wallet tracking earned points, purchased stamps, 4-slot stamp loadout, gacha unlocks, and equipped cosmetic effects.",
+      "description": "Owner-only wallet tracking earned points, 4-slot stamp loadout, gacha unlocks, and equipped cosmetic effects.",
       "type": "object",
       "properties": {
         "uid": {
@@ -261,7 +261,7 @@
         },
         "ownedStampIds": {
           "type": "array",
-          "description": "List of unlocked base stamp IDs including the 4 free greeting stamps."
+          "description": "List of starter free greeting stamp IDs (and any legacy base stamp unlocks)."
         },
         "stampLoadoutIds": {
           "type": "array",
@@ -269,7 +269,7 @@
         },
         "ownedItemIds": {
           "type": "array",
-          "description": "List of unique gacha item IDs unlocked (max 310)."
+          "description": "List of unique gacha item IDs unlocked (max 331, including 21 gacha-only base stamps)."
         },
         "equippedCardSurfaceId": {
           "type": ["string", "null"],
@@ -305,7 +305,7 @@
         },
         "totalGachaPulls": {
           "type": "integer",
-          "description": "Total number of gacha pulls performed (max 310)."
+          "description": "Total number of gacha pulls performed (max 331)."
         },
         "createdAt": {
           "type": "string",

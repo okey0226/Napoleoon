@@ -5,14 +5,14 @@ export const RANKED_SECOND_POINTS = 50;
 export const COM_WIN_POINTS = 50;
 export const FRIEND_WIN_POINTS = 50;
 
-export const STAMP_PRICE_POINTS = 300;
 export const GACHA_PULL_COST = 100;
 export const STAMP_LOADOUT_MAX = 4;
-export const GACHA_TOTAL_ITEMS = 310;
+export const GACHA_TOTAL_ITEMS = 331;
 
 export type GachaRarity = 'normal' | 'rare' | 'jackpot';
 
 export type GachaCategory =
+  | 'stamp'
   | 'stamp_variant'
   | 'card_surface'
   | 'card_back'
@@ -42,6 +42,7 @@ export const GACHA_RARITY_BASE_WEIGHTS: Record<GachaRarity, number> = {
 };
 
 export const GACHA_CATEGORY_LABELS: Record<GachaCategory, string> = {
+  stamp: 'イラストスタンプ',
   stamp_variant: 'イラストスタンプ差分',
   card_surface: 'トランプ絵柄（表面）',
   card_back: 'カード裏面',
@@ -69,27 +70,31 @@ export interface GachaCatalogItem {
 
 export interface ShopStampEntry {
   stamp: BankaraStamp;
-  price: number; // 0 for starter free, 300 otherwise
   isStarterFree: boolean;
+  gachaOnly: boolean;
 }
 
 const FREE_STAMP_SET = new Set<string>(FREE_STAMP_IDS);
 
-export const SHOP_STAMPS: readonly ShopStampEntry[] = BANKARA_STAMPS.map(stamp => ({
-  stamp,
-  price: FREE_STAMP_SET.has(stamp.id) ? 0 : STAMP_PRICE_POINTS,
-  isStarterFree: FREE_STAMP_SET.has(stamp.id),
-}));
+export const SHOP_STAMPS: readonly ShopStampEntry[] = BANKARA_STAMPS.map(stamp => {
+  const isStarterFree = FREE_STAMP_SET.has(stamp.id);
+  return {
+    stamp,
+    isStarterFree,
+    gachaOnly: !isStarterFree,
+  };
+});
 
-export const PURCHASABLE_STAMP_IDS: readonly string[] = SHOP_STAMPS.filter(s => !s.isStarterFree).map(s => s.stamp.id);
+export const GACHA_ONLY_STAMP_IDS: readonly string[] = SHOP_STAMPS.filter(s => s.gachaOnly).map(s => s.stamp.id);
 
 export function getShopStampEntry(stampId: string): ShopStampEntry | null {
   return SHOP_STAMPS.find(entry => entry.stamp.id === stampId) ?? null;
 }
 
 // ---------------------------------------------------------------------------
-// 310-item deterministic Gacha Catalog
+// 331-item deterministic Gacha Catalog (ALL non-starter items are gacha-only)
 // Exact distribution:
+//   stamp         :  21 (13 normal /  6 rare /  2 jackpot)
 //   stamp_variant : 125 (75 normal / 38 rare / 12 jackpot)
 //   card_surface  :  40 (24 normal / 12 rare /  4 jackpot)
 //   card_back     :  40 (24 normal / 12 rare /  4 jackpot)
@@ -97,8 +102,26 @@ export function getShopStampEntry(stampId: string): ShopStampEntry | null {
 //   bid_cutin     :  30 (18 normal /  9 rare /  3 jackpot)
 //   deputy_reveal :  25 (15 normal /  7 rare /  3 jackpot)
 //   role_card     :  20 (12 normal /  6 rare /  2 jackpot)
-//   TOTAL         : 310 (186 normal / 93 rare / 31 jackpot)
+//   TOTAL         : 331 (199 normal / 99 rare / 33 jackpot)
 // ---------------------------------------------------------------------------
+
+function buildBaseStamps(): GachaCatalogItem[] {
+  const nonStarter = BANKARA_STAMPS.filter(s => !FREE_STAMP_SET.has(s.id));
+  // 21 stamps -> 13 normal (0..12), 6 rare (13..18), 2 jackpot (19..20)
+  return nonStarter.map((stamp, idx) => {
+    const rarity: GachaRarity = idx < 13 ? 'normal' : idx < 19 ? 'rare' : 'jackpot';
+    return {
+      id: stamp.id,
+      category: 'stamp',
+      rarity,
+      name: `スタンプ「${stamp.text}」`,
+      description: '対局で使えるイラストスタンプ本体（ガチャ限定排出）',
+      accentHex: stamp.accentHex,
+      secondaryHex: '#f6efe4',
+      baseStampId: stamp.id,
+    };
+  });
+}
 
 const STAMP_VARIANT_PROFILES: readonly {
   v: 1 | 2 | 3 | 4 | 5;
@@ -216,7 +239,7 @@ void SURFACE_TIER_NAMES;
 
 function buildSequentialItems(
   prefix: string,
-  category: Exclude<GachaCategory, 'stamp_variant'>,
+  category: Exclude<GachaCategory, 'stamp' | 'stamp_variant'>,
   rarityPlan: { normal: number; rare: number; jackpot: number },
   presets: readonly MotifPreset[],
   variants: readonly { label: string; descSuffix: string; motionKind: string }[],
@@ -341,6 +364,7 @@ const ROLE_CARD_VARIANTS = [
 ] as const;
 
 export const GACHA_CATALOG: readonly GachaCatalogItem[] = [
+  ...buildBaseStamps(), // 21
   ...buildStampVariants(), // 125
   ...buildSequentialItems('cs', 'card_surface', { normal: 24, rare: 12, jackpot: 4 }, SURFACE_PALETTES, SURFACE_VARIANTS), // 40
   ...buildSequentialItems('cb', 'card_back', { normal: 24, rare: 12, jackpot: 4 }, BACK_PRESETS, BACK_VARIANTS), // 40

@@ -24,7 +24,6 @@ import {
   GACHA_RARITY_LABELS,
   SHOP_STAMPS,
   STAMP_LOADOUT_MAX,
-  STAMP_PRICE_POINTS,
   findGachaItemById,
   getGachaItemsByCategory,
   type CosmeticSlot,
@@ -35,6 +34,7 @@ import {
 import { computeGachaProbabilities } from '../utils/gacha.ts';
 import {
   createInitialStampWallet,
+  getEffectiveOwnedGachaIds,
   isStampIdOwnedByWallet,
   type StampWallet,
 } from '../utils/stampWallet.ts';
@@ -52,10 +52,10 @@ interface ShopGachaPanelProps {
   guestLoadoutIds: string[];
   loadoutLocked: boolean;
   busy: boolean;
-  onPurchaseStamp: (stampId: string) => Promise<void>;
   onUpdateLoadout: (nextIds: string[]) => Promise<void>;
   onPullGacha: () => Promise<GachaCatalogItem | null>;
   onEquipCosmetic: (slot: CosmeticSlot, itemId: string | null) => Promise<void>;
+  onOpenGacha?: () => void;
   onRequestSignIn?: () => void;
 }
 
@@ -81,10 +81,10 @@ export function ShopGachaPanel({
   guestLoadoutIds,
   loadoutLocked,
   busy,
-  onPurchaseStamp,
   onUpdateLoadout,
   onPullGacha,
   onEquipCosmetic,
+  onOpenGacha,
   onRequestSignIn,
 }: ShopGachaPanelProps) {
   const effectiveWallet = useMemo(
@@ -97,7 +97,6 @@ export function ShopGachaPanel({
   );
 
   const [stampFilter, setStampFilter] = useState<'all' | 'free' | 'owned' | 'unowned' | 'variants'>('all');
-  const [confirmBuyStampId, setConfirmBuyStampId] = useState<string | null>(null);
   const [confirmGachaOpen, setConfirmGachaOpen] = useState(false);
   const [gachaResult, setGachaResult] = useState<GachaCatalogItem | null>(null);
   const [wardrobeSlot, setWardrobeSlot] = useState<CosmeticSlot>('card_surface');
@@ -106,9 +105,14 @@ export function ShopGachaPanel({
   const [previewVictory, setPreviewVictory] = useState<VictoryMotionPayload | null>(null);
   const [previewCutin, setPreviewCutin] = useState<TableEffectCutInPayload | null>(null);
 
+  const effectiveOwnedGachaIds = useMemo(
+    () => getEffectiveOwnedGachaIds(effectiveWallet),
+    [effectiveWallet],
+  );
+
   const probabilities = useMemo(
-    () => computeGachaProbabilities(effectiveWallet.ownedItemIds),
-    [effectiveWallet.ownedItemIds],
+    () => computeGachaProbabilities(effectiveOwnedGachaIds),
+    [effectiveOwnedGachaIds],
   );
 
   const loadoutIds = isSignedIn ? effectiveWallet.stampLoadoutIds : guestLoadoutIds;
@@ -159,20 +163,6 @@ export function ShopGachaPanel({
     setActionNotice('装備枠に追加しました。');
   };
 
-  const handleConfirmPurchase = async () => {
-    if (!confirmBuyStampId || busy) return;
-    setActionError(null);
-    setActionNotice(null);
-    try {
-      await onPurchaseStamp(confirmBuyStampId);
-      const st = findBankaraStamp(confirmBuyStampId);
-      setActionNotice(`「${st?.text || confirmBuyStampId}」を購入しました！`);
-      setConfirmBuyStampId(null);
-    } catch {
-      setActionError('購入に失敗しました。ポイント残高または通信状態をご確認ください。');
-    }
-  };
-
   const handleConfirmGacha = async () => {
     if (busy) return;
     setConfirmGachaOpen(false);
@@ -190,8 +180,8 @@ export function ShopGachaPanel({
 
   const handleQuickEquipDrawn = async (item: GachaCatalogItem) => {
     setActionError(null);
-    if (item.category === 'stamp_variant') {
-      await handleAddToLoadout(item.id);
+    if (item.category === 'stamp' || item.category === 'stamp_variant') {
+      await handleAddToLoadout(item.category === 'stamp' ? (item.baseStampId ?? item.id) : item.id);
       setGachaResult(null);
       return;
     }
@@ -257,15 +247,13 @@ export function ShopGachaPanel({
     }
   };
 
-  const confirmStamp = confirmBuyStampId ? findBankaraStamp(confirmBuyStampId) : null;
-
   return (
     <div className="space-y-5">
       {!isSignedIn && (
         <div className="p-4 rounded-xl border border-[#e1bc70]/45 bg-[#12261f] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="text-xs text-[#dce7e1] leading-relaxed">
             <strong className="text-[#f4d78e] block mb-0.5">ゲスト利用中のご注意</strong>
-            ポイントの獲得・保存、スタンプ購入（300pt）、ガチャ（100pt）はGoogleログイン後に保存されます。ゲスト時は初期挨拶4種をこのセッション内でのみ入れ替えできます。
+            ポイントの獲得・保存、ポイントガチャ（100pt）はGoogleログイン後に利用・保存されます。初期挨拶4種以外のスタンプや着せ替えはすべてガチャ限定排出（個別購入不可）です。ゲスト時は初期挨拶4種をこのセッション内でのみ入れ替えできます。
           </div>
           {onRequestSignIn && (
             <button
@@ -399,16 +387,21 @@ export function ShopGachaPanel({
           {/* Stamp catalog */}
           <section className="game-panel-surface p-5 rounded-2xl border border-white/12 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-sm font-bold text-white">
-                スタンプショップ（全25種 + ガチャ差分）
-              </h3>
+              <div>
+                <h3 className="text-sm font-bold text-white">
+                  スタンプ一覧（全25種 + ガチャ差分）
+                </h3>
+                <p className="text-[11px] text-[#9eb2a7] mt-0.5">
+                  初期挨拶4種以外のスタンプ・差分はすべてポイントガチャ（100pt）限定排出です（個別購入不可）。
+                </p>
+              </div>
               <div className="flex flex-wrap gap-1.5 text-[11px]">
                 {(
                   [
                     ['all', `すべて(${BANKARA_STAMPS.length})`],
                     ['free', '初期無料(4)'],
                     ['owned', '所持中'],
-                    ['unowned', '未購入'],
+                    ['unowned', '未所持'],
                     ['variants', `差分(${ownedVariantIds.length})`],
                   ] as const
                 ).map(([key, label]) => (
@@ -477,10 +470,10 @@ export function ShopGachaPanel({
                   if (stampFilter === 'unowned') return !owned;
                   return true;
                 }).map(entry => {
-                  const { stamp, price, isStarterFree } = entry;
+                  const { stamp, isStarterFree } = entry;
+                  const gachaMeta = !isStarterFree ? findGachaItemById(stamp.id) : null;
                   const owned = isStampIdOwnedByWallet(effectiveWallet, stamp.id);
                   const equipped = loadoutIds.includes(stamp.id);
-                  const canAfford = isSignedIn && effectiveWallet.points >= price;
                   return (
                     <div
                       key={stamp.id}
@@ -497,11 +490,18 @@ export function ShopGachaPanel({
                             {isStarterFree ? (
                               <span className="px-1.5 py-0.5 rounded bg-[#143d2f] text-[#83e3b4] font-bold">初期無料</span>
                             ) : owned ? (
-                              <span className="px-1.5 py-0.5 rounded bg-[#143d2f] text-[#83e3b4] font-bold">購入済み</span>
+                              <span className="px-1.5 py-0.5 rounded bg-[#143d2f] text-[#83e3b4] font-bold">ガチャ獲得済み</span>
                             ) : (
-                              <span className="px-1.5 py-0.5 rounded bg-[#2d2310] text-[#f4d78e] font-mono-num font-bold">
-                                {price} pt
-                              </span>
+                              <>
+                                {gachaMeta && (
+                                  <span className={`px-1.5 py-0.5 rounded border font-bold ${RARITY_BADGE_STYLES[gachaMeta.rarity]}`}>
+                                    {GACHA_RARITY_LABELS[gachaMeta.rarity]}
+                                  </span>
+                                )}
+                                <span className="px-1.5 py-0.5 rounded bg-[#2a2112] text-[#f4d78e] font-bold">
+                                  ガチャ限定
+                                </span>
+                              </>
                             )}
                             {stamp.isTaunt && (
                               <span className="text-[#ffaf99]">煽り系</span>
@@ -535,16 +535,24 @@ export function ShopGachaPanel({
                               </>
                             )}
                           </button>
-                        ) : (
+                        ) : onOpenGacha ? (
                           <button
                             type="button"
-                            disabled={!isSignedIn || !canAfford || busy}
-                            data-testid={`buy-stamp-${stamp.id}`}
-                            onClick={() => setConfirmBuyStampId(stamp.id)}
-                            className="btn-gold-cta min-h-[38px] px-3.5 py-1.5 rounded-lg text-xs font-extrabold text-[#0c2019] disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                            data-testid={`gacha-only-stamp-${stamp.id}`}
+                            onClick={onOpenGacha}
+                            className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#e1bc70]/40 bg-[#15241e] hover:bg-[#1e352b] text-[11px] font-bold text-[#f4d78e] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
                           >
-                            {!isSignedIn ? '要ログイン' : `${STAMP_PRICE_POINTS}pt購入`}
+                            <Sparkles className="w-3 h-3" />
+                            ガチャへ
                           </button>
+                        ) : (
+                          <span
+                            data-testid={`gacha-only-stamp-${stamp.id}`}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-white/12 bg-white/5 text-[11px] font-bold text-[#9eb2a7] whitespace-nowrap"
+                          >
+                            <Lock className="w-3 h-3" />
+                            ガチャのみ
+                          </span>
                         )}
                       </div>
                     </div>
@@ -599,7 +607,7 @@ export function ShopGachaPanel({
                 className="btn-gold-cta min-h-[48px] px-7 py-2.5 rounded-xl text-sm font-extrabold text-[#0c2019] disabled:opacity-45 cursor-pointer whitespace-nowrap"
               >
                 {probabilities.isComplete
-                  ? '全310種コンプリート済み！'
+                  ? `全${probabilities.totalCount}種コンプリート済み！`
                   : !isSignedIn
                     ? 'ログインしてガチャを引く'
                     : `1回引く（${GACHA_PULL_COST}pt）`}
@@ -811,51 +819,6 @@ export function ShopGachaPanel({
         </div>
       )}
 
-      {/* Purchase Confirmation Modal */}
-      {confirmStamp && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
-          onClick={() => !busy && setConfirmBuyStampId(null)}
-        >
-          <div
-            onClick={e => e.stopPropagation()}
-            className="w-full max-w-sm rounded-2xl border border-[#e1bc70]/50 bg-[#0b231c] p-5 text-center space-y-4 shadow-2xl"
-          >
-            <h4 className="font-display text-lg font-bold text-white">スタンプを購入</h4>
-            <div className="flex flex-col items-center gap-2">
-              <StampArtwork stampId={confirmStamp.id} size="hero" />
-              <div className="text-base font-extrabold text-[#f4d78e]">{confirmStamp.text}</div>
-            </div>
-            <p className="text-xs text-[#dce7e1]">
-              <strong className="font-mono-num text-[#f4d78e]">{STAMP_PRICE_POINTS} pt</strong> を消費して購入しますか？
-              <br />
-              （購入後残高: {Math.max(0, effectiveWallet.points - STAMP_PRICE_POINTS)} pt）
-            </p>
-            <div className="flex gap-2 justify-center">
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => setConfirmBuyStampId(null)}
-                className="min-h-[42px] px-4 py-2 rounded-xl border border-white/20 text-xs font-bold text-[#cbd8d1] cursor-pointer"
-              >
-                キャンセル
-              </button>
-              <button
-                type="button"
-                data-testid="confirm-purchase-btn"
-                disabled={busy}
-                onClick={() => void handleConfirmPurchase()}
-                className="btn-gold-cta min-h-[42px] px-5 py-2 rounded-xl text-xs font-extrabold text-[#0c2019] cursor-pointer"
-              >
-                {busy ? '処理中...' : '購入する'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* Gacha Confirmation Modal */}
       {confirmGachaOpen && (
         <div
@@ -915,8 +878,8 @@ export function ShopGachaPanel({
             </span>
 
             <div className="flex justify-center py-2">
-              {gachaResult.category === 'stamp_variant' ? (
-                <StampArtwork stampId={gachaResult.id} size="hero" />
+              {gachaResult.category === 'stamp' || gachaResult.category === 'stamp_variant' ? (
+                <StampArtwork stampId={gachaResult.category === 'stamp' ? (gachaResult.baseStampId ?? gachaResult.id) : gachaResult.id} size="hero" />
               ) : gachaResult.category === 'card_surface' ? (
                 <PlayingCard card={{ suit: '♠', rank: 'A' }} size="lg" surfaceSkinOverride={gachaResult.id} />
               ) : gachaResult.category === 'card_back' ? (
@@ -952,7 +915,7 @@ export function ShopGachaPanel({
                 onClick={() => void handleQuickEquipDrawn(gachaResult)}
                 className="btn-gold-cta min-h-[42px] px-5 py-2 rounded-xl text-xs font-extrabold text-[#0c2019] cursor-pointer"
               >
-                {gachaResult.category === 'stamp_variant' ? '枠に追加' : '今すぐ装備'}
+                {gachaResult.category === 'stamp' || gachaResult.category === 'stamp_variant' ? '枠に追加' : '今すぐ装備'}
               </button>
             </div>
           </div>

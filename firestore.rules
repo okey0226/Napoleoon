@@ -207,11 +207,11 @@ service cloud.firestore {
       && data.uid == request.auth.uid
       && data.points is int && data.points >= 0 && data.points <= 1000000
       && data.totalEarnedPoints is int && data.totalEarnedPoints >= 0 && data.totalEarnedPoints <= 1000000
-      && data.totalGachaPulls is int && data.totalGachaPulls >= 0 && data.totalGachaPulls <= 310
+      && data.totalGachaPulls is int && data.totalGachaPulls >= 0 && data.totalGachaPulls <= 331
       && data.ownedStampIds is list && data.ownedStampIds.size() >= 4 && data.ownedStampIds.size() <= 25
       && data.ownedStampIds.hasAll(['hello', 'thanks', 'yoroshiku', 'otsukare'])
       && data.stampLoadoutIds is list && data.stampLoadoutIds.size() <= 4
-      && data.ownedItemIds is list && data.ownedItemIds.size() <= 310
+      && data.ownedItemIds is list && data.ownedItemIds.size() <= 331
       && data.claimedMatchIds is list && data.claimedMatchIds.size() <= 500
       && (data.equippedCardSurfaceId == null || isValidId(data.equippedCardSurfaceId))
       && (data.equippedCardBackId == null || isValidId(data.equippedCardBackId))
@@ -358,17 +358,7 @@ service cloud.firestore {
               && incoming().claimedMatchIds.size() >= existing().claimedMatchIds.size()
             )
             ||
-            // Action 2: Direct stamp purchase (exact -300pt, +1 stamp)
-            (
-              incoming().diff(existing()).affectedKeys().hasOnly([
-                'points', 'ownedStampIds', 'updatedAt'
-              ])
-              && incoming().points == existing().points - 300
-              && incoming().ownedStampIds.size() == existing().ownedStampIds.size() + 1
-              && incoming().ownedStampIds.hasAll(existing().ownedStampIds)
-            )
-            ||
-            // Action 3: Single gacha pull (exact -100pt, +1 unowned item)
+            // Action 2: Single gacha pull (exact -100pt, +1 unowned item)
             (
               incoming().diff(existing()).affectedKeys().hasOnly([
                 'points', 'ownedItemIds', 'totalGachaPulls', 'updatedAt'
@@ -379,7 +369,7 @@ service cloud.firestore {
               && incoming().totalGachaPulls == existing().totalGachaPulls + 1
             )
             ||
-            // Action 4: Update 4-slot loadout or equipped cosmetics (0pt change)
+            // Action 3: Update 4-slot loadout or equipped cosmetics (0pt change)
             (
               incoming().diff(existing()).affectedKeys().hasOnly([
                 'stampLoadoutIds',

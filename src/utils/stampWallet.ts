@@ -6,7 +6,6 @@ import {
   RANKED_FIRST_POINTS,
   RANKED_SECOND_POINTS,
   STAMP_LOADOUT_MAX,
-  STAMP_PRICE_POINTS,
   findGachaItemById,
   getShopStampEntry,
   isCosmeticSlotItem,
@@ -61,10 +60,23 @@ export function isStampIdOwnedByWallet(wallet: Pick<StampWallet, 'ownedStampIds'
   const parsed = parseStampVariantId(stampOrVariantId);
   if (!parsed) return false;
   if (parsed.variantIndex === null) {
-    return wallet.ownedStampIds.includes(parsed.baseId);
+    return wallet.ownedStampIds.includes(parsed.baseId) || wallet.ownedItemIds.includes(parsed.baseId);
   }
   // Gacha variant stamp: usable as soon as that gacha variant item is owned
   return wallet.ownedItemIds.includes(stampOrVariantId);
+}
+
+export function getEffectiveOwnedGachaIds(
+  wallet: Pick<StampWallet, 'ownedItemIds' | 'ownedStampIds'>,
+): string[] {
+  const freeSet = new Set<string>(FREE_STAMP_IDS);
+  const merged = new Set<string>(wallet.ownedItemIds);
+  for (const id of wallet.ownedStampIds) {
+    if (!freeSet.has(id) && findGachaItemById(id)) {
+      merged.add(id);
+    }
+  }
+  return Array.from(merged);
 }
 
 export function canSendStamp(
@@ -205,30 +217,6 @@ export function applyMatchReward(
   };
 }
 
-export type PurchaseStampResult =
-  | { ok: true; nextWallet: StampWallet; cost: number }
-  | { ok: false; reason: 'invalid_stamp' | 'already_owned' | 'insufficient_points' };
-
-export function applyStampPurchase(wallet: StampWallet, stampId: string): PurchaseStampResult {
-  const entry = getShopStampEntry(stampId);
-  if (!entry) return { ok: false, reason: 'invalid_stamp' };
-  if (entry.isStarterFree || wallet.ownedStampIds.includes(stampId)) {
-    return { ok: false, reason: 'already_owned' };
-  }
-  if (wallet.points < STAMP_PRICE_POINTS) {
-    return { ok: false, reason: 'insufficient_points' };
-  }
-  return {
-    ok: true,
-    cost: STAMP_PRICE_POINTS,
-    nextWallet: {
-      ...wallet,
-      points: wallet.points - STAMP_PRICE_POINTS,
-      ownedStampIds: [...wallet.ownedStampIds, stampId],
-    },
-  };
-}
-
 export type GachaPullResult =
   | { ok: true; nextWallet: StampWallet; drawnItem: GachaCatalogItem; cost: number }
   | { ok: false; reason: 'pool_exhausted' | 'insufficient_points' };
@@ -240,7 +228,8 @@ export function applyGachaPull(
   if (wallet.points < GACHA_PULL_COST) {
     return { ok: false, reason: 'insufficient_points' };
   }
-  const drawn = drawSingleGachaItem(wallet.ownedItemIds, rng);
+  const effectiveOwned = getEffectiveOwnedGachaIds(wallet);
+  const drawn = drawSingleGachaItem(effectiveOwned, rng);
   if (!drawn) {
     return { ok: false, reason: 'pool_exhausted' };
   }

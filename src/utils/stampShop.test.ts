@@ -8,38 +8,37 @@ import {
   COM_WIN_POINTS,
   FRIEND_WIN_POINTS,
   GACHA_CATALOG,
+  GACHA_ONLY_STAMP_IDS,
   GACHA_PULL_COST,
   GACHA_TOTAL_ITEMS,
-  PURCHASABLE_STAMP_IDS,
   RANKED_FIRST_POINTS,
   RANKED_SECOND_POINTS,
   SHOP_STAMPS,
   STAMP_LOADOUT_MAX,
-  STAMP_PRICE_POINTS,
   findGachaItemById,
 } from './stampShop.ts';
 
-test('economy constants match finalized v9 specifications', () => {
+test('economy constants enforce gacha-only distribution with 331 total items', () => {
   assert.equal(RANKED_FIRST_POINTS, 100);
   assert.equal(RANKED_SECOND_POINTS, 50);
   assert.equal(COM_WIN_POINTS, 50);
   assert.equal(FRIEND_WIN_POINTS, 50);
-  assert.equal(STAMP_PRICE_POINTS, 300);
   assert.equal(GACHA_PULL_COST, 100);
   assert.equal(STAMP_LOADOUT_MAX, 4);
-  assert.equal(GACHA_TOTAL_ITEMS, 310);
+  assert.equal(GACHA_TOTAL_ITEMS, 331);
 });
 
-test('shop stamps match exact 4 starter free + 21 paid (300pt) = 25 total', () => {
+test('stamps match exact 4 starter free + 21 gacha-only = 25 total', () => {
   assert.equal(SHOP_STAMPS.length, 25);
   assert.equal(FREE_STAMP_IDS.length, 4);
-  assert.equal(PURCHASABLE_STAMP_IDS.length, 21);
+  assert.equal(GACHA_ONLY_STAMP_IDS.length, 21);
 
   for (const entry of SHOP_STAMPS) {
-    if (entry.isStarterFree) {
-      assert.equal(entry.price, 0);
-    } else {
-      assert.equal(entry.price, 300);
+    assert.equal(entry.gachaOnly, !entry.isStarterFree);
+    if (entry.gachaOnly) {
+      const gachaItem = findGachaItemById(entry.stamp.id);
+      assert.ok(gachaItem, `Missing gacha catalog entry for ${entry.stamp.id}`);
+      assert.equal(gachaItem.category, 'stamp');
     }
   }
   const uniqueIds = new Set(BANKARA_STAMPS.map(s => s.id));
@@ -48,8 +47,8 @@ test('shop stamps match exact 4 starter free + 21 paid (300pt) = 25 total', () =
   assert.equal(uniqueTexts.size, 25);
 });
 
-test('310-item gacha catalog has exact category & rarity breakdowns with unique safe IDs', () => {
-  assert.equal(GACHA_CATALOG.length, 310);
+test('331-item gacha catalog has exact category & rarity breakdowns with unique safe IDs', () => {
+  assert.equal(GACHA_CATALOG.length, 331);
 
   const byCategory: Record<string, { normal: number; rare: number; jackpot: number; total: number }> = {};
   const idSet = new Set<string>();
@@ -70,6 +69,7 @@ test('310-item gacha catalog has exact category & rarity breakdowns with unique 
     byCategory[item.category].total++;
   }
 
+  assert.deepEqual(byCategory.stamp, { normal: 13, rare: 6, jackpot: 2, total: 21 });
   assert.deepEqual(byCategory.stamp_variant, { normal: 75, rare: 38, jackpot: 12, total: 125 });
   assert.deepEqual(byCategory.card_surface, { normal: 24, rare: 12, jackpot: 4, total: 40 });
   assert.deepEqual(byCategory.card_back, { normal: 24, rare: 12, jackpot: 4, total: 40 });
@@ -81,7 +81,7 @@ test('310-item gacha catalog has exact category & rarity breakdowns with unique 
   const totalNormal = Object.values(byCategory).reduce((s, c) => s + c.normal, 0);
   const totalRare = Object.values(byCategory).reduce((s, c) => s + c.rare, 0);
   const totalJackpot = Object.values(byCategory).reduce((s, c) => s + c.jackpot, 0);
-  assert.equal(totalNormal, 186);
-  assert.equal(totalRare, 93);
-  assert.equal(totalJackpot, 31);
+  assert.equal(totalNormal, 199);
+  assert.equal(totalRare, 99);
+  assert.equal(totalJackpot, 33);
 });

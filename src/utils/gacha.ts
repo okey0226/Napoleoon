@@ -26,6 +26,7 @@ export interface GachaProbabilitySummary {
 
 const RARITIES: readonly GachaRarity[] = ['normal', 'rare', 'jackpot'];
 const CATEGORIES: readonly GachaCategory[] = [
+  'stamp',
   'stamp_variant',
   'card_surface',
   'card_back',
@@ -70,6 +71,7 @@ export function computeGachaProbabilities(ownedItemIds: readonly string[]): Gach
 
   const totalByRarity: Record<GachaRarity, number> = { normal: 0, rare: 0, jackpot: 0 };
   const totalByCategory: Record<GachaCategory, number> = {
+    stamp: 0,
     stamp_variant: 0,
     card_surface: 0,
     card_back: 0,
@@ -79,6 +81,7 @@ export function computeGachaProbabilities(ownedItemIds: readonly string[]): Gach
     role_card: 0,
   };
   const remainingCountByCategory: Record<GachaCategory, number> = {
+    stamp: 0,
     stamp_variant: 0,
     card_surface: 0,
     card_back: 0,
@@ -108,6 +111,7 @@ export function computeGachaProbabilities(ownedItemIds: readonly string[]): Gach
 
   const perItemPctById: Record<string, number> = {};
   const categoryPctAccum: Record<GachaCategory, number> = {
+    stamp: 0,
     stamp_variant: 0,
     card_surface: 0,
     card_back: 0,

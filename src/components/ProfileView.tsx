@@ -28,7 +28,6 @@ interface ProfileViewProps {
   guestLoadoutIds: string[];
   loadoutLocked: boolean;
   walletBusy: boolean;
-  onPurchaseStamp: (stampId: string) => Promise<void>;
   onUpdateLoadout: (nextIds: string[]) => Promise<void>;
   onPullGacha: () => Promise<GachaCatalogItem | null>;
   onEquipCosmetic: (slot: CosmeticSlot, itemId: string | null) => Promise<void>;
@@ -75,7 +74,6 @@ export function ProfileView({
   guestLoadoutIds,
   loadoutLocked,
   walletBusy,
-  onPurchaseStamp,
   onUpdateLoadout,
   onPullGacha,
   onEquipCosmetic,
@@ -267,7 +265,7 @@ export function ProfileView({
             }`}
           >
             <ShoppingBag className="w-3.5 h-3.5" />
-            ショップ・枠
+            スタンプ・枠
           </button>
           <button
             type="button"
@@ -305,10 +303,10 @@ export function ProfileView({
             guestLoadoutIds={guestLoadoutIds}
             loadoutLocked={loadoutLocked}
             busy={walletBusy}
-            onPurchaseStamp={onPurchaseStamp}
             onUpdateLoadout={onUpdateLoadout}
             onPullGacha={onPullGacha}
             onEquipCosmetic={onEquipCosmetic}
+            onOpenGacha={() => setSubTab('gacha')}
             onRequestSignIn={() => setSubTab('account')}
           />
         ) : authLoading ? (

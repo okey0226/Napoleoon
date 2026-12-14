@@ -1022,7 +1022,7 @@ export function ModeHub({
               <button
                 type="button"
                 data-testid="open-stamp-gacha"
-                onClick={() => (onOpenStampShop ? onOpenStampShop('shop') : onNavigate('profile'))}
+                onClick={() => (onOpenStampShop ? onOpenStampShop('gacha') : onNavigate('profile'))}
                 className="btn-bankara-iron min-h-[52px] px-4 py-2.5 rounded-lg border-[#e1bc70]/55 flex items-center justify-between gap-3 text-left shrink-0 cursor-pointer"
               >
                 <div className="relative z-10 flex items-center gap-2.5 min-w-0">

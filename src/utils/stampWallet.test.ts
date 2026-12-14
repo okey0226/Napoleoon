@@ -4,11 +4,12 @@ import { FREE_STAMP_IDS } from './rankedHelpers.ts';
 import {
   applyGachaPull,
   applyMatchReward,
-  applyStampPurchase,
   canSendStamp,
   computeMatchPointReward,
   createInitialStampWallet,
   equipCosmetic,
+  getEffectiveOwnedGachaIds,
+  isStampIdOwnedByWallet,
   normalizeStampWallet,
   updateStampLoadout,
 } from './stampWallet.ts';
@@ -52,26 +53,17 @@ test('applyMatchReward is idempotent per matchKey', () => {
   assert.equal(r2.nextWallet.points, 100);
 });
 
-test('stamp purchase enforces 300pt cost, ownership, and rejects duplicate/free stamps', () => {
+test('non-starter stamps unlock via gacha ownedItemIds and respect legacy ownedStampIds without duplicates', () => {
   let w = createInitialStampWallet('user-1');
-  const poor = applyStampPurchase(w, 'nishuu');
-  assert.equal(poor.ok, false);
-  if (!poor.ok) assert.equal(poor.reason, 'insufficient_points');
+  assert.equal(isStampIdOwnedByWallet(w, 'hello'), true);
+  assert.equal(isStampIdOwnedByWallet(w, 'nishuu'), false);
 
-  w = { ...w, points: 350 };
-  const freeAttempt = applyStampPurchase(w, 'hello');
-  assert.equal(freeAttempt.ok, false);
-
-  const bought = applyStampPurchase(w, 'nishuu');
-  assert.equal(bought.ok, true);
-  if (bought.ok) {
-    assert.equal(bought.cost, 300);
-    assert.equal(bought.nextWallet.points, 50);
-    assert.ok(bought.nextWallet.ownedStampIds.includes('nishuu'));
-    const dup = applyStampPurchase(bought.nextWallet, 'nishuu');
-    assert.equal(dup.ok, false);
-    if (!dup.ok) assert.equal(dup.reason, 'already_owned');
-  }
+  w = { ...w, ownedItemIds: ['nishuu'], ownedStampIds: [...FREE_STAMP_IDS, 'make'] };
+  assert.equal(isStampIdOwnedByWallet(w, 'nishuu'), true);
+  assert.equal(isStampIdOwnedByWallet(w, 'make'), true);
+  const effective = getEffectiveOwnedGachaIds(w);
+  assert.ok(effective.includes('nishuu'));
+  assert.ok(effective.includes('make'));
 });
 
 test('4-slot stamp loadout enforces ownership, limit <= 4, no duplicates, and match-lock', () => {
@@ -84,7 +76,7 @@ test('4-slot stamp loadout enforces ownership, limit <= 4, no duplicates, and ma
   assert.equal(canSendStamp(emptyRes.ok ? emptyRes.nextWallet : w, 'hello'), false);
 
   // Exceeding 4 slots fails
-  w = { ...w, ownedStampIds: [...FREE_STAMP_IDS, 'nishuu'] };
+  w = { ...w, ownedItemIds: ['nishuu'] };
   const fiveRes = updateStampLoadout(w, ['hello', 'thanks', 'yoroshiku', 'otsukare', 'nishuu']);
   assert.equal(fiveRes.ok, false);
   if (!fiveRes.ok) assert.equal(fiveRes.reason, 'exceeds_limit');

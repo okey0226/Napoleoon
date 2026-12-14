@@ -42,7 +42,6 @@ import type { CosmeticSlot, GachaCatalogItem } from './utils/stampShop.ts';
 import {
   applyGachaPull,
   applyMatchReward,
-  applyStampPurchase,
   createInitialStampWallet,
   equipCosmetic,
   normalizeStampWallet,
@@ -580,32 +579,6 @@ export async function claimMatchPointsTx(
         grantedPoints: outcome.grantedPoints,
         alreadyClaimed: outcome.alreadyClaimed,
       };
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
-}
-
-export async function purchaseStampTx(uid: string, stampId: string): Promise<StampWallet> {
-  const walletRef = doc(db, 'users', uid, 'stampWallet', 'wallet');
-  const path = `users/${uid}/stampWallet/wallet`;
-  try {
-    await ensureStampWallet(uid);
-    return await runTransaction(db, async tx => {
-      const snap = await tx.get(walletRef);
-      const current = snap.exists()
-        ? normalizeStampWallet(snap.data() as Partial<StampWallet>, uid)
-        : createInitialStampWallet(uid);
-      const res = applyStampPurchase(current, stampId);
-      if (!res.ok) {
-        throw new Error(`stamp_purchase_failed:${res.reason}`);
-      }
-      tx.update(walletRef, {
-        points: res.nextWallet.points,
-        ownedStampIds: res.nextWallet.ownedStampIds,
-        updatedAt: serverTimestamp(),
-      });
-      return res.nextWallet;
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);

@@ -75,7 +75,7 @@ export const BANKARA_STAMPS: readonly BankaraStamp[] = [
     isTaunt: false,
     category: 'greeting',
   },
-  // 現行8種（ポイント購入対象 300pt）
+  // 現行8種（ガチャ限定排出）
   {
     id: 'nishuu',
     text: '2周ゥッッー！！',
@@ -156,7 +156,7 @@ export const BANKARA_STAMPS: readonly BankaraStamp[] = [
     isTaunt: false,
     category: 'banter',
   },
-  // v8追加13種（ポイント購入対象 300pt）
+  // v8追加13種（ガチャ限定排出）
   {
     id: 'issouzenbu',
     text: 'いっそ全部やな',

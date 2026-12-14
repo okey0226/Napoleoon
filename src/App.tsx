@@ -25,7 +25,6 @@ import {
   equipCosmeticTx,
   fetchUserPastGames,
   pullGachaTx,
-  purchaseStampTx,
   recordMatchOutcomeToFirestore,
   savePastGameToFirestore,
   subscribeAuthState,
@@ -1414,31 +1413,6 @@ export default function App() {
     setScreen('profile');
   };
 
-  const handlePurchaseStamp = async (stampId: string) => {
-    const uid = profileRef.current?.internalUserId;
-    if (!uid) {
-      showToast('ポイント購入にはGoogleログインが必要です');
-      return;
-    }
-    setWalletBusy(true);
-    try {
-      const updated = await purchaseStampTx(uid, stampId);
-      setStampWallet(updated);
-      showToast('スタンプを購入しました');
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      if (msg.includes('insufficient_points')) {
-        showToast('ポイントが不足しています（300pt必要）');
-      } else if (msg.includes('already_owned')) {
-        showToast('このスタンプは既に所持しています');
-      } else {
-        showToast('スタンプ購入に失敗しました');
-      }
-    } finally {
-      setWalletBusy(false);
-    }
-  };
-
   const handleUpdateLoadout = async (nextIds: string[]) => {
     if (isLoadoutLocked) {
       showToast('対局中または保存中のCOM戦があるため変更できません');
@@ -1664,7 +1638,6 @@ export default function App() {
             guestLoadoutIds={guestLoadoutIds}
             loadoutLocked={isLoadoutLocked}
             walletBusy={walletBusy}
-            onPurchaseStamp={handlePurchaseStamp}
             onUpdateLoadout={handleUpdateLoadout}
             onPullGacha={handlePullGacha}
             onEquipCosmetic={handleEquipCosmetic}
