@@ -94,6 +94,7 @@ export interface PastGameRecord {
   peakDelta?: number;
   ratingFormulaVersion?: number;
   peakTrophy?: PeakTrophyRecord;
+  eliteTrophies?: PeakTrophyRecord[];
 }
 
 export interface GameLogItem {

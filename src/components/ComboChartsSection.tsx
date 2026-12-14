@@ -6,6 +6,7 @@ import {
   Cell,
   ComposedChart,
   Line,
+  ReferenceLine,
   ResponsiveContainer,
   Tooltip,
   XAxis,
@@ -116,9 +117,9 @@ export function ComboChartsSection({ analysis }: ComboChartsSectionProps) {
             勝率推移・累積トリック獲得期待値
           </h3>
           <div className="font-mono-num tabular-nums text-[11px] text-[#9cb5a9]">
-            厳密期待 <strong className="text-[#83e3b4]">{runout.expectedTotalRunoutWins.toFixed(2)}</strong>
+            厳密期待 <strong className="text-[#83e3b4]">{runout.expectedTotalRunoutWins.toFixed(2)}勝</strong>
             <span aria-hidden="true" className="mx-1.5 text-white/25">·</span>
-            シミュ <strong className="text-[#93c5fd]">{simulation.simExpectedRunoutTricks.toFixed(2)}</strong> トリック
+            4,000回試行 <strong className="text-[#93c5fd]">{simulation.simExpectedRunoutTricks.toFixed(2)}勝</strong>
           </div>
         </div>
 
@@ -250,7 +251,7 @@ export function ComboChartsSection({ analysis }: ComboChartsSectionProps) {
           <ResponsiveContainer width="100%" height="100%">
             <ComposedChart
               data={series.winDistribution}
-              margin={{ top: 8, right: 8, left: -14, bottom: 2 }}
+              margin={{ top: 22, right: 14, left: -14, bottom: 2 }}
             >
               <CartesianGrid stroke="rgba(255,255,255,0.07)" strokeDasharray="3 3" vertical={false} />
               <XAxis
@@ -268,6 +269,18 @@ export function ComboChartsSection({ analysis }: ComboChartsSectionProps) {
                 tickLine={false}
               />
               <Tooltip content={<DistributionTooltip />} />
+              <ReferenceLine
+                x={`${Math.min(L, Math.max(0, Math.round(runout.expectedTotalRunoutWins)))}勝`}
+                stroke="#93c5fd"
+                strokeDasharray="4 3"
+                label={{
+                  value: `期待 ${runout.expectedTotalRunoutWins.toFixed(2)}勝`,
+                  position: 'top',
+                  dy: -4,
+                  fill: '#93c5fd',
+                  fontSize: 10,
+                }}
+              />
               <Bar
                 dataKey="probPct"
                 name="確率"

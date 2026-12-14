@@ -47,4 +47,26 @@ test('COM rating season reset Action 4 enforces one-time monotonic upgrade to 10
   assert.match(rulesText, /incoming\(\)\.comRating == 1000/);
   assert.match(rulesText, /incoming\(\)\.comGames == 0/);
   assert.match(rulesText, /incoming\(\)\.comWins == 0/);
+  assert.match(rulesText, /t\.axisValue >= 13 && t\.axisValue <= 34/);
+});
+
+test('pastGames eliteTrophies validates bounded list <= 15 and declaration == 20 or solo >= 15', () => {
+  assert.match(rulesText, /'peakTrophy', 'eliteTrophies'/);
+  assert.match(rulesText, /function isValidElitePeakTrophy\(t\)/);
+  assert.match(rulesText, /t\.declaration == 20 \|\| \(t\.solo == true && t\.declaration >= 15\)/);
+  assert.match(rulesText, /data\.eliteTrophies\.size\(\) <= 15/);
+  assert.match(rulesText, /isValidElitePeakTrophy\(data\.eliteTrophies\[0\]\)/);
+});
+
+test('stampWallet enforces owner-only access, max +100pt reward delta, -300pt stamp buy, -100pt gacha, and 4-slot loadout cap', () => {
+  assert.ok(blueprint.firestore['/users/{uid}/stampWallet/{walletId}']);
+  assert.match(rulesText, /match \/stampWallet\/\{walletId\}/);
+  assert.match(rulesText, /walletId == 'wallet'/);
+  assert.match(rulesText, /function isValidStampWallet\(data, uid\)/);
+  assert.match(rulesText, /data\.stampLoadoutIds\.size\(\) <= 4/);
+  assert.match(rulesText, /data\.ownedItemIds\.size\(\) <= 310/);
+  assert.match(rulesText, /data\.ownedStampIds\.hasAll\(\['hello', 'thanks', 'yoroshiku', 'otsukare'\]\)/);
+  assert.match(rulesText, /incoming\(\)\.points <= existing\(\)\.points \+ 100/);
+  assert.match(rulesText, /incoming\(\)\.points == existing\(\)\.points - 300/);
+  assert.match(rulesText, /incoming\(\)\.points == existing\(\)\.points - 100/);
 });

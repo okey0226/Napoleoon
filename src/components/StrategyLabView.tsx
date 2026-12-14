@@ -3,6 +3,7 @@ import { ArrowLeft, Brain, Calculator, Layers, MessageSquareText, Play, Sparkles
 import { apiUrl } from '../utils/network.ts';
 import { AiExplainPanel } from './AiExplainPanel.tsx';
 import { ComboAnalysisPanel } from './ComboAnalysisPanel.tsx';
+import { LabSummaryHeader } from './LabSummaryHeader.tsx';
 import { SameTwoCalcPanel } from './SameTwoCalcPanel.tsx';
 
 interface StrategyLabViewProps {
@@ -13,7 +14,8 @@ interface StrategyLabViewProps {
 interface StrategyRow {
   id?: number;
   generation: number;
-  win_rate: number;
+  win_rate?: number;
+  overall_win_rate?: number;
   avg_points: number;
   avg_rating_delta: number;
   nap_win_rate?: number;
@@ -53,15 +55,20 @@ export function StrategyLabView({ onBack, onWeightsUpdated }: StrategyLabViewPro
   const [matchCount, setMatchCount] = useState(2);
   const [running, setRunning] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [fetchError, setFetchError] = useState<string | null>(null);
 
   const fetchAll = useCallback(async () => {
     try {
+      setFetchError(null);
       const [sRes, iRes, eRes, dRes] = await Promise.all([
         fetch(apiUrl('/api/ai/strategies')),
         fetch(apiUrl('/api/ai/insights')),
         fetch(apiUrl('/api/ai/experience')),
         fetch(apiUrl('/api/ai/discard-metrics')),
       ]);
+      if (!sRes.ok && !iRes.ok && !eRes.ok && !dRes.ok) {
+        setFetchError('AI学習データの取得に失敗しました（バックエンド接続またはDB状態を確認してください）');
+      }
       if (sRes.ok) {
         const sData = await sRes.json();
         setStrategies(Array.isArray(sData.strategies) ? sData.strategies : []);
@@ -79,7 +86,9 @@ export function StrategyLabView({ onBack, onWeightsUpdated }: StrategyLabViewPro
         const dData = await dRes.json();
         setDiscardMetrics(Array.isArray(dData.metrics) ? dData.metrics : []);
       }
-    } catch {}
+    } catch (e) {
+      setFetchError(`AI学習データの通信エラー: ${(e as Error).message || '接続できません'}`);
+    }
   }, []);
 
   useEffect(() => {
@@ -188,6 +197,43 @@ export function StrategyLabView({ onBack, onWeightsUpdated }: StrategyLabViewPro
 
         {activeDept === 'evolution' && (
           <div className="space-y-5">
+            {fetchError && (
+              <div
+                role="alert"
+                className="p-3 rounded-lg border border-[#f87171]/40 bg-[#2a1215] text-xs text-[#fca5a5]"
+              >
+                {fetchError}
+              </div>
+            )}
+
+            <LabSummaryHeader
+              testIdPrefix="evolution-summary"
+              whatLabel="自己対戦バッチ学習・戦略評価"
+              whatText="AI同士の10局マッチを連続実行し、評価重みの勝率・平均点数・レート増減（R）と捨て札EV傾向を記録・比較します。"
+              resultHeadline={
+                strategies.length > 0
+                  ? `上位戦略 ${strategies.length}件（最高勝率 ${(Math.max(...strategies.map(s => Number(s.win_rate ?? s.overall_win_rate ?? 0))) * 100).toFixed(1)}%）`
+                  : '自己対戦データ待機中（未実行）'
+              }
+              resultTone={strategies.length > 0 ? 'good' : 'neutral'}
+              resultDetail={
+                strategies.length > 0
+                  ? `最上位 Gen ${strategies[0].generation}（勝率 ${(Number(strategies[0].win_rate ?? strategies[0].overall_win_rate ?? 0) * 100).toFixed(1)}%） · 平均 ${
+                      strategies[0].avg_rating_delta >= 0 ? '+' : ''
+                    }${Number(strategies[0].avg_rating_delta).toFixed(2)} R · 殿堂入り ${hallCount}件`
+                  : '「実行」ボタンから自己対戦を実行すると、盤面キャッシュと上位戦略が記録されます。'
+              }
+              premiseItems={[
+                { label: 'バッチ設定', value: `${matchCount}マッチ (${matchCount * 10}局)` },
+                { label: '盤面キャッシュ', value: `${experience?.stateCount ?? 0}件` },
+                {
+                  label: 'プレイ / 競り戦術',
+                  value: `${experience?.tacticCount ?? 0} / ${experience?.bidTacticCount ?? 0}`,
+                },
+                { label: '殿堂入り戦略', value: `${hallCount}件` },
+              ]}
+            />
+
             {/* Self-Play Batch Runner */}
             <section className="p-4 sm:p-5 rounded-xl border border-[#e1bc70]/35 bg-[#0d2720] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
@@ -299,7 +345,7 @@ export function StrategyLabView({ onBack, onWeightsUpdated }: StrategyLabViewPro
                           <span className="font-mono-num font-bold text-[#e1bc70]">#{idx + 1}</span>
                           <span className="text-white font-semibold">Gen {s.generation}</span>
                           <span className="font-mono-num text-[#9ab0a4]">
-                            勝率 {(Number(s.win_rate || 0) * 100).toFixed(1)}%
+                            勝率 {(Number(s.win_rate ?? s.overall_win_rate ?? 0) * 100).toFixed(1)}%
                           </span>
                         </div>
                         <div className="font-mono-num font-bold text-[#83e3b4]">

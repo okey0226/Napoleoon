@@ -24,11 +24,13 @@ import {
   legalCardsFor,
   sortHand,
   sortFaceCards,
+  appendMatchEliteTrophy,
   buildPeakTrophyCandidate,
   computePeakAxisEvaluation,
   computePeakStandings,
   computeSoloHighBidBonuses,
   formatPeakAxisDisplayText,
+  isElitePeakTrophy,
   updateMatchPeakTrophy,
   validateHand10CardIds,
 } from '../game/constants.ts';
@@ -80,22 +82,49 @@ import {
   extractActionCardId,
   isAuctionBidLocked,
 } from '../game/online-room-utils.ts';
-import { computeComAbandonRatingChange } from '../game/external-rating.ts';
+import {
+  computeComAbandonRatingChange,
+  computeExternalMatchRating,
+  computeHighBidBonusDeltas,
+  type RoundRatingRecord,
+} from '../game/external-rating.ts';
+import { buildMatchRatingTimeline, buildMatchResultRows, formatSignedInt } from '../game/rating-detail.ts';
 import { mergePlayShardResults, type PlayShardResult } from '../game/ai-superhuman.ts';
 import type { GameLogItem, OnlineGameSession, PastGameRecord, PastGameRoundRecord, PeakTrophyRecord, RoleKey, UserProfile } from '../types/app.ts';
 import type { RematchPublicView } from '../game/rematch.ts';
 import { PlayingCard } from './PlayingCard.tsx';
+import { StampArtwork } from './stampImages.tsx';
+import { VictoryMotion, type VictoryMotionPayload } from './VictoryMotion.tsx';
+import { EffectCutIn, type TableEffectCutInPayload } from './EffectCutIn.tsx';
 import { PeakRankingView } from './PeakRankingView.tsx';
+import { MatchRatingDetailPanel } from './MatchRatingDetailPanel.tsx';
 import { soundFX } from '../utils/sound.ts';
 import { diffTableSoundEvents, type TableSoundSnapshot } from '../utils/onlineSoundEvents.ts';
 import {
-  BANKARA_STAMPS,
+  FREE_STAMP_IDS,
   STAMP_COOLDOWN_MS,
   computePublicFaceTracker,
   findBankaraStamp,
+  getCanonicalRoleCardKind,
   type BankaraStamp,
 } from '../utils/rankedHelpers.ts';
+import {
+  clearComMatchSave,
+  COM_MATCH_SAVE_KEY,
+  createComMatchId,
+  loadComMatchSave,
+  sanitizeRestoredMatchState,
+  saveComMatchSave,
+  type ComMatchSavePayload,
+} from '../utils/comMatchSave.ts';
 import type { RoundLearningSample } from '../game/ai-self-learn.ts';
+
+export interface EquippedTableCosmetics {
+  victoryMotionId?: string | null;
+  bidCutinId?: string | null;
+  deputyRevealId?: string | null;
+  roleCardEffectId?: string | null;
+}
 
 interface GameTableProps {
   mode: 'com' | 'online';
@@ -104,15 +133,21 @@ interface GameTableProps {
   isOnline: boolean;
   wsConnected: boolean;
   onlineSession: OnlineGameSession | null;
+  initialComSave?: ComMatchSavePayload | null;
   rematchState?: RematchPublicView | null;
   aiWeights: StrategyParams;
   muted: boolean;
+  stampLoadoutIds?: readonly string[];
+  equippedCosmetics?: EquippedTableCosmetics;
+  lastEarnedRewardPoints?: { matchKey: string; points: number } | null;
   onToggleMute: () => void;
   onOpenRules: () => void;
   onOpenLogs: () => void;
   onAddLog: (round: number, text: string) => void;
   onSavePastGame: (rec: PastGameRecord) => void;
   onComRoundLearned?: (sample: RoundLearningSample) => void;
+  onComSaveChange?: () => void;
+  onPauseCom?: () => void;
   onRequeueRanked: () => void;
   onReturnLobby: () => void;
   onToggleRematchReady?: (ready: boolean) => void;
@@ -179,15 +214,21 @@ export function GameTable({
   isOnline,
   wsConnected,
   onlineSession,
+  initialComSave = null,
   rematchState = null,
   aiWeights,
   muted,
+  stampLoadoutIds,
+  equippedCosmetics,
+  lastEarnedRewardPoints = null,
   onToggleMute,
   onOpenRules,
   onOpenLogs,
   onAddLog,
   onSavePastGame,
   onComRoundLearned,
+  onComSaveChange,
+  onPauseCom,
   onRequeueRanked,
   onReturnLobby,
   onToggleRematchReady,
@@ -221,6 +262,20 @@ export function GameTable({
     at: number;
   } | null>(null);
   const [stampCooldownUntil, setStampCooldownUntil] = useState<number>(0);
+  const [activeVictoryMotion, setActiveVictoryMotion] = useState<VictoryMotionPayload | null>(null);
+  const [activeEffectCutIn, setActiveEffectCutIn] = useState<TableEffectCutInPayload | null>(null);
+
+  const skipVictoryMotion = useCallback(() => setActiveVictoryMotion(null), []);
+  const skipEffectCutIn = useCallback(() => setActiveEffectCutIn(null), []);
+
+  const effectiveLoadoutIds = useMemo(
+    () => (stampLoadoutIds !== undefined ? stampLoadoutIds : FREE_STAMP_IDS).slice(0, 4),
+    [stampLoadoutIds],
+  );
+  const loadoutStamps = useMemo(
+    () => effectiveLoadoutIds.map(id => findBankaraStamp(id)).filter((s): s is BankaraStamp => s !== null),
+    [effectiveLoadoutIds],
+  );
 
   const effectiveComRating = comRating ?? profile?.comRating ?? 1000;
   const effectiveOnline = isOnline && localOnline;
@@ -297,21 +352,43 @@ export function GameTable({
     return () => clearTimeout(timer);
   }, [stampCooldownUntil]);
 
+  const isPreviewMode = useMemo(() => {
+    try {
+      return typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('preview');
+    } catch {
+      return false;
+    }
+  }, []);
+
+  const restoredComOnMountRef = useRef<ComMatchSavePayload | null>(initialComSave ?? null);
+
   const [comState, setComState] = useState<MatchState>(() => {
+    if (initialComSave) {
+      return sanitizeRestoredMatchState(initialComSave.matchState);
+    }
     let base = createMatchState(
       [profile?.id || 'あなた', 'COM 1', 'COM 2', 'COM 3', 'COM 4'],
       [false, true, true, true, true],
     );
     try {
       const preview = new URLSearchParams(window.location.search).get('preview');
-      if (preview === 'all-last' || preview === 'all-last-same' || preview === 'all-last-tied') {
+      if (preview === 'all-last' || preview === 'all-last-same' || preview === 'all-last-tied' || preview === 'playoff') {
         const scores =
-          preview === 'all-last-tied'
-            ? [-10, -10, 0, 10, 10]
-            : preview === 'all-last-same'
-              ? [-4, -1, 0, 2, 3]
-              : [-14, -4, 6, 6, 6];
-        base = dealRound({ ...base, round: 10, mult: 1, matchScores: scores });
+          preview === 'playoff'
+            ? [0, -2, 2, -2, 2]
+            : preview === 'all-last-tied'
+              ? [-10, -10, 0, 10, 10]
+              : preview === 'all-last-same'
+                ? [-4, -1, 0, 2, 3]
+                : [-14, -4, 6, 6, 6];
+        base = dealRound({
+          ...base,
+          round: 10,
+          mult: 1,
+          playoff: preview === 'playoff',
+          playoffCount: preview === 'playoff' ? 1 : 0,
+          matchScores: scores,
+        });
         if (base.phase === 'green-prompt') base = applyGreenRedraw(base, false);
       } else if (preview === 'discard') {
         if (base.phase === 'green-prompt') base = applyGreenRedraw(base, false);
@@ -319,6 +396,156 @@ export function GameTable({
         for (const s of [1, 2, 3, 4, 0]) {
           base = applyAuctionAction(base, s, { type: 'approve' });
         }
+      } else if (preview === 'result' || preview === 'result-playoff') {
+        const isPlayoffPreview = preview === 'result-playoff';
+        const dealt = dealRound({ ...base, round: 10, mult: 1 });
+        const previewSpecs: Array<{
+          round: number;
+          nap: number;
+          deputy: number;
+          solo: boolean;
+          bid: number;
+          suit: BidSuit;
+          made: boolean;
+          points: number;
+          mult?: number;
+          allLastReplay?: boolean;
+        }> = isPlayoffPreview
+          ? [
+              { round: 1, nap: 0, deputy: 2, solo: false, bid: 14, suit: '♠', made: true, points: 15 },
+              { round: 2, nap: 1, deputy: 3, solo: false, bid: 13, suit: '♥', made: true, points: 13 },
+              { round: 3, nap: 2, deputy: 4, solo: false, bid: 15, suit: '♣', made: false, points: 12 },
+              { round: 4, nap: 0, deputy: 1, solo: false, bid: 16, suit: '♦', made: true, points: 17 },
+              { round: 5, nap: 3, deputy: 0, solo: false, bid: 14, suit: '♠', made: true, points: 14 },
+              { round: 6, nap: 4, deputy: 2, solo: false, bid: 13, suit: '♣', made: false, points: 11 },
+              { round: 7, nap: 1, deputy: 1, solo: true, bid: 15, suit: '♠', made: true, points: 16 },
+              { round: 8, nap: 2, deputy: 0, solo: false, bid: 14, suit: '♥', made: true, points: 15, mult: 2 },
+              { round: 9, nap: 0, deputy: 3, solo: false, bid: 13, suit: '♣', made: false, points: 11 },
+              { round: 10, nap: 0, deputy: 1, solo: false, bid: 13, suit: '♠', made: true, points: 14, allLastReplay: true },
+              { round: 10, nap: 2, deputy: 4, solo: false, bid: 13, suit: '♥', made: true, points: 14 },
+            ]
+          : [
+              { round: 1, nap: 0, deputy: 2, solo: false, bid: 14, suit: '♠', made: true, points: 15 },
+              { round: 2, nap: 1, deputy: 3, solo: false, bid: 13, suit: '♥', made: true, points: 13 },
+              { round: 3, nap: 2, deputy: 4, solo: false, bid: 15, suit: '♣', made: false, points: 12 },
+              { round: 4, nap: 0, deputy: 1, solo: false, bid: 16, suit: '♦', made: true, points: 17 },
+              { round: 5, nap: 3, deputy: 0, solo: false, bid: 14, suit: '♠', made: true, points: 14 },
+              { round: 6, nap: 4, deputy: 2, solo: false, bid: 13, suit: '♣', made: false, points: 11 },
+              { round: 7, nap: 1, deputy: 1, solo: true, bid: 15, suit: '♠', made: true, points: 16 },
+              { round: 8, nap: 2, deputy: 0, solo: false, bid: 14, suit: '♥', made: true, points: 15, mult: 2 },
+              { round: 9, nap: 0, deputy: 3, solo: false, bid: 15, suit: '♠', made: true, points: 16 },
+              { round: 10, nap: 0, deputy: 2, solo: false, bid: 15, suit: '♠', made: true, points: 16 },
+            ];
+        const cumScores = [0, 0, 0, 0, 0];
+        const previewRounds: RoundRatingRecord[] = previewSpecs.map(sp => {
+          const mult = sp.mult ?? 1;
+          const unit = (sp.bid - 12) * mult * (sp.round >= 10 ? 2 : 1);
+          const sign = sp.made ? 1 : -1;
+          const sc = [0, 0, 0, 0, 0];
+          sc[sp.nap] = sign * unit * (sp.solo ? 4 : 2);
+          if (sp.solo) {
+            for (let s = 0; s < 5; s++) {
+              if (s !== sp.nap) sc[s] = -sign * unit;
+            }
+          } else {
+            sc[sp.deputy] = sign * unit;
+            for (let s = 0; s < 5; s++) {
+              if (s !== sp.nap && s !== sp.deputy) sc[s] = -sign * unit;
+            }
+          }
+          for (let s = 0; s < 5; s++) cumScores[s] += sc[s];
+          const declarationDeltas = computeHighBidBonusDeltas({
+            nap: sp.nap,
+            deputy: sp.deputy,
+            solo: sp.solo,
+            bid: sp.bid,
+            made: sp.made,
+            allTakeLoss: false,
+          });
+          return {
+            round: sp.round,
+            nap: sp.nap,
+            deputy: sp.deputy,
+            solo: sp.solo,
+            bid: sp.bid,
+            suit: sp.suit,
+            made: sp.made,
+            points: sp.points,
+            allTakeLoss: false,
+            mult,
+            scoreChanges: sc,
+            allLastReplay: Boolean(sp.allLastReplay),
+            declarationDeltas,
+            blunderDeltas: [0, 0, 0, 0, 0],
+            blunders: [],
+          };
+        });
+        const previewRatingChanges = computeExternalMatchRating(cumScores, [], { rounds: previewRounds });
+        const lastRound = previewRounds[previewRounds.length - 1];
+        const emptySuitCounts = { '♠': 0, '♥': 0, '♦': 0, '♣': 0 };
+        const roundHands = dealt.players.map((pl, idx) => ({
+          seat: idx,
+          role: idx === 0 ? 'ナポレオン' : idx === 2 ? '副官' : '連合軍',
+          cards: pl.hand.slice(0, 10).map(c => ({ ...c, played: true })),
+        }));
+        const roundTrickLogs = Array.from({ length: 10 }, (_, tIdx) => {
+          const leadSeat = tIdx % 5;
+          const winner = tIdx % 2 === 0 ? 0 : 1;
+          const plays = dealt.players.map((pl, sIdx) => ({
+            seat: sIdx,
+            card: pl.hand[tIdx] ?? dealt.kitty[0],
+          }));
+          return {
+            trickNo: tIdx,
+            leadSeat,
+            winner,
+            leadSuit: (plays[leadSeat]?.card.suit ?? '♠') as Suit,
+            winSuit: (plays[winner]?.card.suit ?? '♠') as Suit,
+            faceCount: tIdx % 3 === 0 ? 2 : 1,
+            plays,
+          };
+        });
+        base = {
+          ...dealt,
+          phase: 'result',
+          round: 10,
+          notice: isPlayoffPreview ? '全11局（プレーオフ含む）が終了しました。' : '全10局が終了しました。',
+          matchScores: cumScores,
+          matchRatingRounds: previewRounds,
+          players: dealt.players.map((pl, idx) => ({ ...pl, score: cumScores[idx] })),
+          lastResult: {
+            round: 10,
+            made: true,
+            points: 16,
+            bid: 15,
+            suit: '♠',
+            solo: false,
+            nap: 0,
+            deputy: 2,
+            unit: 6,
+            mult: 1,
+            allianceKittyPoints: 1,
+            scoreChanges: lastRound.scoreChanges ?? [0, 0, 0, 0, 0],
+            matchScores: cumScores,
+            playerPoints: [8, 2, 8, 1, 1],
+            tricksWonBySeat: [4, 1, 3, 1, 1],
+            tricksByWinSuitBySeat: Array.from({ length: 5 }, () => ({ ...emptySuitCounts })),
+            tricksByLeadSuitBySeat: Array.from({ length: 5 }, () => ({ ...emptySuitCounts })),
+            totalTricks: 10,
+            replayAllLast: false,
+            allTakeLoss: false,
+            playoff: false,
+            playoffCount: isPlayoffPreview ? 1 : 0,
+            isMatchOver: true,
+            declarationDeltas: lastRound.declarationDeltas ?? [0, 0, 0, 0, 0],
+            blunderDeltas: [0, 0, 0, 0, 0],
+            blunders: [],
+            ratingChanges: previewRatingChanges,
+            placements: previewRatingChanges.map(rc => rc.placement),
+            roundHands,
+            roundTrickLogs,
+          },
+        };
       }
     } catch {}
     return base;
@@ -330,14 +557,41 @@ export function GameTable({
   const [callRank, setCallRank] = useState<Rank>('A');
   const [selectedPlayCardId, setSelectedPlayCardId] = useState<string | null>(null);
   const [resultDetailOpen, setResultDetailOpen] = useState(false);
-  const [resultDetailTab, setResultDetailTab] = useState<'hands' | 'tricks'>('hands');
-  const roundHistoryRef = useRef<PastGameRoundRecord[]>([]);
-  const roundKeysRef = useRef<Set<string>>(new Set());
-  const recordedMatchRef = useRef(false);
-  const learnedRoundKeyRef = useRef<string | null>(null);
+  const [resultDetailTab, setResultDetailTab] = useState<'rating' | 'hands' | 'tricks'>('hands');
+  const roundHistoryRef = useRef<PastGameRoundRecord[]>(
+    restoredComOnMountRef.current?.roundHistory ? restoredComOnMountRef.current.roundHistory.slice() : [],
+  );
+  const roundKeysRef = useRef<Set<string>>(
+    new Set(restoredComOnMountRef.current?.roundKeys || []),
+  );
+  const recordedMatchRef = useRef(Boolean(restoredComOnMountRef.current?.recordedMatch));
+  const learnedRoundKeyRef = useRef<string | null>(restoredComOnMountRef.current?.learnedRoundKey ?? null);
   const lastOnlineMatchIdRef = useRef<string | null>(null);
-  const postDiscardMyHandRef = useRef<{ dealKey: string; hand: string[] } | null>(null);
-  const matchPeakTrophyRef = useRef<PeakTrophyRecord | undefined>(undefined);
+  const postDiscardMyHandRef = useRef<{ dealKey: string; hand: string[] } | null>(
+    restoredComOnMountRef.current?.postDiscardMyHand ?? null,
+  );
+  const matchPeakTrophyRef = useRef<PeakTrophyRecord | undefined>(
+    restoredComOnMountRef.current?.matchPeakTrophy ?? undefined,
+  );
+  const matchEliteTrophiesRef = useRef<PeakTrophyRecord[]>(
+    restoredComOnMountRef.current?.matchEliteTrophies ? restoredComOnMountRef.current.matchEliteTrophies.slice() : [],
+  );
+  const eliteTrophyRoundKeysRef = useRef<Set<string>>(
+    new Set(restoredComOnMountRef.current?.eliteTrophyRoundKeys || []),
+  );
+  const comMatchIdRef = useRef<string>(
+    restoredComOnMountRef.current?.comMatchId || createComMatchId(),
+  );
+  const comRevisionRef = useRef<number>(
+    restoredComOnMountRef.current?.revision ?? 0,
+  );
+  const comSavedAtRef = useRef<number>(
+    restoredComOnMountRef.current?.savedAt ?? Date.now(),
+  );
+  const lastPersistedComStateRef = useRef<MatchState | null>(
+    restoredComOnMountRef.current ? comState : null,
+  );
+  const [comSaveConflict, setComSaveConflict] = useState<string | null>(null);
 
   useEffect(() => {
     const mid = mode === 'online' ? (onlineSession?.matchId ?? null) : null;
@@ -348,6 +602,8 @@ export function GameTable({
       recordedMatchRef.current = false;
       postDiscardMyHandRef.current = null;
       matchPeakTrophyRef.current = undefined;
+      matchEliteTrophiesRef.current = [];
+      eliteTrophyRoundKeysRef.current.clear();
     }
   }, [mode, onlineSession?.matchId]);
 
@@ -437,6 +693,7 @@ export function GameTable({
         result: s.result || null,
         matchRatingRounds: Array.isArray(s.matchRatingRounds) ? s.matchRatingRounds : null,
         playoff: !!s.playoff,
+        playoffCount: Number(s.playoffCount) || 0,
       };
     }
 
@@ -487,6 +744,7 @@ export function GameTable({
         result: null,
         matchRatingRounds: null as any[] | null,
         playoff: false,
+        playoffCount: 0,
       };
     }
 
@@ -567,6 +825,7 @@ export function GameTable({
       result: comState.lastResult,
       matchRatingRounds: comState.matchRatingRounds || [],
       playoff: comState.playoff,
+      playoffCount: comState.playoffCount || 0,
     };
   }, [mode, onlineSession, comState, effectiveComRating]);
 
@@ -673,6 +932,65 @@ export function GameTable({
     () => peakStandings.find(s => s.seat === mySeat) ?? null,
     [peakStandings, mySeat],
   );
+
+  const fullRatingRounds = useMemo<RoundRatingRecord[]>(() => {
+    if (Array.isArray(viewState.matchRatingRounds) && viewState.matchRatingRounds.length > 0) {
+      return viewState.matchRatingRounds.map((r: any) => ({
+        round: Number(r.round) || 1,
+        nap: Number(r.nap) || 0,
+        deputy: typeof r.deputy === 'number' ? r.deputy : (Number(r.nap) || 0),
+        solo: Boolean(r.solo),
+        bid: Number(r.bid) || 13,
+        suit: (r.suit || '♠') as BidSuit,
+        made: Boolean(r.made),
+        points: Number(r.points) || 0,
+        allTakeLoss: Boolean(r.allTakeLoss),
+        ...(Array.isArray(r.declarationDeltas) ? { declarationDeltas: r.declarationDeltas } : {}),
+        ...(Array.isArray(r.blunderDeltas) ? { blunderDeltas: r.blunderDeltas } : {}),
+        ...(Array.isArray(r.blunders) ? { blunders: r.blunders } : {}),
+        ...(typeof r.mult === 'number' ? { mult: r.mult } : {}),
+        ...(Array.isArray(r.scoreChanges) ? { scoreChanges: r.scoreChanges } : {}),
+        ...(r.allLastReplay ? { allLastReplay: true } : {}),
+      }));
+    }
+    return completedRatingRounds.map((r, idx) => ({
+      round: Number(r.round) || idx + 1,
+      nap: r.nap,
+      deputy: r.deputy,
+      solo: Boolean(r.solo),
+      bid: r.bid,
+      suit: r.suit || '♠',
+      made: Boolean(r.made),
+      points: Number(r.points) || 0,
+      allTakeLoss: Boolean(r.allTakeLoss),
+    }));
+  }, [viewState.matchRatingRounds, completedRatingRounds]);
+
+  const matchResultRows = useMemo(() => {
+    const scores = Array.isArray(viewState.result?.matchScores)
+      ? viewState.result.matchScores
+      : viewState.players.map(p => p.score);
+    return buildMatchResultRows(
+      viewState.players,
+      scores,
+      viewState.phase === 'result' && Array.isArray(viewState.result?.ratingChanges)
+        ? viewState.result.ratingChanges
+        : null,
+      peakStandings,
+      Array.isArray(viewState.result?.placements) ? viewState.result.placements : null,
+    );
+  }, [viewState.players, viewState.result, viewState.phase, peakStandings]);
+
+  const matchRatingTimeline = useMemo(
+    () => (viewState.phase === 'result' ? buildMatchRatingTimeline(fullRatingRounds, viewState.players.map(p => p.name)) : []),
+    [viewState.phase, fullRatingRounds, viewState.players],
+  );
+  const totalPlayedRounds = Math.max(
+    matchRatingTimeline.length,
+    viewState.playoffCount > 0 ? 10 + viewState.playoffCount : viewState.round,
+  );
+  const endedWithPlayoff =
+    viewState.phase === 'result' && (viewState.playoffCount > 0 || matchRatingTimeline.length > 10);
 
   const lastAuctionKeyRef = useRef<string>('');
   const [bidLockUntilMs, setBidLockUntilMs] = useState<number>(0);
@@ -787,7 +1105,9 @@ export function GameTable({
   useEffect(() => {
     setDiscardSet(new Set());
     setSelectedPlayCardId(null);
-    if (viewState.phase !== 'round-result' && viewState.phase !== 'result') {
+    if (viewState.phase === 'result') {
+      setResultDetailTab('rating');
+    } else if (viewState.phase !== 'round-result') {
       setResultDetailOpen(false);
       setResultDetailTab('hands');
     }
@@ -1406,10 +1726,51 @@ export function GameTable({
         if (!alreadySnapped) {
           soundFX.playCardSnap();
         }
+        if (!isPreviewMode) {
+          const selfActor = viewState.players[mySeat];
+          const roleKind = getCanonicalRoleCardKind(ev.card, viewState.contract?.suit);
+          if (roleKind && selfActor && !selfActor.bot) {
+            setActiveEffectCutIn({
+              kind: 'role_card',
+              key: Date.now() + Math.random(),
+              actorName: selfActor.name,
+              roleKind,
+              cardLabel: `${ev.card.suit}${ev.card.rank}`,
+              equippedItemId: equippedCosmetics?.roleCardEffectId ?? null,
+            });
+          }
+        }
       } else if (ev.type === 'opponent-card-play') {
         soundFX.playOpponentCardPlay(ev.options);
+        if (!isPreviewMode) {
+          const oppActor = viewState.players[ev.seat];
+          const roleKind = getCanonicalRoleCardKind(ev.card, viewState.contract?.suit);
+          if (roleKind && oppActor && !oppActor.bot) {
+            setActiveEffectCutIn({
+              kind: 'role_card',
+              key: Date.now() + Math.random(),
+              actorName: oppActor.name,
+              roleKind,
+              cardLabel: `${ev.card.suit}${ev.card.rank}`,
+              equippedItemId: null,
+            });
+          }
+        }
       } else if (ev.type === 'deputy-reveal') {
         soundFX.playRevealDeputy();
+        if (!isPreviewMode && viewState.contract && !viewState.contract.solo && viewState.contract.revealedCall) {
+          const depSeat = viewState.contract.deputy;
+          const depPlayer = depSeat >= 0 ? viewState.players[depSeat] : null;
+          if (depPlayer && !depPlayer.bot) {
+            setActiveEffectCutIn({
+              kind: 'deputy_reveal',
+              key: Date.now() + Math.random(),
+              actorName: depPlayer.name,
+              callCardId: viewState.contract.call?.id || '',
+              equippedItemId: depSeat === mySeat ? (equippedCosmetics?.deputyRevealId ?? null) : null,
+            });
+          }
+        }
       } else if (ev.type === 'trick-end') {
         soundFX.playTrickEnd(ev.outcome, ev.delaySec);
       } else if (ev.type === 'opponent-leave') {
@@ -1432,12 +1793,106 @@ export function GameTable({
     viewState.contract,
     viewState.players,
     viewState.myHand,
+    isPreviewMode,
+    equippedCosmetics?.roleCardEffectId,
+    equippedCosmetics?.deputyRevealId,
+  ]);
+
+  // Cosmetic Effect: 17+ Bid Cut-in (only on live new bid for human player; COM skipped; skips initial load/reconnect)
+  const prevCutinBidRef = useRef<{ dealKey: string; num: number; suit: string; player: number } | null>(null);
+  useEffect(() => {
+    if (isPreviewMode) return;
+    if (viewState.phase !== 'auction' || !viewState.auction) {
+      prevCutinBidRef.current = null;
+      return;
+    }
+    const dealKey = `${mode}:${onlineSession?.matchId || comMatchIdRef.current}:${viewState.round}:${viewState.dealSeq}:${viewState.playoff ? 1 : 0}`;
+    const h = viewState.auction.high;
+    const prev = prevCutinBidRef.current;
+    if (!prev || prev.dealKey !== dealKey) {
+      prevCutinBidRef.current = { dealKey, num: h.num, suit: h.suit, player: h.player };
+      return;
+    }
+    if (h.num !== prev.num || h.suit !== prev.suit || h.player !== prev.player) {
+      prevCutinBidRef.current = { dealKey, num: h.num, suit: h.suit, player: h.player };
+      if (h.num >= 17 && h.player >= 0) {
+        const bidder = viewState.players[h.player];
+        if (bidder && !bidder.bot) {
+          setActiveEffectCutIn({
+            kind: 'bid_cutin',
+            key: Date.now() + Math.random(),
+            actorName: bidder.name,
+            bidNum: h.num,
+            bidSuit: h.suit,
+            solo: Boolean(h.solo),
+            equippedItemId: h.player === mySeat ? (equippedCosmetics?.bidCutinId ?? null) : null,
+          });
+        }
+      }
+    }
+  }, [
+    isPreviewMode,
+    mode,
+    onlineSession?.matchId,
+    viewState.phase,
+    viewState.round,
+    viewState.dealSeq,
+    viewState.playoff,
+    viewState.auction?.high?.num,
+    viewState.auction?.high?.suit,
+    viewState.auction?.high?.player,
+    viewState.auction?.high?.solo,
+    viewState.players,
+    mySeat,
+    equippedCosmetics?.bidCutinId,
+  ]);
+
+  // Cosmetic Effect: 20-Bid Made Victory Motion (once per round, human Napoleon only)
+  const lastVictoryMotionKeyRef = useRef<string>('');
+  useEffect(() => {
+    if (isPreviewMode) return;
+    if (viewState.phase !== 'round-result' && viewState.phase !== 'result') {
+      setActiveVictoryMotion(null);
+      return;
+    }
+    const r = viewState.result;
+    if (!r) return;
+    const bidNum = Number(r.bid) || 0;
+    const made = Boolean(r.made) && !Boolean(r.allTakeLoss);
+    const napSeat = typeof r.nap === 'number' ? r.nap : (viewState.contract?.nap ?? -1);
+    const napPlayer = napSeat >= 0 ? viewState.players[napSeat] : null;
+    const key = `${mode}:${onlineSession?.matchId || comMatchIdRef.current}:${viewState.round}:${viewState.dealSeq}:${r.round}`;
+    if (bidNum === 20 && made && napPlayer && !napPlayer.bot && lastVictoryMotionKeyRef.current !== key) {
+      lastVictoryMotionKeyRef.current = key;
+      setActiveVictoryMotion({
+        key: Date.now(),
+        winnerName: napPlayer.name,
+        suitLabel: `20${r.suit || ''}`,
+        solo: Boolean(r.solo),
+        equippedVictoryMotionId: napSeat === mySeat ? (equippedCosmetics?.victoryMotionId ?? null) : null,
+      });
+    }
+  }, [
+    isPreviewMode,
+    mode,
+    onlineSession?.matchId,
+    viewState.phase,
+    viewState.round,
+    viewState.dealSeq,
+    viewState.result,
+    viewState.contract?.nap,
+    viewState.players,
+    mySeat,
+    equippedCosmetics?.victoryMotionId,
   ]);
 
   // Track round completions & final match saving (both COM & Online)
   useEffect(() => {
     const r = viewState.result;
     if (!r) return;
+    if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('preview')) {
+      return;
+    }
     if (viewState.phase === 'round-result' || viewState.phase === 'result') {
       soundFX.playRoundResult(Boolean(r.made));
     }
@@ -1504,6 +1959,13 @@ export function GameTable({
         mode: gameMode,
       });
       matchPeakTrophyRef.current = updateMatchPeakTrophy(matchPeakTrophyRef.current, candidate);
+      if (candidate && isElitePeakTrophy(candidate)) {
+        const eliteKey = buildRoundRecordKey(candidate.round, viewState.dealSeq);
+        if (!eliteTrophyRoundKeysRef.current.has(eliteKey)) {
+          eliteTrophyRoundKeysRef.current.add(eliteKey);
+          matchEliteTrophiesRef.current = appendMatchEliteTrophy(matchEliteTrophiesRef.current, candidate);
+        }
+      }
     };
 
     if (mode === 'com' && comState.lastResult) {
@@ -1539,7 +2001,7 @@ export function GameTable({
         recordedMatchRef.current = true;
         const myRC = lr.ratingChanges[0];
         onSavePastGame({
-          id: `com-${Date.now()}`,
+          id: `com-${comMatchIdRef.current}`,
           endedAt: Date.now(),
           mode: 'com',
           scores: lr.matchScores,
@@ -1552,6 +2014,7 @@ export function GameTable({
           ...(typeof myRC.peakDelta === 'number' ? { peakDelta: myRC.peakDelta } : {}),
           ratingFormulaVersion: 2,
           ...(matchPeakTrophyRef.current ? { peakTrophy: matchPeakTrophyRef.current } : {}),
+          ...(matchEliteTrophiesRef.current.length > 0 ? { eliteTrophies: matchEliteTrophiesRef.current } : {}),
         });
       }
     } else if (mode === 'online' && onlineSession && (viewState.phase === 'round-result' || viewState.phase === 'result')) {
@@ -1581,10 +2044,73 @@ export function GameTable({
           ...(typeof myRC?.peakDelta === 'number' ? { peakDelta: myRC.peakDelta } : {}),
           ratingFormulaVersion: 2,
           ...(matchPeakTrophyRef.current ? { peakTrophy: matchPeakTrophyRef.current } : {}),
+          ...(matchEliteTrophiesRef.current.length > 0 ? { eliteTrophies: matchEliteTrophiesRef.current } : {}),
         });
       }
     }
   }, [viewState.phase, viewState.result, viewState.dealSeq]);
+
+  // Synchronous COM match persistence on every state commit (excluding ?preview= URLs)
+  useEffect(() => {
+    if (mode !== 'com' || isPreviewMode || comSaveConflict) return;
+    if (comState.phase === 'result') {
+      clearComMatchSave(comMatchIdRef.current);
+      onComSaveChange?.();
+      return;
+    }
+    if (lastPersistedComStateRef.current === comState) {
+      return;
+    }
+    lastPersistedComStateRef.current = comState;
+    const expectedPrev = comRevisionRef.current > 0 ? comRevisionRef.current : null;
+    const nextRevision = comRevisionRef.current + 1;
+    const now = Date.now();
+    const res = saveComMatchSave(
+      {
+        schemaVersion: 1,
+        comMatchId: comMatchIdRef.current,
+        revision: nextRevision,
+        savedAt: comSavedAtRef.current,
+        updatedAt: now,
+        matchState: comState,
+        roundHistory: roundHistoryRef.current,
+        roundKeys: Array.from(roundKeysRef.current),
+        recordedMatch: recordedMatchRef.current,
+        learnedRoundKey: learnedRoundKeyRef.current,
+        postDiscardMyHand: postDiscardMyHandRef.current,
+        matchPeakTrophy: matchPeakTrophyRef.current ?? null,
+        matchEliteTrophies: matchEliteTrophiesRef.current,
+        eliteTrophyRoundKeys: Array.from(eliteTrophyRoundKeysRef.current),
+      },
+      expectedPrev,
+      { now },
+    );
+    if (res.ok) {
+      comRevisionRef.current = nextRevision;
+      onComSaveChange?.();
+    } else if (res.conflict) {
+      setComSaveConflict(res.reason);
+    }
+  }, [mode, isPreviewMode, comState, comSaveConflict, onComSaveChange]);
+
+  // Detect external tab updates to nap_com_match_v1 so multi-tab sessions cannot double-play
+  useEffect(() => {
+    if (mode !== 'com' || isPreviewMode) return;
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key !== COM_MATCH_SAVE_KEY) return;
+      const loaded = loadComMatchSave();
+      if (loaded.status === 'valid') {
+        const p = loaded.payload;
+        if (p.comMatchId !== comMatchIdRef.current) {
+          setComSaveConflict('別のタブで別のCOM戦が保存されたため、このタブの自動保存を停止しました');
+        } else if (p.revision > comRevisionRef.current) {
+          setComSaveConflict('別のタブで対局が進められたため、二重操作防止のため自動保存を停止しました');
+        }
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [mode, isPreviewMode]);
 
   // Helper: Send action to COM engine OR Online WebSocket
   const sendAction = (action: any) => {
@@ -1656,6 +2182,16 @@ export function GameTable({
       roundKeysRef.current.clear();
       postDiscardMyHandRef.current = null;
       matchPeakTrophyRef.current = undefined;
+      matchEliteTrophiesRef.current = [];
+      eliteTrophyRoundKeysRef.current.clear();
+      if (!isPreviewMode) {
+        clearComMatchSave(comMatchIdRef.current);
+      }
+      comMatchIdRef.current = createComMatchId();
+      comRevisionRef.current = 0;
+      comSavedAtRef.current = Date.now();
+      lastPersistedComStateRef.current = null;
+      setComSaveConflict(null);
       setComState(
         createMatchState(
           [profile?.id || 'あなた', 'COM 1', 'COM 2', 'COM 3', 'COM 4'],
@@ -1807,6 +2343,7 @@ export function GameTable({
   };
 
   const handleSendStamp = (stamp: BankaraStamp) => {
+    if (!effectiveLoadoutIds.includes(stamp.id)) return;
     const now = Date.now();
     if (now < stampCooldownUntil) return;
     setStampCooldownUntil(now + STAMP_COOLDOWN_MS);
@@ -1823,8 +2360,18 @@ export function GameTable({
     }
   };
 
+  const currentMatchKey =
+    mode === 'com'
+      ? `com-${comMatchIdRef.current}`
+      : onlineSession?.matchId
+        ? `online-${onlineSession.matchId}`
+        : '';
+
   return (
     <div className="h-[100dvh] max-w-6xl mx-auto px-2 sm:px-6 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] flex flex-col overflow-hidden select-none relative">
+      <VictoryMotion payload={activeVictoryMotion} onSkip={skipVictoryMotion} />
+      <EffectCutIn payload={activeEffectCutIn} onSkip={skipEffectCutIn} />
+
       {/* Non-blocking Bankara Voiced Stamp Cut-In Banner */}
       {activeStampCutIn && (
         <div
@@ -1832,21 +2379,16 @@ export function GameTable({
           role="status"
           aria-live="polite"
           data-testid="bankara-stamp-cutin"
-          className="bankara-cutin-banner fixed left-1/2 top-12 sm:top-14 z-50 pointer-events-none flex items-center gap-3 px-4 py-2 rounded-xl border-2 bg-gradient-to-r from-[#071813]/96 via-[#102e24]/96 to-[#071813]/96 shadow-[0_18px_40px_rgba(0,0,0,0.72)] max-w-[min(92vw,360px)]"
+          className="bankara-cutin-banner fixed left-1/2 top-12 sm:top-14 z-50 pointer-events-none flex items-center gap-3 px-3.5 py-2 rounded-xl border-2 bg-gradient-to-r from-[#071813]/96 via-[#102e24]/96 to-[#071813]/96 shadow-[0_18px_40px_rgba(0,0,0,0.72)] max-w-[min(92vw,360px)]"
           style={{ borderColor: activeStampCutIn.stamp.accentHex }}
         >
-          <div
-            className="w-9 h-9 rounded border-2 flex items-center justify-center font-display text-xs font-extrabold tracking-tight shrink-0 bg-[#2d1010]/90 text-[#ffe6c4]"
-            style={{ borderColor: activeStampCutIn.stamp.accentHex }}
-          >
-            {activeStampCutIn.stamp.seal}
-          </div>
+          <StampArtwork stampId={activeStampCutIn.stamp.id} size="md" />
           <div className="min-w-0 pr-1">
             <div className="text-[10px] font-bold text-[#c7d7cf] leading-none truncate">
               {activeStampCutIn.name}
             </div>
             <div
-              className="text-sm sm:text-base font-black tracking-wide leading-tight mt-0.5 whitespace-nowrap"
+              className="text-sm sm:text-base font-black tracking-wide leading-tight mt-0.5 truncate"
               style={{ color: activeStampCutIn.stamp.accentHex }}
             >
               {activeStampCutIn.stamp.text}
@@ -1923,20 +2465,40 @@ export function GameTable({
         </div>
       )}
 
+      {/* Multi-Tab COM Save Conflict Warning */}
+      {mode === 'com' && comSaveConflict && (
+        <div
+          role="alert"
+          data-testid="com-save-conflict-banner"
+          className="shrink-0 mb-1 px-3 py-1.5 rounded-lg border border-[#ff8b7b]/60 bg-[#361714] flex items-center justify-between gap-2 text-xs text-[#ffd2c8]"
+        >
+          <span>{comSaveConflict}</span>
+          <button
+            type="button"
+            onClick={handleSafeReload}
+            className="px-2.5 py-1 rounded bg-[#e1bc70] text-[#0c2019] font-bold text-[11px] whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            最新状態を読み込む
+          </button>
+        </div>
+      )}
+
       {/* Compact Top Bar — Unboxed Typographic Metadata */}
-      <header className="min-h-[44px] shrink-0 flex items-center justify-between gap-1.5 border-b border-white/10">
-        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+      <header className="min-h-[44px] shrink-0 flex items-center justify-between gap-1 border-b border-white/10">
+        <div className="flex items-center gap-1.5 sm:gap-3 min-w-0 overflow-hidden">
           <button
             type="button"
             onClick={handleRequestLeave}
-            className="min-h-[40px] flex items-center gap-1 pr-1.5 text-xs font-medium text-[#cbd8d1] hover:text-white transition-colors whitespace-nowrap shrink-0"
+            className="min-h-[40px] flex items-center gap-1 pr-1 text-xs font-medium text-[#cbd8d1] hover:text-white transition-colors whitespace-nowrap shrink-0"
           >
             <ArrowLeft className="w-4 h-4" />
-            <span className="hidden xs:inline sm:inline">メニュー</span>
+            <span className="hidden sm:inline">メニュー</span>
           </button>
-          <div className="text-xs text-[#9cb0a5] flex items-center gap-1.5 sm:gap-2 min-w-0">
+          <div className="text-xs text-[#9cb0a5] flex items-center gap-1.5 sm:gap-2 min-w-0 overflow-hidden">
             <span className="font-mono-num font-bold text-white shrink-0">
-              第{viewState.round}局{viewState.playoff ? '（PO）' : viewState.round >= 10 ? '（AL）' : ''}
+              {viewState.playoff || endedWithPlayoff
+                ? `第10局（PO${viewState.playoffCount > 1 ? viewState.playoffCount : ''}）`
+                : `第${viewState.round}局${viewState.round >= 10 ? '（AL）' : ''}`}
             </span>
             {viewState.mult > 1 && (
               <>
@@ -1950,8 +2512,8 @@ export function GameTable({
                 </span>
               </>
             )}
-            <span className={`text-[#567164] shrink-0 ${viewState.mult > 1 ? 'hidden sm:inline' : ''}`}>·</span>
-            <span className={`truncate min-w-0 ${viewState.mult > 1 ? 'hidden sm:inline' : ''}`}>
+            <span className="hidden sm:inline text-[#567164] shrink-0">·</span>
+            <span className="hidden sm:inline truncate min-w-0">
               {mode === 'online' ? (onlineSession?.mode === 'ranked' ? 'レート戦' : '友人戦') : 'COM戦'}
             </span>
             <span className="hidden sm:inline text-[#567164] shrink-0">·</span>
@@ -1965,18 +2527,19 @@ export function GameTable({
           </div>
         </div>
 
-        <div className="flex items-center gap-1 sm:gap-2.5 shrink-0">
+        <div className="flex items-center gap-0.5 sm:gap-2.5 shrink-0">
           {mode === 'com' && (
             <button
               type="button"
               onClick={() => setFastMode(f => !f)}
-              title="思考速度切替"
-              className={`min-h-[36px] flex items-center gap-1 px-2 py-1 rounded text-[11px] font-semibold transition-colors whitespace-nowrap ${
+              title={fastMode ? '思考速度: 高速（クリックで通常）' : '思考速度: 通常（クリックで高速）'}
+              aria-label={fastMode ? '思考速度: 高速' : '思考速度: 通常'}
+              className={`min-h-[36px] min-w-[28px] sm:min-w-0 flex items-center justify-center gap-1 px-1 sm:px-2 py-1 rounded text-[11px] font-semibold transition-colors whitespace-nowrap ${
                 fastMode ? 'bg-[#e1bc70]/20 text-[#f4d78e]' : 'text-[#b5c7bd] hover:text-white'
               }`}
             >
               <Zap className="w-3.5 h-3.5" />
-              {fastMode ? '高速' : '通常'}
+              <span className="hidden sm:inline">{fastMode ? '高速' : '通常'}</span>
             </button>
           )}
           <button
@@ -1984,7 +2547,7 @@ export function GameTable({
             onClick={() => setTrackerOpen(o => !o)}
             aria-label="残札確認"
             aria-expanded={trackerOpen}
-            className={`min-h-[36px] flex items-center justify-center gap-1 px-2 rounded text-xs transition-colors whitespace-nowrap ${
+            className={`min-h-[36px] flex items-center justify-center gap-1 px-1.5 sm:px-2 rounded text-xs transition-colors whitespace-nowrap ${
               trackerOpen ? 'bg-[#e1bc70]/20 text-[#f4d78e]' : 'text-[#cbd8d1] hover:text-white'
             }`}
           >
@@ -1997,22 +2560,22 @@ export function GameTable({
             data-testid="open-peak-ranking-btn"
             onClick={() => setPeakRankingOpen(true)}
             aria-label="最高成功宣言ランキング"
-            className={`min-h-[36px] min-w-[36px] flex items-center justify-center gap-1 px-1.5 rounded text-xs transition-colors whitespace-nowrap cursor-pointer ${
+            className={`min-h-[36px] min-w-[30px] sm:min-w-[36px] flex items-center justify-center gap-1 px-1 sm:px-1.5 rounded text-xs transition-colors whitespace-nowrap cursor-pointer ${
               peakRankingOpen ? 'bg-[#e1bc70]/20 text-[#f4d78e]' : 'text-[#cbd8d1] hover:text-white'
             }`}
           >
             <Trophy className="w-4 h-4 text-[#e1bc70]" />
             <span className="hidden sm:inline">宣言順位</span>
           </button>
-          <button type="button" onClick={onOpenLogs} aria-label="ログ" className="min-h-[36px] min-w-[36px] flex items-center justify-center gap-1 px-1.5 text-xs text-[#cbd8d1] hover:text-white whitespace-nowrap">
+          <button type="button" onClick={onOpenLogs} aria-label="ログ" className="min-h-[36px] min-w-[30px] sm:min-w-[36px] flex items-center justify-center gap-1 px-1 sm:px-1.5 text-xs text-[#cbd8d1] hover:text-white whitespace-nowrap">
             <ScrollText className="w-4 h-4 text-[#e1bc70]" />
             <span className="hidden sm:inline">ログ</span>
           </button>
-          <button type="button" onClick={onOpenRules} aria-label="ルール" className="min-h-[36px] min-w-[36px] flex items-center justify-center gap-1 px-1.5 text-xs text-[#cbd8d1] hover:text-white whitespace-nowrap">
+          <button type="button" onClick={onOpenRules} aria-label="ルール" className="min-h-[36px] min-w-[30px] sm:min-w-[36px] flex items-center justify-center gap-1 px-1 sm:px-1.5 text-xs text-[#cbd8d1] hover:text-white whitespace-nowrap">
             <BookOpen className="w-4 h-4 text-[#e1bc70]" />
             <span className="hidden sm:inline">ルール</span>
           </button>
-          <button type="button" onClick={onToggleMute} aria-label={muted ? '音声オン' : '音声オフ'} className="min-h-[36px] min-w-[36px] flex items-center justify-center text-[#cbd8d1] hover:text-white">
+          <button type="button" onClick={onToggleMute} aria-label={muted ? '音声オン' : '音声オフ'} className="min-h-[36px] min-w-[30px] sm:min-w-[36px] flex items-center justify-center text-[#cbd8d1] hover:text-white">
             {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4 text-[#e1bc70]" />}
           </button>
           <span className="text-[11px] sm:text-xs font-bold text-[#f4d78e] whitespace-nowrap pl-0.5">
@@ -2118,15 +2681,13 @@ export function GameTable({
                     key={`${idx}-${seatStamps[idx].at}`}
                     role="status"
                     data-testid={`seat-stamp-${idx}`}
-                    className={`bankara-stamp-seat bankara-stamp-${seatStamps[idx].stamp.effect} absolute -top-10 left-1/2 z-40 flex items-center gap-1.5 px-2.5 py-1 rounded-lg border-2 bg-[#081d17]/95 text-[11px] font-black whitespace-nowrap shadow-[0_10px_24px_rgba(0,0,0,0.65)] pointer-events-none`}
+                    className={`bankara-stamp-seat bankara-stamp-${seatStamps[idx].stamp.effect} absolute -top-11 left-1/2 z-40 flex items-center gap-1.5 px-2 py-1 rounded-lg border-2 bg-[#081d17]/95 text-[11px] font-black whitespace-nowrap shadow-[0_10px_24px_rgba(0,0,0,0.65)] pointer-events-none`}
                     style={{
                       borderColor: seatStamps[idx].stamp.accentHex,
                       color: seatStamps[idx].stamp.accentHex,
                     }}
                   >
-                    <span className="px-1 py-0.5 rounded bg-[#361414] border border-[#e1bc70]/50 text-[9px] font-display font-bold text-[#ffe6c4] leading-none">
-                      {seatStamps[idx].stamp.seal}
-                    </span>
+                    <StampArtwork stampId={seatStamps[idx].stamp.id} size="xs" />
                     <span>{seatStamps[idx].stamp.text}</span>
                   </div>
                 )}
@@ -2290,10 +2851,10 @@ export function GameTable({
                 <div className="px-4 sm:px-5 py-3.5 border-b border-[#e1bc70]/25 bg-[#071813]/85 flex items-center justify-between gap-2">
                   <div>
                     <p className="font-display text-[10px] tracking-[0.22em] uppercase text-[#e1bc70]/85 leading-none">
-                      ALL-LAST BRIEFING
+                      {viewState.playoff ? 'PLAYOFF BRIEFING' : 'ALL-LAST BRIEFING'}
                     </p>
                     <h2 id="all-last-confirm-title" className="font-display text-lg sm:text-xl font-bold text-white leading-tight mt-0.5">
-                      オーラス 競り前確認
+                      {viewState.playoff ? 'プレーオフ 競り前確認' : 'オーラス 競り前確認'}
                     </h2>
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
@@ -2311,7 +2872,7 @@ export function GameTable({
                     )}
                     {viewState.playoff && (
                       <span className="px-2 py-0.5 rounded bg-[#f59e0b]/20 border border-[#f59e0b]/50 text-[#fcd34d] text-[11px] font-bold">
-                        延長戦
+                        {viewState.playoffCount > 1 ? `延長第${viewState.playoffCount}戦` : '延長戦'}
                       </span>
                     )}
                     <span className="px-2 py-0.5 rounded bg-[#e1bc70]/15 border border-[#e1bc70]/45 text-[#f4d78e] font-mono-num text-[11px] font-bold">
@@ -2352,10 +2913,10 @@ export function GameTable({
                       オーラス最低宣言枚数
                     </div>
                     <div className="grid grid-cols-3 gap-2 sm:gap-2.5">
-                      <div className="rounded-xl border border-[#e1bc70]/35 bg-[#0a231c]/90 p-2 sm:p-3 text-center flex flex-col justify-between">
+                      <div className="rounded-xl border border-[#e1bc70]/35 bg-[#0a231c]/90 px-1.5 py-2 sm:p-3 text-center flex flex-col justify-between">
                         <div>
                           <div className="text-xs sm:text-sm font-extrabold text-white">通常</div>
-                          <div className="text-[9.5px] sm:text-[10px] tracking-tight whitespace-nowrap text-[#9bb3a7] leading-tight mt-0.5">
+                          <div className="text-[9px] sm:text-[10px] tracking-tight whitespace-nowrap text-[#9bb3a7] leading-tight mt-0.5">
                             {isBottomTied ? `${bottomRank}位タイ立ち・上位副官` : '5位立ち・他家副官'}
                           </div>
                         </div>
@@ -2381,10 +2942,10 @@ export function GameTable({
                         </div>
                       </div>
 
-                      <div className="rounded-xl border border-[#83e3b4]/35 bg-[#0a231c]/90 p-2 sm:p-3 text-center flex flex-col justify-between">
+                      <div className="rounded-xl border border-[#83e3b4]/35 bg-[#0a231c]/90 px-1.5 py-2 sm:p-3 text-center flex flex-col justify-between">
                         <div>
                           <div className="text-xs sm:text-sm font-extrabold text-white">組んだら</div>
-                          <div className="text-[9.5px] sm:text-[10px] tracking-tight whitespace-nowrap text-[#9bb3a7] leading-tight mt-0.5">
+                          <div className="text-[9px] sm:text-[10px] tracking-tight whitespace-nowrap text-[#9bb3a7] leading-tight mt-0.5">
                             {isBottomTied ? `${bottomRank}位タイ同士で組む` : '5位立ち・4位副官'}
                           </div>
                         </div>
@@ -2410,10 +2971,10 @@ export function GameTable({
                         </div>
                       </div>
 
-                      <div className="rounded-xl border border-[#83bdff]/35 bg-[#0a231c]/90 p-2 sm:p-3 text-center flex flex-col justify-between">
+                      <div className="rounded-xl border border-[#83bdff]/35 bg-[#0a231c]/90 px-1.5 py-2 sm:p-3 text-center flex flex-col justify-between">
                         <div>
                           <div className="text-xs sm:text-sm font-extrabold text-white">逆組み</div>
-                          <div className="text-[9.5px] sm:text-[10px] tracking-tight whitespace-nowrap text-[#9bb3a7] leading-tight mt-0.5">
+                          <div className="text-[9px] sm:text-[10px] tracking-tight whitespace-nowrap text-[#9bb3a7] leading-tight mt-0.5">
                             {isBottomTied ? `${fourthRank}位タイ立ち・同点副官` : '4位立ち・5位副官'}
                           </div>
                         </div>
@@ -2676,7 +3237,7 @@ export function GameTable({
                       >
                         <div className="flex items-center justify-between gap-2 text-[10px] mb-1">
                           <span className="font-bold text-[#e1bc70]">
-                            オーラス条件（×{s.mult * 2}）
+                            {viewState.playoff ? `プレーオフ条件（×${s.mult * 2}）` : `オーラス条件（×${s.mult * 2}）`}
                           </span>
                           <span className="font-mono-num text-[#b5c7bd] truncate">
                             {s.bottomRank ?? 5}位 {bName}({fmtScore(s.bottomScore)}) / {s.fourthRank ?? 4}位 {fName}({fmtScore(s.fourthScore)})
@@ -3175,12 +3736,16 @@ export function GameTable({
               <h3 className="text-base font-bold text-white">
                 {mode === 'online' && onlineSession?.mode === 'friend'
                   ? '友人戦から離脱しますか？'
-                  : '対局を途中退出しますか？'}
+                  : mode === 'com'
+                    ? 'COM戦を中断・退出しますか？'
+                    : '対局を途中退出しますか？'}
               </h3>
               <p className="text-xs text-[#b5c7bd] mt-2 leading-relaxed">
                 {mode === 'com' ? (
                   <>
-                    COM戦を途中で抜けると敗北扱いとなり、
+                    「一時保存してロビーへ戻る」を選ぶと現在の局・手札を保持したまま
+                    <span className="font-bold text-[#83e3b4]">ペナルティなし</span>
+                    で中断できます（48時間以内に再開必須）。途中退出すると敗北扱いとなり、
                     <span className="font-bold text-[#ffb4a8]">
                       COMレートが {comAbandonOutcome.delta}R 減少
                     </span>
@@ -3208,6 +3773,19 @@ export function GameTable({
                 >
                   対局に戻る
                 </button>
+                {mode === 'com' && onPauseCom && (
+                  <button
+                    type="button"
+                    data-testid="pause-com-save-btn"
+                    onClick={() => {
+                      setConfirmLeaveOpen(false);
+                      onPauseCom();
+                    }}
+                    className="min-h-[44px] px-4 py-2 rounded-lg border border-[#83e3b4]/60 bg-[#103628] hover:bg-[#174836] text-[#c9f3de] font-bold text-xs cursor-pointer"
+                  >
+                    一時保存してロビーへ戻る
+                  </button>
+                )}
                 {mode === 'online' && onlineSession?.mode === 'friend' && onPauseFriend && (
                   <button
                     type="button"
@@ -3222,6 +3800,7 @@ export function GameTable({
                 )}
                 <button
                   type="button"
+                  data-testid="confirm-abandon-btn"
                   onClick={() => {
                     if (mode === 'com' && !recordedMatchRef.current) {
                       recordedMatchRef.current = true;
@@ -3244,7 +3823,11 @@ export function GameTable({
                           : {}),
                         ratingFormulaVersion: 2,
                         ...(matchPeakTrophyRef.current ? { peakTrophy: matchPeakTrophyRef.current } : {}),
+                        ...(matchEliteTrophiesRef.current.length > 0 ? { eliteTrophies: matchEliteTrophiesRef.current } : {}),
                       });
+                    }
+                    if (mode === 'com' && !isPreviewMode) {
+                      clearComMatchSave(comMatchIdRef.current);
                     }
                     setConfirmLeaveOpen(false);
                     onLeave();
@@ -3263,238 +3846,177 @@ export function GameTable({
           <div className="absolute inset-0 z-40 flex items-center justify-center p-3 bg-black/65">
             <div className="w-full max-w-lg max-h-[90dvh] flex flex-col p-4 sm:p-5 rounded-xl border border-[#e1bc70]/45 bg-[#0b231c] text-[#eef4ee] shadow-2xl">
               <div className="flex-1 min-h-0 overflow-y-auto emerald-scroll pr-1">
-              <div className="text-[11px] font-bold text-[#e1bc70]">
-                {viewState.phase === 'result' ? '最終結果' : `第${viewState.result.round}局`}
-              </div>
-              <h2 className="font-display text-2xl font-bold text-white mt-0.5">
-                {viewState.result.allTakeLoss
-                  ? '全部取り負け'
-                  : viewState.result.made
-                    ? 'ナポレオン軍の勝利'
-                    : '連合軍の勝利'}
-              </h2>
-              <p className="text-xs text-[#b5c7bd] mt-1">
-                {viewState.result.bid}{viewState.result.suit}
-                {viewState.result.solo ? '（ひとり立ち）' : ''} · {viewState.result.points}点
-                {viewState.result.allianceKittyPoints ? ` · 捨て札 ${viewState.result.allianceKittyPoints}点` : ''}
-                {(() => {
-                  const roundMult = Number(viewState.result.mult ?? viewState.mult ?? 1);
-                  const isAllLast = viewState.result.round >= 10;
-                  if (roundMult <= 1 && !isAllLast) return null;
-                  const totalMult = roundMult * (isAllLast ? 2 : 1);
-                  return (
-                    <>
-                      {roundMult > 1 ? ` · オールグリーン${roundMult}倍` : ''}
-                      {isAllLast ? ' · オーラス2倍' : ''}
-                      <span className="text-[#f4d78e] font-bold">{`（得点${totalMult}倍）`}</span>
-                    </>
-                  );
-                })()}
-              </p>
-              {viewState.result.made && !viewState.result.allTakeLoss && (viewState.result.solo ? viewState.result.bid >= 15 : viewState.result.bid >= 16) && (() => {
-                if (viewState.result.solo) {
-                  const { napoleon: napBonus, coalition: otherPenalty } = computeSoloHighBidBonuses(viewState.result.bid);
-                  return (
-                    <p className="mt-1.5 text-[11px] font-bold text-[#83e3b4] font-mono-num tabular-nums">
-                      一人立ちボーナス（{viewState.result.bid}勝）：ナポレオン +{napBonus}R / 他全員 {otherPenalty}R
-                    </p>
-                  );
-                }
-                const allyPenalty = viewState.result.bid >= 18 ? -3 : viewState.result.bid === 17 ? -2 : -1;
-                const napBonus = -3 * allyPenalty;
-                return (
-                  <p className="mt-1.5 text-[11px] font-bold text-[#83e3b4] font-mono-num tabular-nums">
-                    高宣言ボーナス（{viewState.result.bid}勝）：ナポレオン +{napBonus}R / 連合軍 各{allyPenalty}R
-                  </p>
-                );
-              })()}
-
-              {/* Personal Linear Mahjong-Style Rating Breakdown Summary on Final Result (COM & Online) */}
-              {viewState.phase === 'result' && Array.isArray(viewState.result.ratingChanges) && (() => {
-                const myRC = viewState.result.ratingChanges[mySeat];
-                if (!myRC) return null;
-                const myAxis = peakStandings.find(s => s.seat === mySeat);
-                const currentRating = mode === 'com' ? effectiveComRating : (profile?.rating ?? 1000);
-                const isFriend = mode === 'online' && onlineSession?.mode === 'friend';
-                const baseD = Number(myRC.baseDelta ?? 0);
-                const scoreD = Number(myRC.scoreDelta ?? 0);
-                const declD = Number(myRC.declarationDelta ?? 0);
-                const peakD = Number(myRC.peakDelta ?? myAxis?.peakDelta ?? 0);
-                const peakDisplay = myRC.peakRole !== undefined
-                  ? formatPeakAxisDisplayText({
-                      peakValue: Number(myRC.peakValue ?? 12),
-                      peakDeclaration: myRC.peakDeclaration ?? null,
-                      peakRole: myRC.peakRole ?? null,
-                      peakSolo: Boolean(myRC.peakSolo),
-                      peakSuit: myRC.peakSuit ?? null,
-                    })
-                  : (myAxis?.displayText ?? '成功なし');
-                const peakDisplayLabel = peakDisplay === '成功なし' ? 'なし' : peakDisplay;
-                const stands = Number(myRC.stands ?? 0);
-                const standWins = Number(myRC.standWins ?? 0);
-                const standLosses = Number(myRC.standLosses ?? 0);
-                const fmtSigned = (n: number) => (n > 0 ? `+${n}` : `${n}`);
-                return (
-                  <div
-                    data-testid="rating-summary-panel"
-                    className="mt-3 px-3.5 py-2.5 rounded-lg border border-[#e1bc70]/35 bg-[#0e2d24] text-xs space-y-1.5"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[#9eb5a9]">
-                        {isFriend ? 'レート試算（フレンド戦）' : mode === 'com' ? 'COMレート変動' : 'レート変動'}
-                      </span>
-                      <div className="font-mono-num tabular-nums font-bold flex items-center gap-2">
-                        {!isFriend && <span className="text-white">R{currentRating}</span>}
-                        <span className={myRC.delta >= 0 ? 'text-[#83e3b4]' : 'text-[#ff9e82]'}>
-                          ({fmtSigned(myRC.delta)} R)
-                        </span>
+              {viewState.phase === 'result' ? (
+                <>
+                  <div className="flex items-end justify-between gap-3">
+                    <div>
+                      <div className="text-[11px] font-bold text-[#e1bc70]">
+                        {totalPlayedRounds > 10 ? `全${totalPlayedRounds}局終了（プレーオフ含む）` : '全10局終了'}
                       </div>
+                      <h2 className="font-display text-2xl font-bold text-white mt-0.5">最終結果</h2>
                     </div>
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-mono-num tabular-nums text-[#cbd8d1]">
-                      <span>
-                        順位点 <strong className={baseD >= 0 ? 'text-[#f4d78e]' : 'text-[#ff9e82]'}>{fmtSigned(baseD)}</strong>
-                      </span>
-                      <span className="text-[#5e786c]" aria-hidden="true">·</span>
-                      <span>
-                        素点(×0.5) <strong className={scoreD >= 0 ? 'text-[#83e3b4]' : 'text-[#ff9e82]'}>{fmtSigned(scoreD)}</strong>
-                      </span>
-                      {declD !== 0 && (
-                        <>
-                          <span className="text-[#5e786c]" aria-hidden="true">·</span>
-                          <span>
-                            高宣言 <strong className={declD >= 0 ? 'text-[#83e3b4]' : 'text-[#ff9e82]'}>{fmtSigned(declD)}</strong>
-                          </span>
-                        </>
-                      )}
-                      <span className="text-[#5e786c]" aria-hidden="true">·</span>
-                      <span>
-                        最高成功宣言{' '}
-                        <strong className={peakD > 0 ? 'text-[#83e3b4]' : peakD < 0 ? 'text-[#ff9e82]' : 'text-[#cbd8d1]'}>
-                          {fmtSigned(peakD)}
-                        </strong>
-                      </span>
-                      {myRC.abandonPenalty < 0 && (
-                        <>
-                          <span className="text-[#5e786c]" aria-hidden="true">·</span>
-                          <span className="text-[#ff9e82]">途中退出 {myRC.abandonPenalty}</span>
-                        </>
-                      )}
-                    </div>
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-[#9eb5a9] font-mono-num tabular-nums">
-                      <span>立ち戦績：{stands}回（{standWins}勝{standLosses}敗）</span>
-                      <span aria-hidden="true" className="text-[#5e786c]">·</span>
-                      <span>
-                        最高成功宣言：<strong className="text-[#f4d78e]">{peakDisplayLabel}</strong>
-                      </span>
+                    <div className="text-right text-xs font-mono-num tabular-nums text-[#9eb5a9] space-y-1">
+                      <div>
+                        {mode === 'online' && onlineSession?.mode === 'friend'
+                          ? 'フレンド戦（レート参考値）'
+                          : `現在レート R${mode === 'com' ? effectiveComRating : (profile?.rating ?? 1000)}`}
+                      </div>
+                      {lastEarnedRewardPoints &&
+                        lastEarnedRewardPoints.matchKey === currentMatchKey &&
+                        lastEarnedRewardPoints.points > 0 && (
+                          <div
+                            data-testid="match-reward-points"
+                            className="inline-block px-2 py-0.5 rounded-md border border-[#83e3b4]/55 bg-[#0f3529] text-[11px] font-extrabold text-[#9cf0c5]"
+                          >
+                            +{lastEarnedRewardPoints.points}ポイント獲得！
+                          </div>
+                        )}
                     </div>
                   </div>
-                );
-              })()}
 
-              <div className="mt-4 space-y-1.5">
-                {viewState.players
-                  .map((pl, idx) => {
-                    const rc = viewState.phase === 'result' && Array.isArray(viewState.result.ratingChanges)
-                      ? viewState.result.ratingChanges[idx]
-                      : null;
-                    const seatAxis = peakStandings.find(s => s.seat === idx);
-                    const peakDisplayRaw = rc && rc.peakRole !== undefined
-                      ? formatPeakAxisDisplayText({
-                          peakValue: Number(rc.peakValue ?? 12),
-                          peakDeclaration: rc.peakDeclaration ?? null,
-                          peakRole: rc.peakRole ?? null,
-                          peakSolo: Boolean(rc.peakSolo),
-                          peakSuit: rc.peakSuit ?? null,
-                        })
-                      : (seatAxis?.displayText ?? '成功なし');
-                    return {
-                      idx,
-                      name: pl.name,
-                      total: Number(viewState.result.matchScores[idx] ?? 0),
-                      delta: Array.isArray(viewState.result.scoreChanges)
-                        ? (typeof viewState.result.scoreChanges[idx] === 'number'
-                          ? viewState.result.scoreChanges[idx]
-                          : viewState.result.scoreChanges[idx]?.delta ?? 0)
-                        : 0,
-                      placement: rc && typeof rc.placement === 'number'
-                        ? rc.placement
-                        : (Array.isArray(viewState.result.placements) && typeof viewState.result.placements[idx] === 'number'
-                          ? viewState.result.placements[idx]
-                          : null),
-                      ratingDelta: rc ? (rc.delta ?? null) : null,
-                      baseDelta: rc ? (rc.baseDelta ?? 0) : null,
-                      scoreDelta: rc ? (rc.scoreDelta ?? 0) : null,
-                      declarationDelta: rc ? Number(rc.declarationDelta ?? 0) : null,
-                      peakDelta: rc ? Number(rc.peakDelta ?? seatAxis?.peakDelta ?? 0) : null,
-                      peakDisplay: peakDisplayRaw === '成功なし' ? 'なし' : peakDisplayRaw,
-                    };
-                  })
-                  .sort((a: { total: number }, b: { total: number }) => b.total - a.total)
-                  .map((row: {
-                    idx: number;
-                    name: string;
-                    total: number;
-                    delta: number;
-                    placement: number | null;
-                    ratingDelta: number | null;
-                    baseDelta: number | null;
-                    scoreDelta: number | null;
-                    declarationDelta: number | null;
-                    peakDelta: number | null;
-                    peakDisplay: string;
-                  }, rank: number) => (
-                    <div
-                      key={row.idx}
-                      className={`px-3 py-2 rounded-lg text-xs ${
-                        row.idx === mySeat ? 'bg-[#123429] border border-[#e1bc70]/35' : 'bg-[#081914]'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className="font-mono-num tabular-nums font-bold text-[#e1bc70]">{row.placement ?? (rank + 1)}位</span>
+                  <div data-testid="final-result-standings" className="mt-4 space-y-2">
+                    <div className="flex items-center justify-between px-3 text-[11px] font-semibold text-[#8da79a]">
+                      <span>順位 / プレイヤー</span>
+                      <div className="flex items-center gap-4">
+                        <span className="w-16 text-right">点数</span>
+                        <span className="w-16 text-right">レート増減</span>
+                      </div>
+                    </div>
+                    {matchResultRows.map(row => (
+                      <div
+                        key={row.seat}
+                        data-testid={`final-result-row-${row.seat}`}
+                        className={`px-3.5 py-2.5 rounded-lg flex items-center justify-between gap-2 text-sm ${
+                          row.seat === mySeat
+                            ? 'bg-[#123429] border border-[#e1bc70]/45'
+                            : 'bg-[#081914] border border-white/8'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <span className="font-mono-num tabular-nums font-bold text-[#e1bc70] w-10 shrink-0">
+                            {row.placement}位{row.isTie ? 'タイ' : ''}
+                          </span>
                           <span className="font-semibold text-white truncate">{row.name}</span>
                         </div>
-                        <div className="flex items-center gap-3 font-mono-num tabular-nums shrink-0">
-                          <span className={row.delta >= 0 ? 'text-[#83e3b4]' : 'text-[#ff9e82]'}>
-                            {row.delta >= 0 ? `+${row.delta}` : row.delta}
+                        <div className="flex items-center gap-4 font-mono-num tabular-nums shrink-0">
+                          <span
+                            className={`w-16 text-right font-bold ${
+                              row.score > 0 ? 'text-[#eef4ee]' : row.score < 0 ? 'text-[#ff9e82]' : 'text-[#cbd8d1]'
+                            }`}
+                          >
+                            {formatSignedInt(row.score)}点
                           </span>
-                          <strong className="text-white w-10 text-right">{row.total}</strong>
-                          {row.ratingDelta !== null && (
-                            <span className={`w-16 text-right font-bold ${row.ratingDelta >= 0 ? 'text-[#f4d78e]' : 'text-[#ff9e82]'}`}>
-                              R{row.ratingDelta >= 0 ? `+${row.ratingDelta}` : row.ratingDelta}
-                            </span>
-                          )}
+                          <span
+                            className={`w-16 text-right font-bold ${
+                              row.ratingDelta === null
+                                ? 'text-[#8da79a]'
+                                : row.ratingDelta > 0
+                                  ? 'text-[#83e3b4]'
+                                  : row.ratingDelta < 0
+                                    ? 'text-[#ff9e82]'
+                                    : 'text-[#cbd8d1]'
+                            }`}
+                          >
+                            {row.ratingDelta === null ? '—' : `${formatSignedInt(row.ratingDelta)}R`}
+                          </span>
                         </div>
                       </div>
-                      {row.ratingDelta !== null && row.baseDelta !== null && row.scoreDelta !== null && (
-                        <div className="mt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[10px] font-mono-num tabular-nums text-[#8da79a]">
-                          <span>最高成功宣言：{row.peakDisplay}</span>
-                          <div className="flex flex-wrap items-center justify-end gap-1.5">
-                            <span>順位 {row.baseDelta >= 0 ? `+${row.baseDelta}` : row.baseDelta}</span>
-                            <span aria-hidden="true">·</span>
-                            <span>素点 {row.scoreDelta >= 0 ? `+${row.scoreDelta}` : row.scoreDelta}</span>
-                            {row.declarationDelta !== null && row.declarationDelta !== 0 && (
-                              <>
-                                <span aria-hidden="true">·</span>
-                                <span className={row.declarationDelta >= 0 ? 'text-[#83e3b4]' : 'text-[#ff9e82]'}>
-                                  高宣言 {row.declarationDelta >= 0 ? `+${row.declarationDelta}` : row.declarationDelta}
-                                </span>
-                              </>
-                            )}
-                            {row.peakDelta !== null && (
-                              <>
-                                <span aria-hidden="true">·</span>
-                                <span className={row.peakDelta > 0 ? 'text-[#83e3b4]' : row.peakDelta < 0 ? 'text-[#ff9e82]' : 'text-[#9eb5a9]'}>
-                                  最高成功宣言 {row.peakDelta > 0 ? `+${row.peakDelta}` : row.peakDelta}
-                                </span>
-                              </>
-                            )}
+                    ))}
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="flex items-center gap-2 text-[11px] font-bold text-[#e1bc70]">
+                    <span>第{viewState.result.round}局</span>
+                    {(viewState.result.playoff || viewState.result.allLastReplay || viewState.result.replayAllLast) && (
+                      <span className="px-1.5 py-0.5 rounded bg-[#f59e0b]/20 border border-[#f59e0b]/50 text-[#fcd34d] text-[10px]">
+                        最下位同点 · プレーオフへ
+                      </span>
+                    )}
+                  </div>
+                  <h2 className="font-display text-2xl font-bold text-white mt-0.5">
+                    {viewState.result.allTakeLoss
+                      ? '全部取り負け'
+                      : viewState.result.made
+                        ? 'ナポレオン軍の勝利'
+                        : '連合軍の勝利'}
+                  </h2>
+                  <p className="text-xs text-[#b5c7bd] mt-1">
+                    {viewState.result.bid}{viewState.result.suit}
+                    {viewState.result.solo ? '（ひとり立ち）' : ''} · {viewState.result.points}点
+                    {viewState.result.allianceKittyPoints ? ` · 捨て札 ${viewState.result.allianceKittyPoints}点` : ''}
+                    {(() => {
+                      const roundMult = Number(viewState.result.mult ?? viewState.mult ?? 1);
+                      const isAllLast = viewState.result.round >= 10;
+                      if (roundMult <= 1 && !isAllLast) return null;
+                      const totalMult = roundMult * (isAllLast ? 2 : 1);
+                      return (
+                        <>
+                          {roundMult > 1 ? ` · オールグリーン${roundMult}倍` : ''}
+                          {isAllLast ? ' · オーラス2倍' : ''}
+                          <span className="text-[#f4d78e] font-bold">{`（得点${totalMult}倍）`}</span>
+                        </>
+                      );
+                    })()}
+                  </p>
+                  {viewState.result.made && !viewState.result.allTakeLoss && (viewState.result.solo ? viewState.result.bid >= 15 : viewState.result.bid >= 16) && (() => {
+                    if (viewState.result.solo) {
+                      const { napoleon: napBonus, coalition: otherPenalty } = computeSoloHighBidBonuses(viewState.result.bid);
+                      return (
+                        <p className="mt-1.5 text-[11px] font-bold text-[#83e3b4] font-mono-num tabular-nums">
+                          一人立ちボーナス（{viewState.result.bid}勝）：ナポレオン +{napBonus}R / 他全員 {otherPenalty}R
+                        </p>
+                      );
+                    }
+                    const allyPenalty = viewState.result.bid >= 18 ? -3 : viewState.result.bid === 17 ? -2 : -1;
+                    const napBonus = -3 * allyPenalty;
+                    return (
+                      <p className="mt-1.5 text-[11px] font-bold text-[#83e3b4] font-mono-num tabular-nums">
+                        高宣言ボーナス（{viewState.result.bid}勝）：ナポレオン +{napBonus}R / 連合軍 各{allyPenalty}R
+                      </p>
+                    );
+                  })()}
+
+                  <div className="mt-4 space-y-1.5">
+                    {viewState.players
+                      .map((pl, idx) => ({
+                        idx,
+                        name: pl.name,
+                        total: Number(viewState.result.matchScores[idx] ?? 0),
+                        delta: Array.isArray(viewState.result.scoreChanges)
+                          ? (typeof viewState.result.scoreChanges[idx] === 'number'
+                            ? viewState.result.scoreChanges[idx]
+                            : viewState.result.scoreChanges[idx]?.delta ?? 0)
+                          : 0,
+                        placement: Array.isArray(viewState.result.placements) && typeof viewState.result.placements[idx] === 'number'
+                          ? viewState.result.placements[idx]
+                          : null,
+                      }))
+                      .sort((a: { total: number }, b: { total: number }) => b.total - a.total)
+                      .map((row: { idx: number; name: string; total: number; delta: number; placement: number | null }, rank: number) => (
+                        <div
+                          key={row.idx}
+                          className={`px-3 py-2 rounded-lg text-xs ${
+                            row.idx === mySeat ? 'bg-[#123429] border border-[#e1bc70]/35' : 'bg-[#081914]'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="font-mono-num tabular-nums font-bold text-[#e1bc70]">{row.placement ?? (rank + 1)}位</span>
+                              <span className="font-semibold text-white truncate">{row.name}</span>
+                            </div>
+                            <div className="flex items-center gap-3 font-mono-num tabular-nums shrink-0">
+                              <span className={row.delta >= 0 ? 'text-[#83e3b4]' : 'text-[#ff9e82]'}>
+                                {row.delta >= 0 ? `+${row.delta}` : row.delta}
+                              </span>
+                              <strong className="text-white w-10 text-right">{row.total}</strong>
+                            </div>
                           </div>
                         </div>
-                      )}
-                    </div>
-                  ))}
-              </div>
+                      ))}
+                  </div>
+                </>
+              )}
 
               {/* Same-Member Rematch Status Panel (Online Final Result) */}
               {viewState.phase === 'result' && mode === 'online' && rematchState && (
@@ -3546,10 +4068,13 @@ export function GameTable({
               </div>
 
               {(() => {
-                const canOpenDetail =
-                  (mode === 'com' || (mode === 'online' && onlineSession?.mode === 'friend')) &&
-                  ((Array.isArray(viewState.result.roundHands) && viewState.result.roundHands.length > 0) ||
-                    (Array.isArray(viewState.result.roundTrickLogs) && viewState.result.roundTrickLogs.length > 0));
+                const canViewHandsOrTricks = mode === 'com' || (mode === 'online' && onlineSession?.mode === 'friend');
+                const hasHands = canViewHandsOrTricks && Array.isArray(viewState.result.roundHands) && viewState.result.roundHands.length > 0;
+                const hasTricks = canViewHandsOrTricks && Array.isArray(viewState.result.roundTrickLogs) && viewState.result.roundTrickLogs.length > 0;
+                const hasRatingDetail =
+                  viewState.phase === 'result' &&
+                  (Array.isArray(viewState.result.ratingChanges) || matchRatingTimeline.length > 0);
+                const canOpenDetail = hasRatingDetail || hasHands || hasTricks;
                 return (
                   <div className="mt-3 pt-3 border-t border-[#e1bc70]/20 shrink-0 flex flex-wrap items-center gap-2 justify-end">
                     <div className="mr-auto flex items-center gap-2">
@@ -3557,7 +4082,10 @@ export function GameTable({
                         <button
                           type="button"
                           data-testid="open-round-detail-btn"
-                          onClick={() => setResultDetailOpen(true)}
+                          onClick={() => {
+                            setResultDetailTab(viewState.phase === 'result' ? 'rating' : (hasHands ? 'hands' : 'tricks'));
+                            setResultDetailOpen(true);
+                          }}
                           className="min-h-[40px] px-4 py-2 rounded-lg border border-[#e1bc70]/45 bg-[#102c23] hover:bg-[#173c30] text-xs font-bold text-[#f4d78e] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
                         >
                           <ScrollText className="w-3.5 h-3.5" />
@@ -3650,32 +4178,52 @@ export function GameTable({
           </div>
         )}
 
-        {/* Expanded Round Detail Modal (Everyone's Hands & Per-Trick History) */}
+        {/* Expanded Detail Modal (Match Rating History, Everyone's Hands & Per-Trick History) */}
         {(viewState.phase === 'round-result' || viewState.phase === 'result') &&
           viewState.result &&
-          resultDetailOpen &&
-          (mode === 'com' || (mode === 'online' && onlineSession?.mode === 'friend')) && (() => {
-            const handsList: Array<{ seat: number; role: string; cards: Card[] }> = Array.isArray(viewState.result.roundHands)
-              ? viewState.result.roundHands
-              : [];
+          resultDetailOpen && (() => {
+            const canViewHandsOrTricks = mode === 'com' || (mode === 'online' && onlineSession?.mode === 'friend');
+            const handsList: Array<{ seat: number; role: string; cards: Card[] }> =
+              canViewHandsOrTricks && Array.isArray(viewState.result.roundHands)
+                ? viewState.result.roundHands
+                : [];
             const trickLogs: Array<{
               trickNo: number;
               leadSeat: number;
               winner: number;
               faceCount: number;
               plays: Array<{ seat: number; card: Card }>;
-            }> = Array.isArray(viewState.result.roundTrickLogs)
-              ? viewState.result.roundTrickLogs
-              : [];
+            }> =
+              canViewHandsOrTricks && Array.isArray(viewState.result.roundTrickLogs)
+                ? viewState.result.roundTrickLogs
+                : [];
             const hasHands = handsList.length > 0;
             const hasTricks = trickLogs.length > 0;
-            if (!hasHands && !hasTricks) return null;
-            const activeTab: 'hands' | 'tricks' =
-              resultDetailTab === 'tricks' && hasTricks
-                ? 'tricks'
-                : hasHands
-                  ? 'hands'
-                  : 'tricks';
+            const hasRatingDetail =
+              viewState.phase === 'result' &&
+              (Array.isArray(viewState.result.ratingChanges) || matchRatingTimeline.length > 0);
+            if (!hasRatingDetail && !hasHands && !hasTricks) return null;
+
+            const activeTab: 'rating' | 'hands' | 'tricks' =
+              resultDetailTab === 'rating' && hasRatingDetail
+                ? 'rating'
+                : resultDetailTab === 'tricks' && hasTricks
+                  ? 'tricks'
+                  : resultDetailTab === 'hands' && hasHands
+                    ? 'hands'
+                    : hasRatingDetail
+                      ? 'rating'
+                      : hasHands
+                        ? 'hands'
+                        : 'tricks';
+
+            const tabCount = [hasRatingDetail, hasHands, hasTricks].filter(Boolean).length;
+            const totalTimelineRounds = matchRatingTimeline.length || viewState.result.round || 10;
+            const lastTimelineEntry = matchRatingTimeline.length > 0 ? matchRatingTimeline[matchRatingTimeline.length - 1] : null;
+            const finalRoundShortLabel =
+              lastTimelineEntry && lastTimelineEntry.playoffNumber > 0
+                ? `PO${lastTimelineEntry.playoffNumber}`
+                : '第10局';
 
             return (
               <div
@@ -3693,10 +4241,18 @@ export function GameTable({
                   <div className="flex items-start justify-between gap-3 shrink-0">
                     <div>
                       <div className="text-xs font-bold text-[#e1bc70]">
-                        第{viewState.result.round}局 · {viewState.result.bid}{viewState.result.suit} · 獲得 {viewState.result.points}点
+                        {activeTab === 'rating'
+                          ? (totalTimelineRounds > 10
+                              ? `全${totalTimelineRounds}局（プレーオフ含む）レート算出経緯`
+                              : '全10局レート算出経緯')
+                          : `${viewState.phase === 'result' ? finalRoundShortLabel : `第${viewState.result.round}局`} · ${viewState.result.bid}${viewState.result.suit} · 獲得 ${viewState.result.points}点`}
                       </div>
                       <h3 id="round-detail-modal-title" className="font-display text-xl sm:text-2xl font-bold text-white mt-0.5">
-                        対局詳細（手札・毎トリック）
+                        {activeTab === 'rating'
+                          ? 'レート増減の詳細'
+                          : viewState.phase === 'result'
+                            ? `対局詳細（レート経緯・${finalRoundShortLabel}）`
+                            : '対局詳細（手札・毎トリック）'}
                       </h3>
                     </div>
                     <button
@@ -3714,48 +4270,78 @@ export function GameTable({
                     data-testid="round-detail-tabs-panel"
                     className="mt-4 flex-1 min-h-0 flex flex-col gap-3"
                   >
-                    <div
-                      role="tablist"
-                      aria-label="局結果の詳細切り替え"
-                      className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[#05110d] border border-[#e1bc70]/25 shrink-0"
-                    >
-                      <button
-                        type="button"
-                        role="tab"
-                        id="tab-round-hands"
-                        data-testid="tab-round-hands"
-                        aria-selected={activeTab === 'hands'}
-                        aria-controls="panel-round-hands"
-                        disabled={!hasHands}
-                        onClick={() => setResultDetailTab('hands')}
-                        className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs sm:text-sm font-bold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
-                          activeTab === 'hands'
-                            ? 'bg-[#e1bc70] text-[#0c2019] shadow-sm'
-                            : 'text-[#b5c7bd] hover:text-white hover:bg-[#0e2a21]'
-                        }`}
+                    {tabCount > 1 && (
+                      <div
+                        role="tablist"
+                        aria-label="結果詳細の切り替え"
+                        className={`grid ${tabCount === 3 ? 'grid-cols-3' : 'grid-cols-2'} gap-1.5 p-1 rounded-xl bg-[#05110d] border border-[#e1bc70]/25 shrink-0`}
                       >
-                        みんなの手札
-                      </button>
-                      <button
-                        type="button"
-                        role="tab"
-                        id="tab-round-tricks"
-                        data-testid="tab-round-tricks"
-                        aria-selected={activeTab === 'tricks'}
-                        aria-controls="panel-round-tricks"
-                        disabled={!hasTricks}
-                        onClick={() => setResultDetailTab('tricks')}
-                        className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs sm:text-sm font-bold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
-                          activeTab === 'tricks'
-                            ? 'bg-[#e1bc70] text-[#0c2019] shadow-sm'
-                            : 'text-[#b5c7bd] hover:text-white hover:bg-[#0e2a21]'
-                        }`}
-                      >
-                        毎トリック ({trickLogs.length})
-                      </button>
-                    </div>
+                        {hasRatingDetail && (
+                          <button
+                            type="button"
+                            role="tab"
+                            id="tab-rating-history"
+                            data-testid="tab-rating-history"
+                            aria-selected={activeTab === 'rating'}
+                            aria-controls="panel-rating-history"
+                            onClick={() => setResultDetailTab('rating')}
+                            className={`min-h-[40px] px-1.5 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-sm font-bold cursor-pointer whitespace-nowrap truncate ${
+                              activeTab === 'rating'
+                                ? 'bg-[#e1bc70] text-[#0c2019] shadow-sm'
+                                : 'text-[#b5c7bd] hover:text-white hover:bg-[#0e2a21]'
+                            }`}
+                          >
+                            レート経緯
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          role="tab"
+                          id="tab-round-hands"
+                          data-testid="tab-round-hands"
+                          aria-selected={activeTab === 'hands'}
+                          aria-controls="panel-round-hands"
+                          disabled={!hasHands}
+                          onClick={() => setResultDetailTab('hands')}
+                          className={`min-h-[40px] px-1.5 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-sm font-bold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap truncate ${
+                            activeTab === 'hands'
+                              ? 'bg-[#e1bc70] text-[#0c2019] shadow-sm'
+                              : 'text-[#b5c7bd] hover:text-white hover:bg-[#0e2a21]'
+                          }`}
+                        >
+                          {viewState.phase === 'result' ? `${finalRoundShortLabel}の手札` : 'みんなの手札'}
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          id="tab-round-tricks"
+                          data-testid="tab-round-tricks"
+                          aria-selected={activeTab === 'tricks'}
+                          aria-controls="panel-round-tricks"
+                          disabled={!hasTricks}
+                          onClick={() => setResultDetailTab('tricks')}
+                          className={`min-h-[40px] px-1.5 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-sm font-bold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap truncate ${
+                            activeTab === 'tricks'
+                              ? 'bg-[#e1bc70] text-[#0c2019] shadow-sm'
+                              : 'text-[#b5c7bd] hover:text-white hover:bg-[#0e2a21]'
+                          }`}
+                        >
+                          {viewState.phase === 'result' ? `${finalRoundShortLabel}トリック` : `毎トリック (${trickLogs.length})`}
+                        </button>
+                      </div>
+                    )}
 
                     <div className="flex-1 min-h-0 overflow-y-auto emerald-scroll pr-1">
+                      {activeTab === 'rating' && hasRatingDetail && (
+                        <MatchRatingDetailPanel
+                          rows={matchResultRows}
+                          timeline={matchRatingTimeline}
+                          mySeat={mySeat}
+                          isFriendMode={mode === 'online' && onlineSession?.mode === 'friend'}
+                          currentRating={mode === 'com' ? effectiveComRating : (profile?.rating ?? null)}
+                        />
+                      )}
+
                       {activeTab === 'hands' && hasHands && (
                         <div
                           role="tabpanel"
@@ -3930,43 +4516,40 @@ export function GameTable({
             role="dialog"
             aria-label="スタンプ"
             data-testid="bankara-stamp-menu"
-            className="absolute bottom-full left-1 mb-2 z-40 w-[min(440px,95vw)] p-2.5 rounded-xl border border-[#e1bc70]/50 bg-[#071813]/98 shadow-[0_20px_50px_rgba(0,0,0,0.75)] backdrop-blur-md"
+            className="absolute bottom-full left-1 mb-2 z-40 w-[min(420px,94vw)] p-2.5 rounded-xl border border-[#e1bc70]/50 bg-[#071813]/98 shadow-[0_20px_50px_rgba(0,0,0,0.75)] backdrop-blur-md"
           >
-            <div className="grid grid-cols-2 gap-1.5 items-start">
-              {[
-                BANKARA_STAMPS.filter(s => /[！!]/.test(s.text)),
-                BANKARA_STAMPS.filter(s => !/[！!]/.test(s.text)),
-              ].map((colStamps, colIdx) => (
-                <div key={colIdx} className="flex flex-col gap-1.5" data-testid={`bankara-stamp-col-${colIdx}`}>
-                  {colStamps.map(stamp => {
-                    const onCooldown = stampCooldownUntil > 0;
-                    return (
-                      <button
-                        key={stamp.id}
-                        type="button"
-                        disabled={onCooldown}
-                        data-testid={`bankara-stamp-option-${stamp.id}`}
-                        onClick={() => handleSendStamp(stamp)}
-                        className="group min-h-[42px] px-2 py-1.5 rounded-lg border border-white/12 bg-[#0e2a22] hover:border-[#e1bc70]/70 hover:bg-[#14392e] disabled:opacity-45 text-left flex items-center gap-1.5 transition-colors cursor-pointer"
+            {loadoutStamps.length === 0 ? (
+              <div
+                data-testid="bankara-stamp-empty"
+                className="px-3 py-3 text-center text-xs text-[#b5c7bd] leading-relaxed"
+              >
+                装備中のスタンプがありません。ロビーの「スタンプ・ガチャ」から最大4個までセットできます。
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 gap-2" data-testid="bankara-stamp-grid">
+                {loadoutStamps.map(stamp => {
+                  const onCooldown = stampCooldownUntil > 0;
+                  return (
+                    <button
+                      key={stamp.id}
+                      type="button"
+                      disabled={onCooldown}
+                      data-testid={`bankara-stamp-option-${stamp.id}`}
+                      onClick={() => handleSendStamp(stamp)}
+                      className="group min-h-[48px] px-2 py-1.5 rounded-lg border border-white/12 bg-[#0e2a22] hover:border-[#e1bc70]/70 hover:bg-[#14392e] disabled:opacity-45 text-left flex items-center gap-2 transition-colors cursor-pointer min-w-0"
+                    >
+                      <StampArtwork stampId={stamp.id} size="sm" />
+                      <span
+                        className="text-[11px] font-extrabold leading-snug break-words min-w-0"
+                        style={{ color: stamp.accentHex }}
                       >
-                        <span
-                          className="w-6 h-6 rounded border flex items-center justify-center font-display text-[10px] font-extrabold shrink-0 bg-[#2d1212] text-[#ffe5c0]"
-                          style={{ borderColor: `${stamp.accentHex}99` }}
-                        >
-                          {stamp.seal}
-                        </span>
-                        <span
-                          className="text-[10.5px] sm:text-[11px] font-extrabold leading-tight whitespace-nowrap"
-                          style={{ color: stamp.accentHex }}
-                        >
-                          {stamp.text}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              ))}
-            </div>
+                        {stamp.text}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
 

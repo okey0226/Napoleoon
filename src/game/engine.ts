@@ -552,12 +552,15 @@ export function enterPrepOrAuction(state: MatchState): MatchState {
       return transitionAfterAllLastConfirm(prepared, summary);
     }
     const agPrefix = state.mult > 1 ? `オールグリーン${state.mult}倍：` : '';
+    const stageLabel = state.playoff
+      ? `プレーオフ（延長第${Math.max(1, state.playoffCount || 1)}戦）`
+      : 'オーラス（第10局）';
     return {
       ...prepared,
       phase: 'all-last-confirm',
       activeSeat: -1,
       allLastConfirm: { confirmed, summary },
-      notice: `${agPrefix}オーラス（第10局）：最低宣言枚数を確認してください。全員の確認で進行します。`,
+      notice: `${agPrefix}${stageLabel}：最低宣言枚数を確認してください。全員の確認で進行します。`,
     };
   }
 
@@ -1230,8 +1233,7 @@ export function finishRound(state: MatchState): MatchState {
   const finalRule = state.round >= 10 ? finalAuctionRule(nextMatchScores, state.mult) : null;
   const lowestScoreAfter = finalRule ? nextMatchScores[finalRule.bottomSeat] : 0;
   const isBottomTiedAfter = !!(finalRule && lowestScoreAfter === nextMatchScores[finalRule.fourthSeat]);
-  const bottomTieHasRiser = isBottomTiedAfter && nextMatchScores.some((val, idx) => val === lowestScoreAfter && scoreChanges[idx] > 0);
-  const replayAllLast = !!(state.round >= 10 && isBottomTiedAfter && bottomTieHasRiser);
+  const replayAllLast = !!(state.round >= 10 && isBottomTiedAfter);
 
   let nextPlayoff = false;
   let nextPlayoffCount = state.playoffCount;
@@ -1272,6 +1274,9 @@ export function finishRound(state: MatchState): MatchState {
     made,
     points,
     allTakeLoss,
+    mult: state.mult,
+    scoreChanges,
+    allLastReplay: replayAllLast,
     declarationDeltas: roundDeclarationDeltas,
     blunderDeltas: blunderResult.deltas,
     blunders: blunderResult.events,
@@ -1351,11 +1356,12 @@ export function finishRound(state: MatchState): MatchState {
     playoffCount: nextPlayoffCount,
     phase: isMatchOver ? 'result' : 'round-result',
     lastResult,
-    notice: allTakeLoss
+    notice: (allTakeLoss
       ? `20点全部取りのためナポレオン軍敗北！（宣言 ${c.num}）`
       : made
         ? `ナポレオン軍が ${points} 点を獲得し、宣言 ${c.num} を達成！`
-        : `連合軍が防衛に成功！（ナポレオン軍 ${points} / 宣言 ${c.num}）`,
+        : `連合軍が防衛に成功！（ナポレオン軍 ${points} / 宣言 ${c.num}）`) +
+      (nextPlayoff ? ' 最下位同点のためプレーオフ（延長戦）へ進みます！' : ''),
   };
 }
 

@@ -7,6 +7,7 @@ import {
   computePublicFaceTracker,
   findBankaraStamp,
   formatQueueDuration,
+  getCanonicalRoleCardKind,
   isValidQuickStamp,
 } from './rankedHelpers.ts';
 
@@ -17,25 +18,25 @@ test('formatQueueDuration formats elapsed seconds cleanly as MM:SS', () => {
   assert.equal(formatQueueDuration(-12), '00:00');
 });
 
-test('isValidQuickStamp and findBankaraStamp validate the 8 configured stamps cleanly and reject removed/arbitrary labels', () => {
-  assert.equal(BANKARA_STAMPS.length, 8);
+test('isValidQuickStamp and findBankaraStamp validate all 25 configured stamps and gacha variants cleanly', () => {
+  assert.equal(BANKARA_STAMPS.length, 25);
   assert.equal(QUICK_STAMPS.length, BANKARA_STAMPS.length);
-  const expectedTexts = [
-    '2周ゥッッー！！',
-    '被った！',
-    'よろめいた！',
-    '切れてます！',
-    '負け！',
-    'なら全部やん',
-    'お前誰？',
-    'かっこいい',
-  ];
-  assert.deepEqual(BANKARA_STAMPS.map(s => s.text), expectedTexts);
+  const expectedStarterIds = ['hello', 'thanks', 'yoroshiku', 'otsukare'];
+  assert.deepEqual(
+    BANKARA_STAMPS.filter(s => s.isStarterFree).map(s => s.id),
+    expectedStarterIds,
+  );
+  assert.equal(findBankaraStamp('こんにちは！')?.id, 'hello');
   assert.equal(findBankaraStamp('2周ゥッッー！！')?.id, 'nishuu');
   assert.equal(findBankaraStamp('負け！')?.id, 'make');
-  assert.equal(findBankaraStamp('ラス前フォーメーション'), null);
+  assert.equal(findBankaraStamp('ラス前フォーメーション')?.id, 'rasumaefo');
+  assert.equal(findBankaraStamp('攻め攻めファイア🔥')?.id, 'semezeme');
+  assert.equal(findBankaraStamp('つけろや')?.id, 'tsukeroya');
+  assert.equal(findBankaraStamp('nishuu__v3')?.id, 'nishuu__v3');
+  assert.equal(findBankaraStamp('nishuu__v3')?.text, '2周ゥッッー！！');
+  assert.equal(findBankaraStamp('nishuu__v6'), null);
   assert.equal(isValidQuickStamp('なら全部やん'), true);
-  assert.equal(isValidQuickStamp('よろしく！'), false);
+  assert.equal(isValidQuickStamp('よろしく！'), true);
   assert.ok(STAMP_COOLDOWN_MS >= 1000);
   for (const stamp of BANKARA_STAMPS) {
     assert.equal(isValidQuickStamp(stamp.text), true);
@@ -70,4 +71,17 @@ test('computePublicFaceTracker classifies all 20 face cards accurately using onl
   assert.equal(tracker.bySuit['♣'].find(c => c.id === '♣10')?.status, 'kitty');
   assert.equal(tracker.bySuit['♥'].find(c => c.id === '♥A')?.status, 'hand');
   assert.equal(tracker.bySuit['♦'].find(c => c.id === '♦A')?.status, 'unseen');
+});
+
+test('getCanonicalRoleCardKind triggers strictly for Mighty (♠A), 正J, and 裏J only', () => {
+  assert.equal(getCanonicalRoleCardKind({ suit: '♠', rank: 'A' }, '♥'), 'mighty');
+  assert.equal(getCanonicalRoleCardKind({ suit: '♠', rank: 'A' }, 'NT'), 'mighty');
+  assert.equal(getCanonicalRoleCardKind({ suit: '♥', rank: 'J' }, '♥'), 'seij');
+  assert.equal(getCanonicalRoleCardKind({ suit: '♦', rank: 'J' }, '♥'), 'uraj');
+  assert.equal(getCanonicalRoleCardKind({ suit: '♠', rank: 'J' }, '♣'), 'uraj');
+  // Off-suit J, NT J, ♥Q, and same-2 must NOT trigger role-card effect
+  assert.equal(getCanonicalRoleCardKind({ suit: '♣', rank: 'J' }, '♥'), null);
+  assert.equal(getCanonicalRoleCardKind({ suit: '♥', rank: 'J' }, 'NT'), null);
+  assert.equal(getCanonicalRoleCardKind({ suit: '♥', rank: 'Q' }, '♠'), null);
+  assert.equal(getCanonicalRoleCardKind({ suit: '♦', rank: '2' }, '♥'), null);
 });

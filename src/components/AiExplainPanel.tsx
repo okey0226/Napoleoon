@@ -7,6 +7,12 @@ import {
   explainAiLeadDecision,
   type ExplainLeadScenario,
 } from '../game/ai-explainer.ts';
+import {
+  computeCandidateStageCounts,
+  formatApproxOdds,
+  normalizeEvBarPercent,
+} from '../utils/strategyLabVisuals.ts';
+import { LabSummaryHeader } from './LabSummaryHeader.tsx';
 
 const RED_SUITS = new Set<Suit>(['♥', '♦']);
 const TRICK_OPTIONS = [
@@ -119,6 +125,21 @@ export function AiExplainPanel() {
 
   const highlightedCardId = selectedCardId ?? explanation.chosenCard.id;
 
+  const stageCounts = useMemo(
+    () => computeCandidateStageCounts(explanation.candidates),
+    [explanation.candidates],
+  );
+  const blockedCandidates = useMemo(
+    () => explanation.candidates.filter(c => c.blocked),
+    [explanation.candidates],
+  );
+  const leadEvBounds = useMemo(() => {
+    const opts = explanation.combinatorics.leadOrderAnalysis?.options ?? [];
+    if (opts.length === 0) return { min: 0, max: 1 };
+    const vals = opts.map(o => o.compositeEV);
+    return { min: Math.min(...vals), max: Math.max(...vals) };
+  }, [explanation.combinatorics.leadOrderAnalysis]);
+
   return (
     <section
       aria-labelledby="ai-explain-heading"
@@ -146,6 +167,42 @@ export function AiExplainPanel() {
           </button>
         )}
       </div>
+
+      {/* 3-Part Visual Summary Header */}
+      <LabSummaryHeader
+        testIdPrefix="explain-summary"
+        whatLabel="実戦リード判断パイプライン"
+        whatText="手札全体からセイム2自爆・ルール制限の候補を除外した上で、スート別の回し切り期待勝利数・未出役札・敵ボイド率を比較して最終リードを決定する過程を可視化します。"
+        resultHeadline={`推奨リード: ${explanation.chosenCard.id}（${explanation.categoryLabel}）`}
+        resultTone={
+          !explanation.meta.sameTwoActive || explanation.combinatorics.chosenSuitSameTwoProb >= 0.7
+            ? 'good'
+            : 'gold'
+        }
+        resultDetail={`手札${stageCounts.total}枚中 ${stageCounts.blocked}枚をガード除外 · 1巡目セイム2 ${
+          explanation.meta.sameTwoActive
+            ? `${(explanation.combinatorics.chosenSuitSameTwoProb * 100).toFixed(1)}%`
+            : '1T無効'
+        } · 敵ボイド ${(explanation.combinatorics.chosenSuitAnyEnemyVoidProb * 100).toFixed(1)}%`}
+        premiseItems={[
+          { label: '立場 / 切り札', value: `${explanation.meta.roleLabel} · ${explanation.meta.trumpLabel}` },
+          {
+            label: 'トリック / セイム2',
+            value: `第${explanation.meta.trickNumberDisplay}T · ${explanation.meta.sameTwoActive ? '有効' : '無効'}`,
+          },
+          {
+            label: '未出切り札 / 自手',
+            value:
+              activeScenario.contract.suit === 'NT'
+                ? 'NT（切札なし）'
+                : `${explanation.meta.unseenTrumps}枚 / 自${explanation.meta.myTrumps}枚`,
+          },
+          {
+            label: 'ナポボイド仮定',
+            value: activeNapVoids.length > 0 ? activeNapVoids.join('・') : 'なし',
+          },
+        ]}
+      />
 
       {/* Scenario Selector Tabs */}
       <div className="mt-4">
@@ -285,6 +342,98 @@ export function AiExplainPanel() {
         </div>
       </div>
 
+      {/* 4-Stage Reasoning Pipeline Visual */}
+      <div
+        data-testid="ai-reasoning-pipeline"
+        className="mt-5 p-4 rounded-xl bg-[#071813] border border-[#83e3b4]/30"
+      >
+        <div className="flex flex-wrap items-baseline justify-between gap-2 mb-3">
+          <h3 className="text-xs font-bold text-[#83e3b4]">
+            AI思考パイプライン（入力 → ガード除外 → スート実測比較 → 最終判断）
+          </h3>
+          <span className="font-mono-num text-[11px] text-[#9cb5a9]">
+            総手札 {stageCounts.total}枚 → ガード通過 {stageCounts.total - stageCounts.blocked}枚 → 最終決定 {explanation.chosenCard.id}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-3 text-xs">
+          {/* Stage 1: Input */}
+          <div className="md:col-span-3 p-3 rounded-lg bg-[#081a15] border border-white/10">
+            <div className="text-[11px] font-bold text-[#9cb5a9]">Stage 1 · 入力条件</div>
+            <div className="font-mono-num text-white font-bold mt-1">
+              手札 {stageCounts.total}枚 / 第{explanation.meta.trickNumberDisplay}T
+            </div>
+            <div className="text-[11px] text-[#b8cbc0] mt-1 leading-relaxed">
+              {explanation.meta.roleLabel} · {explanation.meta.trumpLabel}
+              {activeNapVoids.length > 0 ? ` · ナポ枯 ${activeNapVoids.join('')}` : ''}
+            </div>
+          </div>
+
+          {/* Stage 2: Guard Exclusion */}
+          <div className="md:col-span-3 p-3 rounded-lg bg-[#081a15] border border-white/10">
+            <div className="text-[11px] font-bold text-[#fca5a5]">Stage 2 · ガード除外</div>
+            <div className="font-mono-num font-bold text-white mt-1">
+              除外 {stageCounts.blocked}枚 / 通過 {stageCounts.total - stageCounts.blocked}枚
+            </div>
+            <div className="text-[11px] text-[#b8cbc0] mt-1 leading-relaxed">
+              {blockedCandidates.length > 0
+                ? `除外札: ${blockedCandidates.map(c => c.card.id).join('・')}`
+                : 'ルール/自爆ガード該当なし'}
+            </div>
+          </div>
+
+          {/* Stage 3: Suit Runout & Lead-Order Metric Comparison */}
+          <div className="md:col-span-4 p-3 rounded-lg bg-[#081a15] border border-white/10">
+            <div className="flex items-baseline justify-between gap-2 mb-1.5">
+              <span className="text-[11px] font-bold text-[#f4d78e]">
+                Stage 3 · スート別回し切り期待勝数
+              </span>
+              <span className="text-[10px] text-[#8da79a]">実測コンボ値</span>
+            </div>
+            <div className="space-y-1.5">
+              {explanation.combinatorics.suitRunouts.map(sr => {
+                const isChosen = sr.suit === explanation.chosenCard.suit;
+                const val =
+                  activeScenario.contract.suit === 'NT'
+                    ? sr.expectedTotalRunoutWins
+                    : sr.effectiveRunoutWins;
+                const widthPct = Math.min(100, Math.max(6, (val / Math.max(1, sr.myLength)) * 100));
+                return (
+                  <div key={sr.suit} className="text-[11px] font-mono-num tabular-nums">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className={isChosen ? 'font-bold text-[#83e3b4]' : 'text-[#cbd8d1]'}>
+                        {sr.suit} ({sr.myLength}枚)
+                        {isChosen ? ' ← 選択' : ''}
+                      </span>
+                      <span className={isChosen ? 'font-bold text-[#f4d78e]' : 'text-[#cbd8d1]'}>
+                        {val.toFixed(2)} / {sr.myLength}周
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full rounded-full bg-white/10 overflow-hidden mt-0.5">
+                      <div
+                        className={`h-full rounded-full ${isChosen ? 'bg-[#83e3b4]' : 'bg-[#2a6b54]'}`}
+                        style={{ width: `${widthPct}%` }}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Stage 4: Final Decision */}
+          <div className="md:col-span-2 p-3 rounded-lg bg-[#0f2b21] border border-[#e1bc70]/45 flex flex-col justify-between">
+            <div className="text-[11px] font-bold text-[#e1bc70]">Stage 4 · 最終判断</div>
+            <div className="font-mono-num text-xl font-extrabold text-white my-1">
+              {explanation.chosenCard.id}
+            </div>
+            <div className="text-[11px] text-[#83e3b4] font-semibold">
+              {explanation.categoryLabel}
+            </div>
+          </div>
+        </div>
+      </div>
+
       {/* Primary Decision Verdict */}
       <div className="mt-5 p-4 sm:p-5 rounded-xl bg-[#081a15] border border-[#e1bc70]/30">
         <div className="flex flex-col sm:flex-row sm:items-start gap-4">
@@ -349,36 +498,68 @@ export function AiExplainPanel() {
         </div>
 
         <div className="mt-3 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-          <div>
-            <div className="text-[11px] text-[#9cb5a9]">1巡目セイム2成立率</div>
-            <div className="mt-0.5 font-mono-num text-sm font-bold text-white">
-              {explanation.meta.sameTwoActive
-                ? `${(explanation.combinatorics.chosenSuitSameTwoProb * 100).toFixed(1)}%`
-                : '0.0%（1T無効）'}
-            </div>
-          </div>
-          <div>
-            <div className="text-[11px] text-[#9cb5a9]">2巡目セイム2残存率</div>
-            <div className="mt-0.5 font-mono-num text-sm font-bold text-white">
-              {(explanation.combinatorics.chosenSuitSecondRoundSameTwoProb * 100).toFixed(1)}%
-            </div>
-          </div>
-          <div>
-            <div className="text-[11px] text-[#9cb5a9]">敵ボイド発生率</div>
-            <div className="mt-0.5 font-mono-num text-sm font-bold text-white">
-              {(explanation.combinatorics.chosenSuitAnyEnemyVoidProb * 100).toFixed(1)}%
-            </div>
-          </div>
-          <div>
-            <div className="text-[11px] text-[#9cb5a9]">
-              {activeScenario.contract.suit === 'NT' ? '切り札ラッフ危険' : '敵ラッフ被弾率'}
-            </div>
-            <div className="mt-0.5 font-mono-num text-sm font-bold text-white">
-              {activeScenario.contract.suit === 'NT'
-                ? '0.0%（NT）'
-                : `${(explanation.combinatorics.chosenSuitRuffRiskProb * 100).toFixed(1)}%`}
-            </div>
-          </div>
+          {(() => {
+            const p1 = explanation.meta.sameTwoActive
+              ? explanation.combinatorics.chosenSuitSameTwoProb
+              : 0;
+            const p2 = explanation.combinatorics.chosenSuitSecondRoundSameTwoProb;
+            const pVoid = explanation.combinatorics.chosenSuitAnyEnemyVoidProb;
+            const pRuff =
+              activeScenario.contract.suit === 'NT'
+                ? 0
+                : explanation.combinatorics.chosenSuitRuffRiskProb;
+            const cards = [
+              {
+                label: '1巡目セイム2成立率',
+                valueText: explanation.meta.sameTwoActive
+                  ? `${(p1 * 100).toFixed(1)}%`
+                  : '0.0%（1T無効）',
+                prob: p1,
+                hint: explanation.meta.sameTwoActive ? formatApproxOdds(p1) : '1T目は発動しない',
+                barColor: p1 >= 0.7 ? 'bg-[#83e3b4]' : p1 >= 0.45 ? 'bg-[#e1bc70]' : 'bg-[#f87171]',
+              },
+              {
+                label: '2巡目セイム2残存率',
+                valueText: `${(p2 * 100).toFixed(1)}%`,
+                prob: p2,
+                hint: formatApproxOdds(p2),
+                barColor: p2 >= 0.3 ? 'bg-[#f87171]' : 'bg-[#e1bc70]',
+              },
+              {
+                label: '敵ボイド発生率',
+                valueText: `${(pVoid * 100).toFixed(1)}%`,
+                prob: pVoid,
+                hint: formatApproxOdds(pVoid),
+                barColor: pVoid >= 0.5 ? 'bg-[#f87171]' : 'bg-[#e1bc70]',
+              },
+              {
+                label: activeScenario.contract.suit === 'NT' ? '切り札ラッフ危険' : '敵ラッフ被弾率',
+                valueText:
+                  activeScenario.contract.suit === 'NT'
+                    ? '0.0%（NT）'
+                    : `${(pRuff * 100).toFixed(1)}%`,
+                prob: pRuff,
+                hint: activeScenario.contract.suit === 'NT' ? '切り札なし' : formatApproxOdds(pRuff),
+                barColor: pRuff >= 0.35 ? 'bg-[#f87171]' : 'bg-[#83e3b4]',
+              },
+            ];
+            return cards.map(c => (
+              <div key={c.label} className="p-2.5 rounded-lg bg-[#071813] border border-white/5">
+                <div className="text-[11px] text-[#9cb5a9]">{c.label}</div>
+                <div className="mt-0.5 font-mono-num text-sm font-bold text-white">
+                  {c.valueText}
+                </div>
+                <div className="relative h-1.5 w-full rounded-full bg-white/10 overflow-hidden mt-1.5">
+                  <div
+                    className={`h-full rounded-full ${c.barColor}`}
+                    style={{ width: `${Math.min(100, Math.max(0, c.prob * 100))}%` }}
+                  />
+                  <span className="absolute top-0 bottom-0 left-1/2 w-px bg-white/30" aria-hidden="true" />
+                </div>
+                <div className="text-[10px] font-mono-num text-[#8da79a] mt-1">{c.hint}</div>
+              </div>
+            ));
+          })()}
         </div>
 
         {explanation.combinatorics.suitEstablishment && explanation.combinatorics.suitEstablishment.targetCard && (
@@ -455,7 +636,17 @@ export function AiExplainPanel() {
                           {sr.expectedUninterruptedWins.toFixed(2)}周
                         </td>
                         <td className="py-1.5 pr-3 font-bold text-[#83e3b4] whitespace-nowrap">
-                          {sr.expectedTotalRunoutWins.toFixed(2)}周 / {sr.myLength}
+                          <div className="flex items-center gap-2">
+                            <div className="w-12 h-1.5 rounded-full bg-white/10 overflow-hidden hidden sm:block">
+                              <div
+                                className="h-full rounded-full bg-[#83e3b4]"
+                                style={{
+                                  width: `${Math.min(100, Math.max(0, (sr.expectedTotalRunoutWins / Math.max(1, sr.myLength)) * 100))}%`,
+                                }}
+                              />
+                            </div>
+                            <span>{sr.expectedTotalRunoutWins.toFixed(2)}周 / {sr.myLength}</span>
+                          </div>
                         </td>
                         {activeScenario.contract.suit !== 'NT' && (
                           <td className="py-1.5 pr-3 text-[#f4d78e] whitespace-nowrap">
@@ -484,9 +675,38 @@ export function AiExplainPanel() {
                 外エントリー推定 {explanation.combinatorics.leadOrderAnalysis.outsideEntries.toFixed(1)}回
               </span>
             </div>
-            <p className="text-xs text-[#cfe0d7] mb-2.5 leading-relaxed">
+            <p className="text-xs text-[#cfe0d7] mb-2 leading-relaxed">
               {explanation.combinatorics.leadOrderAnalysis.verdictJa}
             </p>
+            <div className="mb-2.5 grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {explanation.combinatorics.leadOrderAnalysis.options.map((opt, idx) => {
+                const isBest = idx === 0;
+                const barPct = normalizeEvBarPercent(opt.compositeEV, leadEvBounds.min, leadEvBounds.max);
+                return (
+                  <div
+                    key={opt.strategy}
+                    className={`p-2 rounded-lg border text-xs ${
+                      isBest ? 'border-[#e1bc70]/45 bg-[#12362a]/60' : 'border-white/10 bg-[#071813]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <span className={isBest ? 'font-bold text-[#83e3b4]' : 'text-[#cbd8d1]'}>
+                        {opt.labelJa}
+                      </span>
+                      <span className={`font-mono-num font-bold ${isBest ? 'text-[#f4d78e]' : 'text-white'}`}>
+                        EV {opt.compositeEV >= 0 ? '+' : ''}{opt.compositeEV.toFixed(2)}
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full rounded-full bg-white/10 overflow-hidden">
+                      <div
+                        className={`h-full rounded-full ${isBest ? 'bg-[#e1bc70]' : 'bg-[#2a6b54]'}`}
+                        style={{ width: `${barPct}%` }}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs font-mono-num">
                 <thead>

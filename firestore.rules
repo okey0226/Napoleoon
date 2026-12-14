@@ -122,7 +122,7 @@ service cloud.firestore {
           'axisValue', 'label', 'declaration', 'suit', 'solo',
           'callCardId', 'hand', 'points', 'round', 'achievedAt', 'mode'
         ])
-        && t.axisValue is number && t.axisValue >= 13 && t.axisValue <= 26
+        && t.axisValue is number && t.axisValue >= 13 && t.axisValue <= 34
         && t.label is string && t.label.size() >= 2 && t.label.size() <= 16
         && t.declaration is number && t.declaration >= 13 && t.declaration <= 20
         && t.suit is string && t.suit in ['♣', '♦', '♥', '♠', 'NT']
@@ -138,6 +138,11 @@ service cloud.firestore {
         && (!('mode' in t) || (t.mode is string && t.mode in ['com', 'ranked', 'friend']));
     }
 
+    function isValidElitePeakTrophy(t) {
+      return isValidPeakTrophy(t)
+        && (t.declaration == 20 || (t.solo == true && t.declaration >= 15));
+    }
+
     function isValidPastGame(data, uid, gameId) {
       return data.keys().hasAll([
         'id', 'uid', 'endedAt', 'mode', 'scores', 'playerNames',
@@ -146,7 +151,7 @@ service cloud.firestore {
       && data.keys().hasOnly([
         'id', 'uid', 'endedAt', 'mode', 'scores', 'playerNames',
         'mySeat', 'myPlacement', 'ratingDelta', 'rounds', 'createdAt',
-        'peakDeclaration', 'peakDelta', 'ratingFormulaVersion', 'peakTrophy'
+        'peakDeclaration', 'peakDelta', 'ratingFormulaVersion', 'peakTrophy', 'eliteTrophies'
       ])
       && isValidId(data.id)
       && data.id.size() <= 64
@@ -174,7 +179,48 @@ service cloud.firestore {
       && (!('peakDelta' in data) || (data.peakDelta is number && data.peakDelta >= -50 && data.peakDelta <= 50))
       && (!('ratingFormulaVersion' in data) || (data.ratingFormulaVersion is number && data.ratingFormulaVersion >= 1 && data.ratingFormulaVersion <= 10))
       && (!('peakTrophy' in data) || isValidPeakTrophy(data.peakTrophy))
+      && (!('eliteTrophies' in data) || (
+        data.eliteTrophies is list
+        && data.eliteTrophies.size() <= 15
+        && (data.eliteTrophies.size() == 0 || isValidElitePeakTrophy(data.eliteTrophies[0]))
+      ))
       && data.createdAt is timestamp;
+    }
+
+    function isValidStampWallet(data, uid) {
+      return data.keys().hasAll([
+        'uid', 'points', 'ownedStampIds', 'stampLoadoutIds', 'ownedItemIds',
+        'equippedCardSurfaceId', 'equippedCardBackId', 'equippedVictoryMotionId',
+        'equippedBidCutinId', 'equippedDeputyRevealId', 'equippedRoleCardEffectId',
+        'claimedMatchIds', 'totalEarnedPoints', 'totalGachaPulls',
+        'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'uid', 'points', 'ownedStampIds', 'stampLoadoutIds', 'ownedItemIds',
+        'equippedCardSurfaceId', 'equippedCardBackId', 'equippedVictoryMotionId',
+        'equippedBidCutinId', 'equippedDeputyRevealId', 'equippedRoleCardEffectId',
+        'claimedMatchIds', 'totalEarnedPoints', 'totalGachaPulls',
+        'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.uid)
+      && data.uid == uid
+      && data.uid == request.auth.uid
+      && data.points is int && data.points >= 0 && data.points <= 1000000
+      && data.totalEarnedPoints is int && data.totalEarnedPoints >= 0 && data.totalEarnedPoints <= 1000000
+      && data.totalGachaPulls is int && data.totalGachaPulls >= 0 && data.totalGachaPulls <= 310
+      && data.ownedStampIds is list && data.ownedStampIds.size() >= 4 && data.ownedStampIds.size() <= 25
+      && data.ownedStampIds.hasAll(['hello', 'thanks', 'yoroshiku', 'otsukare'])
+      && data.stampLoadoutIds is list && data.stampLoadoutIds.size() <= 4
+      && data.ownedItemIds is list && data.ownedItemIds.size() <= 310
+      && data.claimedMatchIds is list && data.claimedMatchIds.size() <= 500
+      && (data.equippedCardSurfaceId == null || isValidId(data.equippedCardSurfaceId))
+      && (data.equippedCardBackId == null || isValidId(data.equippedCardBackId))
+      && (data.equippedVictoryMotionId == null || isValidId(data.equippedVictoryMotionId))
+      && (data.equippedBidCutinId == null || isValidId(data.equippedBidCutinId))
+      && (data.equippedDeputyRevealId == null || isValidId(data.equippedDeputyRevealId))
+      && (data.equippedRoleCardEffectId == null || isValidId(data.equippedRoleCardEffectId))
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
     }
 
     // =========================================================
@@ -264,6 +310,94 @@ service cloud.firestore {
         allow delete: if isOwner(uid)
           && isValidId(uid)
           && isValidId(gameId)
+          && exists(/databases/$(database)/documents/users/$(uid));
+      }
+
+      // =========================================================
+      // /users/{uid}/stampWallet/{walletId} — Points & Gacha Wallet
+      // =========================================================
+      match /stampWallet/{walletId} {
+        allow get: if isOwner(uid)
+          && isValidId(uid)
+          && walletId == 'wallet'
+          && exists(/databases/$(database)/documents/users/$(uid));
+
+        allow list: if false;
+
+        allow create: if isOwner(uid)
+          && isValidId(uid)
+          && walletId == 'wallet'
+          && exists(/databases/$(database)/documents/users/$(uid))
+          && isValidStampWallet(incoming(), uid)
+          && incoming().points == 0
+          && incoming().totalEarnedPoints == 0
+          && incoming().totalGachaPulls == 0
+          && incoming().ownedStampIds.size() == 4
+          && incoming().ownedItemIds.size() == 0
+          && incoming().claimedMatchIds.size() == 0
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isOwner(uid)
+          && isValidId(uid)
+          && walletId == 'wallet'
+          && exists(/databases/$(database)/documents/users/$(uid))
+          && isValidStampWallet(incoming(), uid)
+          && incoming().uid == existing().uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action 1: Record completed match point reward (max +100pt per update)
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'points', 'totalEarnedPoints', 'claimedMatchIds', 'updatedAt'
+              ])
+              && incoming().points > existing().points
+              && incoming().points <= existing().points + 100
+              && incoming().totalEarnedPoints == existing().totalEarnedPoints + (incoming().points - existing().points)
+              && incoming().claimedMatchIds.size() >= existing().claimedMatchIds.size()
+            )
+            ||
+            // Action 2: Direct stamp purchase (exact -300pt, +1 stamp)
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'points', 'ownedStampIds', 'updatedAt'
+              ])
+              && incoming().points == existing().points - 300
+              && incoming().ownedStampIds.size() == existing().ownedStampIds.size() + 1
+              && incoming().ownedStampIds.hasAll(existing().ownedStampIds)
+            )
+            ||
+            // Action 3: Single gacha pull (exact -100pt, +1 unowned item)
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'points', 'ownedItemIds', 'totalGachaPulls', 'updatedAt'
+              ])
+              && incoming().points == existing().points - 100
+              && incoming().ownedItemIds.size() == existing().ownedItemIds.size() + 1
+              && incoming().ownedItemIds.hasAll(existing().ownedItemIds)
+              && incoming().totalGachaPulls == existing().totalGachaPulls + 1
+            )
+            ||
+            // Action 4: Update 4-slot loadout or equipped cosmetics (0pt change)
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'stampLoadoutIds',
+                'equippedCardSurfaceId',
+                'equippedCardBackId',
+                'equippedVictoryMotionId',
+                'equippedBidCutinId',
+                'equippedDeputyRevealId',
+                'equippedRoleCardEffectId',
+                'updatedAt'
+              ])
+              && incoming().points == existing().points
+            )
+          );
+
+        allow delete: if isOwner(uid)
+          && isValidId(uid)
+          && walletId == 'wallet'
           && exists(/databases/$(database)/documents/users/$(uid));
       }
     }

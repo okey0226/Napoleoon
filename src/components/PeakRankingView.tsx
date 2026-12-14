@@ -149,7 +149,7 @@ export function PeakRankingView({
         >
           <h2 className="font-bold text-[#f4d78e] text-xs sm:text-sm">集計ルール</h2>
           <p className="leading-relaxed">
-            軸値の順序は <span className="font-mono-num text-white">ソロ16+ (22〜26) &gt; ソロ15 (21) &gt; NT20 (20.5) &gt; 切り札20 (20) &gt; 19以下 (宣言数) &gt; 成功なし (12)</span> です。
+            軸値は <span className="font-mono-num text-white">宣言数 ＋ スート補正（♣+0 / ♦+0.1 / ♥+0.2 / ♠+0.3 / NT+0.4）</span> で算出します（例：<span className="font-mono-num text-[#f4d78e]">♦15 (15.1) ＜ ♠15 (15.3) ＜ ♦16 (16.1)</span>）。さらに<span className="text-white font-semibold">ソロ15</span>は <span className="font-mono-num text-white">21〜21.4</span>、<span className="text-white font-semibold">ソロ16〜20</span>は <span className="font-mono-num text-white">22〜26.4</span> となります（成功なし = 12）。
           </p>
           <p className="leading-relaxed">
             集計対象は<span className="text-white font-semibold">ナポレオンとして宣言を成功させた局のみ</span>です（副官としての成功・宣言失敗・全部取り負けは対象外）。

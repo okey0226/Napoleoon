@@ -6028,37 +6028,21 @@ export function decideNextBid(
               }
             }
 
-            // Direct monster jump-open under exact v2 rating EV:
-            //  - 18-20 exact-sweep kitties ALWAYS jump cleanly
-            //  - 15-17 jump-opens require clear statistical edge over staying at 13
-            if (bestVerify.samples >= 8 && (effectiveProper >= 15 || bestVerify.rateSafeCeiling >= 15) && !tournamentLeadProtect) {
+            // Direct monster jump-open ONLY for exact 18-20 10-trick sweep hands;
+            // all 13-17 hands open progressively at floorBid (13) first so teammates can respond (13 -> 14 -> 15).
+            if (bestVerify.samples >= 8 && (effectiveProper >= 18 || bestVerify.rateSafeCeiling >= 18) && !tournamentLeadProtect) {
               const baseP = bestVerify.pMake[initBid] ?? 0;
               let bestOpenNum = initBid;
               let bestOpenEv = computeV2BidRatingEV(initBid, baseP, { ...v2CtxBase, suit: chosenSuit }).ev;
-              const preAppealSeq = (initBid === 13 && myPriorBids.length === 0)
-                ? planRoleAppealSequence(chosenSuit, effectiveProper, true, null).sequence
-                : [chosenSuit];
-              const effSideAces = effHandWithOpen.filter(c => c.rank === 'A' && c.id !== '♠A').length;
-              const chosenRolesCount = getRoleCards(effHandWithOpen, chosenSuit).count;
-              const minOpenScan = (effectiveProper >= 18) ? Math.max(18, initBid + 1) : Math.max(15, initBid + 1);
+              const minOpenScan = Math.max(18, initBid + 1);
               const maxOpenScan = Math.min(20, Math.max(effectiveProper, bestVerify.rateSafeCeiling));
               for (let n = minOpenScan; n <= maxOpenScan; n++) {
                 const pN = bestVerify.pMake[n] ?? 0;
                 const kf = bestVerify.kittyFacesByBid?.[n] ?? 0;
-                if (n >= 18) {
-                  const matchesExactSweepKitty = (n === 20 && kf === 0) || (n === 19 && kf === 1) || (n === 18 && kf === 2);
-                  if (!matchesExactSweepKitty || pN < 0.66) continue;
-                } else {
-                  const canJump15to17Open = initBid === 13 && (preAppealSeq.length < 2 || n >= 16 || pN >= 0.58);
-                  if (!canJump15to17Open) continue;
-                  if (n === 16 && !hasMightyCard && effSideAces === 0 && chosenRolesCount < 2) continue;
-                  const reqP = n === 17 ? 0.60 : n === 16 ? 0.58 : 0.55;
-                  const minMeanReq = n === 17 ? 16.8 : n === 16 ? 15.8 : 15.05;
-                  if (pN < reqP || bestVerify.meanNapPts < minMeanReq || bestVerify.rateSafeCeiling < n) continue;
-                }
+                const matchesExactSweepKitty = (n === 20 && kf === 0) || (n === 19 && kf === 1) || (n === 18 && kf === 2);
+                if (!matchesExactSweepKitty || pN < 0.66) continue;
                 const evN = computeV2BidRatingEV(n, pN, { ...v2CtxBase, suit: chosenSuit }).ev;
-                const edgeReq = n >= 18 ? 0.45 : 0.25;
-                if (evN > bestOpenEv + edgeReq) {
+                if (evN > bestOpenEv + 0.45) {
                   bestOpenEv = evN;
                   bestOpenNum = n;
                 }
@@ -6429,38 +6413,24 @@ export function decideNextBid(
             }
           }
 
-          // Step A: v2 Rating EV-optimal step/jump for strong 15-20 hands
+          // Step A: Direct jump ONLY for verified 18-20 exact-sweep hands;
+          // all 13-17 hands climb progressively via minLegalNum (13 -> 14 -> 15) to verify partner echo.
           const chosenRoles = getRoleCards(effHandWithOpen, bestOvercall.suit).count;
-          const eligibleForJump = bestOvercall.properBid >= 15 || role?.role === 'NAP' || chosenRoles >= 2;
-          if (eligibleForJump && (bestOvercall.properBid >= 15 || verified.rateSafeCeiling >= 15 || (bestOvercall.partnerBoosted && bestOvercall.properBid >= 14)) && bestOvercall.num < 20) {
+          const eligibleForJump = bestOvercall.properBid >= 18 || role?.role === 'NAP' || chosenRoles >= 2;
+          if (eligibleForJump && (bestOvercall.properBid >= 18 || verified.rateSafeCeiling >= 18) && bestOvercall.num < 20) {
             const baseAllow = bestOvercall.num === 20 ? (verified.pMake[20] >= 0.55 ? Math.min(0.05, partnerAllowance) : 0) : partnerAllowance;
             const baseP = Math.min(0.98, Math.max(0, (verified.pMake[bestOvercall.num] ?? 0) - contestedJackDiscount) + baseAllow);
             const baseEv = computeV2BidRatingEV(bestOvercall.num, baseP, { ...v2CtxBase, suit: bestOvercall.suit }).ev;
-            const contestedOrSynergy = bestOvercall.partnerBoosted || currentHigh.num >= 15;
-            const partnerMeanCredit = bestOvercall.partnerBoosted ? 0.75 : 0;
             let bestJumpNum = bestOvercall.num;
             let bestJumpEv = baseEv;
             const maxScan = Math.min(20, Math.max(bestOvercall.properBid, verified.rateSafeCeiling));
-            for (let n = Math.max(15, bestOvercall.num + 1); n <= maxScan; n++) {
+            for (let n = Math.max(18, bestOvercall.num + 1); n <= maxScan; n++) {
               const rawPN = Math.max(0, (verified.pMake[n] ?? 0) - contestedJackDiscount);
               const kf = verified.kittyFacesByBid?.[n] ?? 0;
-              const allowN = n === 20 ? (rawPN >= 0.55 ? Math.min(0.05, partnerAllowance) : 0) : partnerAllowance;
-              const pN = Math.min(0.98, rawPN + allowN);
-              const multiTrickJump = n >= bestOvercall.num + 2 && bestOvercall.num <= 14;
-              if (multiTrickJump && n <= 17) {
-                const meanReq = n === 17 ? 16.3 : n === 16 ? 15.5 : 14.8;
-                const jumpPFloor = n === 17 ? 0.57 : n === 16 ? 0.54 : 0.51;
-                if (verified.meanNapPts + partnerMeanCredit < meanReq || pN < jumpPFloor || (verified.rateSafeCeiling < n && !bestOvercall.partnerBoosted)) continue;
-              }
-              const strictPowerFloor = contestedOrSynergy
-                ? (n >= 20 ? 0.68 : n === 19 ? (kf === 1 ? 0.58 : 0.72) : n === 18 ? (kf >= 1 ? 0.54 : 0.60) : n === 17 ? 0.56 : n === 16 ? 0.53 : 0.50)
-                : (n >= 20 ? 0.68 : n === 19 ? (kf === 1 ? 0.60 : 0.74) : n === 18 ? (kf >= 1 ? 0.56 : 0.62) : n === 17 ? 0.58 : n === 16 ? 0.55 : 0.51);
-              if (pN < strictPowerFloor) continue;
-              const overMeanMargin = n === 17 ? 0.25 : n === 16 ? 0.35 : 0.45;
-              if (n <= 17 && verified.meanNapPts + partnerMeanCredit < n - overMeanMargin) continue;
-              const evN = computeV2BidRatingEV(n, pN, { ...v2CtxBase, suit: bestOvercall.suit }).ev;
-              const minEvEdge = n >= 18 ? 0.35 : 0.25;
-              if (evN > bestJumpEv + minEvEdge) {
+              const matchesExactSweepKitty = (n === 20 && kf === 0) || (n === 19 && kf === 1) || (n === 18 && kf === 2);
+              if (!matchesExactSweepKitty || rawPN < 0.66) continue;
+              const evN = computeV2BidRatingEV(n, Math.min(0.98, rawPN), { ...v2CtxBase, suit: bestOvercall.suit }).ev;
+              if (evN > bestJumpEv + 0.35) {
                 bestJumpEv = evN;
                 bestJumpNum = n;
               }

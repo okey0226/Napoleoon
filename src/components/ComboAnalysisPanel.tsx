@@ -12,7 +12,13 @@ import {
   getSuitLadderIds,
   type ComboArchetypePreset,
 } from '../game/combo-simulator.ts';
+import {
+  computeWinThresholdStats,
+  formatApproxOdds,
+  normalizeEvBarPercent,
+} from '../utils/strategyLabVisuals.ts';
 import { ComboChartsSection } from './ComboChartsSection.tsx';
+import { LabSummaryHeader } from './LabSummaryHeader.tsx';
 
 const RED_SUITS = new Set<Suit>(['♥', '♦']);
 const CONTRACT_OPTIONS: Array<{ value: BidSuit; label: string }> = [
@@ -155,6 +161,17 @@ export function ComboAnalysisPanel() {
   const { runout, establishment, leadOrder, distribution, simulation } = analysis;
   const hasCards = analysis.orderedHandIds.length > 0;
 
+  const winStats = useMemo(
+    () => computeWinThresholdStats(simulation.trickWinDistribution, analysis.orderedHandIds.length),
+    [simulation.trickWinDistribution, analysis.orderedHandIds.length],
+  );
+
+  const leadEvBounds = useMemo(() => {
+    if (leadOrder.options.length === 0) return { min: 0, max: 1 };
+    const vals = leadOrder.options.map(o => o.compositeEV);
+    return { min: Math.min(...vals), max: Math.max(...vals) };
+  }, [leadOrder.options]);
+
   return (
     <section
       aria-labelledby="combo-analysis-heading"
@@ -193,6 +210,48 @@ export function ComboAnalysisPanel() {
           </button>
         </div>
       </div>
+
+      {/* 3-Part Visual Summary Header */}
+      <LabSummaryHeader
+        testIdPrefix="combo-summary"
+        whatLabel="スート回し切り・相手札落ち確率"
+        whatText="選択スートの自手・既出・相手未出から、超幾何厳密計算で期待勝利数と上位札ドロップ昇格率を求め、4,000回試行でk勝以上の達成率分布を算出します。"
+        resultHeadline={
+          hasCards
+            ? `厳密期待 ${runout.expectedTotalRunoutWins.toFixed(2)}勝 / ${runout.myLength}枚`
+            : '手札未選択（札を選んで分析）'
+        }
+        resultTone={
+          !hasCards
+            ? 'neutral'
+            : runout.expectedTotalRunoutWins >= runout.myLength * 0.7
+              ? 'good'
+              : 'gold'
+        }
+        resultDetail={
+          hasCards
+            ? `4,000回試行平均 ${simulation.simExpectedRunoutTricks.toFixed(2)}勝 · 1勝以上 ${formatPct(winStats.atLeastOneProb)} · 全${runout.myLength}勝完走 ${formatPct(winStats.fullSweepProb)}`
+            : '上のスートカード列をクリックして手札を指定するか、プリセットを選択してください。'
+        }
+        premiseItems={[
+          {
+            label: 'スート / 契約',
+            value: `${suit} · ${contractSuit === 'NT' ? 'NT' : `切札${contractSuit}`}`,
+          },
+          {
+            label: '進行 / 裏札',
+            value: `${trickNo + 1}T目 · ${kittyUnseenCount === 0 ? 'ナポ(裏0)' : '連合(裏2)'}`,
+          },
+          {
+            label: '手札 / 既出 / 未出',
+            value: `${analysis.orderedHandIds.length} / ${analysis.seenSuitIds.length} / ${analysis.unseenSuitIds.length}枚`,
+          },
+          {
+            label: 'ボイド / エントリー',
+            value: `${enemyVoidCount}人 · 外${outsideEntries}回`,
+          },
+        ]}
+      />
 
       {/* Archetype Presets */}
       <div className="mt-4">
@@ -566,6 +625,93 @@ export function ComboAnalysisPanel() {
             </div>
           </div>
 
+          {/* Win-Threshold Summary Strip */}
+          <div
+            data-testid="combo-win-thresholds"
+            className="mt-4 grid grid-cols-1 sm:grid-cols-3 gap-3"
+          >
+            {[
+              {
+                label: '1勝以上の達成率',
+                prob: winStats.atLeastOneProb,
+                barColor: 'bg-[#83e3b4]',
+                textColor: 'text-[#83e3b4]',
+              },
+              {
+                label: `${winStats.halfTargetWins}勝以上（半数超え）`,
+                prob: winStats.atLeastHalfProb,
+                barColor: 'bg-[#e1bc70]',
+                textColor: 'text-[#f4d78e]',
+              },
+              {
+                label: `全${runout.myLength}勝完走率`,
+                prob: winStats.fullSweepProb,
+                barColor: 'bg-[#93c5fd]',
+                textColor: 'text-white',
+              },
+            ].map(item => (
+              <div
+                key={item.label}
+                className="p-3 rounded-lg bg-[#081a15] border border-white/10"
+              >
+                <div className="flex items-baseline justify-between gap-2 text-xs">
+                  <span className="text-[#cbd8d1] font-semibold">{item.label}</span>
+                  <span className={`font-mono-num tabular-nums font-bold ${item.textColor}`}>
+                    {formatPct(item.prob)}
+                  </span>
+                </div>
+                <div className="relative h-2 w-full rounded-full bg-white/10 overflow-hidden mt-2">
+                  <div
+                    className={`h-full rounded-full transition-all duration-200 ${item.barColor}`}
+                    style={{ width: `${Math.min(100, Math.max(0, item.prob * 100))}%` }}
+                  />
+                  <span className="absolute top-0 bottom-0 left-1/2 w-px bg-white/30" aria-hidden="true" />
+                </div>
+                <div className="text-[11px] font-mono-num text-[#9cb5a9] mt-1">
+                  {formatApproxOdds(item.prob)}（4,000回試行）
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {/* Threat Drop vs Round-2 Same-2 Comparison */}
+          {establishment.missingThreats.length > 0 && establishment.targetCard && (
+            <div className="mt-3 p-3.5 rounded-lg bg-[#081a15] border border-[#e1bc70]/25 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <span className="font-semibold text-[#83e3b4]">
+                    {establishment.targetCard.id} 昇格ドロップ率（{establishment.missingThreats.map(c => c.id).join('・')}落下）
+                  </span>
+                  <span className="font-mono-num tabular-nums font-bold text-[#f4d78e]">
+                    {formatPct(establishment.exactDropProb)}
+                  </span>
+                </div>
+                <div className="h-2 w-full rounded-full bg-white/10 overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-[#83e3b4]"
+                    style={{ width: `${Math.min(100, Math.max(0, establishment.exactDropProb * 100))}%` }}
+                  />
+                </div>
+              </div>
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <span className="font-semibold text-[#fca5a5]">
+                    2巡目セイム2残存被弾リスク
+                  </span>
+                  <span className="font-mono-num tabular-nums font-bold text-[#fca5a5]">
+                    {formatPct(runout.round2SameTwoRisk)}
+                  </span>
+                </div>
+                <div className="h-2 w-full rounded-full bg-white/10 overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-[#f87171]"
+                    style={{ width: `${Math.min(100, Math.max(0, runout.round2SameTwoRisk * 100))}%` }}
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Concise Analytical Summary */}
           <div className="mt-3 px-3.5 py-2.5 rounded-lg bg-[#081a15] border border-white/10 text-xs text-[#d6e3dc] leading-relaxed">
             <span className="font-bold text-[#f4d78e] mr-2">分析所見</span>
@@ -674,6 +820,37 @@ export function ComboAnalysisPanel() {
                     </span>
                   </div>
                   <p className="text-xs text-[#b8cbc0] mb-2 leading-relaxed">{leadOrder.verdictJa}</p>
+                  {/* Visual EV Comparison Bars */}
+                  <div
+                    data-testid="combo-lead-order-bars"
+                    className="mb-3 p-3 rounded-lg border border-white/10 bg-[#081a15] space-y-2"
+                  >
+                    {leadOrder.options.map(opt => {
+                      const isBest = opt.strategy === leadOrder.recommended.strategy;
+                      const barPct = normalizeEvBarPercent(opt.compositeEV, leadEvBounds.min, leadEvBounds.max);
+                      return (
+                        <div key={opt.strategy} className="text-xs">
+                          <div className="flex items-center justify-between gap-2 mb-1">
+                            <span className={isBest ? 'font-bold text-[#83e3b4]' : 'text-[#cbd8d1]'}>
+                              {opt.labelJa}
+                              {isBest && <span className="ml-1.5 text-[10px] text-[#f4d78e]">最適</span>}
+                            </span>
+                            <span className={`font-mono-num tabular-nums font-bold ${isBest ? 'text-[#f4d78e]' : 'text-[#d6e3dc]'}`}>
+                              EV {opt.compositeEV >= 0 ? '+' : ''}{opt.compositeEV.toFixed(2)}
+                            </span>
+                          </div>
+                          <div className="h-2 w-full rounded-full bg-white/10 overflow-hidden">
+                            <div
+                              className={`h-full rounded-full transition-all duration-200 ${
+                                isBest ? 'bg-[#e1bc70]' : 'bg-[#2a6b54]'
+                              }`}
+                              style={{ width: `${barPct}%` }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
                   <div className="overflow-x-auto rounded-lg border border-white/10 bg-[#081a15]">
                     <table className="w-full text-left border-collapse text-xs">
                       <thead>

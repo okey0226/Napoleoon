@@ -1888,3 +1888,64 @@ test('Deputy aggressive feeding to Napoleon & cheapest guaranteed-winner selecti
   assert.equal(chooseCardToPlay(ctxNtAKQ)?.id, '♦Q');
   assert.equal(chooseCardWithMCTS(ctxNtAKQ)?.id, '♦Q');
 });
+
+test('COM progressive auction: strong 15-17 hands open at 13 and step 13 -> 14 -> 15 to test table responses instead of jumping directly to 15+', () => {
+  const params = defaultStrategy();
+  // Genuine 15-16 ♥ powerhouse (needs partner/♠A, NOT an 18-20 exact solo sweep)
+  const strongHeartHand = [
+    c('♥A'), c('♥Q'), c('♥J'), c('♥9'), c('♥7'),
+    c('♠J'), c('♦J'), c('♦10'), c('♦6'), c('♦2'),
+  ];
+  const openKitty = [c('♦A'), c('♣2')];
+  const role = determineRole(strongHeartHand, params, openKitty);
+  assert.equal(role.role, 'NAP');
+
+  // 1) Empty board: must open at 13 (checking synergy around table), NEVER jump directly to 15/16/17
+  const step1 = decideNextBid(
+    strongHeartHand,
+    { num: 12, suit: '', player: -1, solo: false },
+    role,
+    params,
+    [],
+    { mySeat: 0, openKitty, round: 1, minBid: 13 },
+  );
+  assert.equal(step1.type, 'BID');
+  assert.equal(step1.num, 13, `Strong 15-17 hand must start at 13 on empty board, got ${step1.num}${step1.suit}`);
+  assert.ok((step1.properBid ?? 0) >= 15, `Expected properBid >= 15, got ${step1.properBid}`);
+
+  // 2) After partner responds 13NT (S4) or rival bids 13♠, must step to 14 (NOT jump straight to 15/16)
+  const histStep14 = [
+    { round: 1, seat: 0, num: 13, suit: '♥', action: 'OPEN' },
+    { round: 1, seat: 2, num: 13, suit: 'NT', action: 'S4' },
+  ];
+  const step2 = decideNextBid(
+    strongHeartHand,
+    { num: 13, suit: 'NT', player: 2, solo: false },
+    role,
+    params,
+    [],
+    { bidHistory: histStep14, mySeat: 0, openKitty, round: 1, minBid: 13 },
+  );
+  assert.equal(step2.type, 'BID');
+  assert.equal(step2.num, 14, `Must step to 14 after 13NT response instead of jumping to 15+, got ${step2.num}${step2.suit}`);
+  assert.equal(step2.suit, '♥');
+
+  // 3) After further push/echo at 14 (e.g. 14♠ or 14NT), steps cleanly from 14 -> 15
+  const histStep15 = [
+    ...histStep14,
+    { round: 1, seat: 0, num: 14, suit: '♥', action: 'STEP' },
+    { round: 1, seat: 3, num: 14, suit: '♠', action: 'STEP' },
+  ];
+  const step3 = decideNextBid(
+    strongHeartHand,
+    { num: 14, suit: '♠', player: 3, solo: false },
+    role,
+    params,
+    [],
+    { bidHistory: histStep15, mySeat: 0, openKitty, round: 1, minBid: 13 },
+  );
+  assert.equal(step3.type, 'BID');
+  assert.equal(step3.num, 15, `Must climb 14 -> 15 step by step, got ${step3.num}${step3.suit}`);
+  assert.equal(step3.suit, '♥');
+});
+

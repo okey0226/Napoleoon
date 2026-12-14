@@ -1597,6 +1597,7 @@ function serializeOnlineViewForSeat(m: any, viewerSeat: number) {
       : null,
     deadline: m.deadline,
     result: m.result || null,
+    matchRatingRounds: Array.isArray(m.matchRatingRounds) ? m.matchRatingRounds : [],
   };
 }
 
@@ -2013,8 +2014,7 @@ function onlineFinishRound(m: any) {
   const finalRule = m.round >= 10 ? finalAuctionRule(m.matchScores, m.mult) : null;
   const lowestScoreAfter = finalRule ? m.matchScores[finalRule.bottomSeat] : 0;
   const isBottomTiedAfter = !!(finalRule && lowestScoreAfter === m.matchScores[finalRule.fourthSeat]);
-  const bottomTieHasRiser = isBottomTiedAfter && m.matchScores.some((scoreVal: number, seatIdx: number) => scoreVal === lowestScoreAfter && sc[seatIdx] > 0);
-  const replayAllLast = !!(m.round >= 10 && isBottomTiedAfter && bottomTieHasRiser);
+  const replayAllLast = !!(m.round >= 10 && isBottomTiedAfter);
   let lastRound = m.round >= 10 && !replayAllLast;
   let forceBreak = false;
   if (replayAllLast) {
@@ -2054,6 +2054,9 @@ function onlineFinishRound(m: any) {
     made,
     points,
     allTakeLoss,
+    mult: m.mult,
+    scoreChanges: sc.slice(),
+    allLastReplay: replayAllLast,
     declarationDeltas: roundDeclarationDeltas,
     blunderDeltas: blunderResult.deltas,
     blunders: blunderResult.events,
@@ -2473,7 +2476,10 @@ function enterOnlineAuctionOrAllLast(m: any, now: number) {
       const confirmTimeoutMs = getAllLastConfirmTimeoutMs(m.kind);
       m.deadline = confirmTimeoutMs > 0 ? now + confirmTimeoutMs : 0;
       const agPrefix = m.mult > 1 ? `オールグリーン${m.mult}倍：` : '';
-      m.notice = `${agPrefix}オーラス（第10局）：最低宣言枚数を確認してください。全員の確認で進行します。`;
+      const stageLabel = m.playoff
+        ? `プレーオフ（延長第${Math.max(1, m.playoffCount || 1)}戦）`
+        : 'オーラス（第10局）';
+      m.notice = `${agPrefix}${stageLabel}：最低宣言枚数を確認してください。全員の確認で進行します。`;
     }
   } else {
     m.phase = 'auction';

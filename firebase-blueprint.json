@@ -203,6 +203,26 @@
           "type": "array",
           "description": "Per-round contract, outcome, role, and suit trick statistics."
         },
+        "peakDeclaration": {
+          "type": "number",
+          "description": "Highest successful Napoleon declaration axis value achieved by the user in this match."
+        },
+        "peakDelta": {
+          "type": "number",
+          "description": "Rating delta from the Peak Declaration ranking axis."
+        },
+        "ratingFormulaVersion": {
+          "type": "number",
+          "description": "Version of the rating calculation formula used for this match."
+        },
+        "peakTrophy": {
+          "type": "object",
+          "description": "Single highest successful Napoleon 10-card hand trophy achieved by the user in this match."
+        },
+        "eliteTrophies": {
+          "type": "array",
+          "description": "Bounded list (max 15) of all winning Napoleon 10-card hands in this match with declaration 20 or solo >= 15."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",
@@ -222,6 +242,100 @@
         "rounds",
         "createdAt"
       ]
+    },
+    "StampWallet": {
+      "title": "StampWallet",
+      "description": "Owner-only wallet tracking earned points, purchased stamps, 4-slot stamp loadout, gacha unlocks, and equipped cosmetic effects.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "points": {
+          "type": "integer",
+          "description": "Current unspent point balance."
+        },
+        "ownedStampIds": {
+          "type": "array",
+          "description": "List of unlocked base stamp IDs including the 4 free greeting stamps."
+        },
+        "stampLoadoutIds": {
+          "type": "array",
+          "description": "Up to 4 equipped stamp or stamp-variant IDs usable during matches."
+        },
+        "ownedItemIds": {
+          "type": "array",
+          "description": "List of unique gacha item IDs unlocked (max 310)."
+        },
+        "equippedCardSurfaceId": {
+          "type": ["string", "null"],
+          "description": "Equipped card front skin item ID or null for default."
+        },
+        "equippedCardBackId": {
+          "type": ["string", "null"],
+          "description": "Equipped card back skin item ID or null for default."
+        },
+        "equippedVictoryMotionId": {
+          "type": ["string", "null"],
+          "description": "Equipped 20-bid victory motion item ID or null for default."
+        },
+        "equippedBidCutinId": {
+          "type": ["string", "null"],
+          "description": "Equipped 17+ bid cut-in item ID or null for default."
+        },
+        "equippedDeputyRevealId": {
+          "type": ["string", "null"],
+          "description": "Equipped deputy reveal effect item ID or null for default."
+        },
+        "equippedRoleCardEffectId": {
+          "type": ["string", "null"],
+          "description": "Equipped Mighty / role-J effect item ID or null for default."
+        },
+        "claimedMatchIds": {
+          "type": "array",
+          "description": "Idempotency keys of matches whose points were already credited."
+        },
+        "totalEarnedPoints": {
+          "type": "integer",
+          "description": "Cumulative points earned across completed matches."
+        },
+        "totalGachaPulls": {
+          "type": "integer",
+          "description": "Total number of gacha pulls performed (max 310)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of wallet creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last wallet update."
+        }
+      },
+      "required": [
+        "uid",
+        "points",
+        "ownedStampIds",
+        "stampLoadoutIds",
+        "ownedItemIds",
+        "equippedCardSurfaceId",
+        "equippedCardBackId",
+        "equippedVictoryMotionId",
+        "equippedBidCutinId",
+        "equippedDeputyRevealId",
+        "equippedRoleCardEffectId",
+        "claimedMatchIds",
+        "totalEarnedPoints",
+        "totalGachaPulls",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -236,6 +350,10 @@
     "/users/{uid}/pastGames/{gameId}": {
       "schema": { "$ref": "#/entities/PastGameRecord" },
       "description": "Owner-only immutable match history subcollection under each user."
+    },
+    "/users/{uid}/stampWallet/{walletId}": {
+      "schema": { "$ref": "#/entities/StampWallet" },
+      "description": "Owner-only point balance, stamp shop unlocks, loadout, and gacha cosmetics."
     }
   }
 }

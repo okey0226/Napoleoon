@@ -21,6 +21,8 @@ import {
   type SameTwoVerdictCode,
   type SeatPosition,
 } from '../game/same-two-calculator.ts';
+import { computeTopNCoverage, formatApproxOdds } from '../utils/strategyLabVisuals.ts';
+import { LabSummaryHeader } from './LabSummaryHeader.tsx';
 
 const RED_SUITS = new Set<Suit>(['♥', '♦']);
 
@@ -283,6 +285,11 @@ export function SameTwoCalcPanel() {
 
   const verdictStyle = verdictBannerStyle(result.verdictCode);
 
+  const topNCoverage = useMemo(
+    () => computeTopNCoverage(result.suitLengthDistributions),
+    [result.suitLengthDistributions],
+  );
+
   const activePresetDesc = activePresetId
     ? SAME_TWO_PRESETS.find(p => p.id === activePresetId)?.description
     : null;
@@ -315,6 +322,53 @@ export function SameTwoCalcPanel() {
           初期局面に戻す
         </button>
       </div>
+
+      {/* 3-Part Visual Summary Header */}
+      <LabSummaryHeader
+        testIdPrefix="same-two-summary"
+        whatLabel="セイム2成立・安全勝率計算"
+        whatText="後続人数・未出枚数・既知ボイド・裏札未知数・未出役札から、超幾何DPで『2が回る確率』と『役札に上書きされない安全勝率』を厳密算出します。"
+        resultHeadline={
+          result.sameTwoRuleActive
+            ? `成立 ${formatPct(result.sameTwoActivateProb)} / 安全勝率 ${formatPct(result.cleanWinProb)}`
+            : `1T無効（全員フォロー ${formatPct(result.allFollowProb)}）`
+        }
+        resultTone={
+          !result.sameTwoRuleActive
+            ? 'neutral'
+            : result.cleanWinProb >= 0.7
+              ? 'good'
+              : result.cleanWinProb >= 0.45
+                ? 'gold'
+                : 'warn'
+        }
+        resultDetail={`${result.verdictLabel} · ${formatApproxOdds(
+          result.sameTwoRuleActive ? result.cleanWinProb : result.allFollowProb,
+        )}`}
+        premiseItems={[
+          { label: '出す札', value: `${input.suit}2` },
+          {
+            label: '契約 / トリック',
+            value: `${input.contractSuit === 'NT' ? 'NT' : `切札${input.contractSuit}`} · ${input.trickNo + 1}T目`,
+          },
+          {
+            label: '手番位置',
+            value: `${input.seatPosition}番手 (後続${result.remainingFollowers}人)`,
+          },
+          {
+            label: 'スート枚数',
+            value: `自${mySuitLength} · 未出${result.effectiveUnseen} · 既${playedInSuit}`,
+          },
+          {
+            label: '裏札 / ボイド',
+            value: `${input.unknownKittyCount === 0 ? 'ナポ(裏0)' : `裏${input.unknownKittyCount}`} · 既知${input.knownVoidBehind}人`,
+          },
+          {
+            label: '上位脅威',
+            value: result.activeKillers.length > 0 ? result.activeKillers.join('・') : 'なし',
+          },
+        ]}
+      />
 
       {/* Quick Presets */}
       <div className="mt-4">
@@ -745,9 +799,23 @@ export function SameTwoCalcPanel() {
           >
             {formatPct(result.sameTwoActivateProb)}
           </div>
-          <div className="font-mono-num tabular-nums text-[11px] text-[#b8cbc0] mt-1">
+          <div className="relative h-2 w-full rounded-full bg-white/10 overflow-hidden mt-2">
+            <div
+              className={`h-full rounded-full transition-all duration-200 ${
+                result.sameTwoActivateProb >= 0.7
+                  ? 'bg-[#83e3b4]'
+                  : result.sameTwoActivateProb >= 0.45
+                    ? 'bg-[#e1bc70]'
+                    : 'bg-[#f87171]'
+              }`}
+              style={{ width: `${Math.min(100, Math.max(0, result.sameTwoActivateProb * 100))}%` }}
+            />
+            <span className="absolute top-0 bottom-0 left-1/2 w-px bg-white/35" aria-hidden="true" />
+            <span className="absolute top-0 bottom-0 left-3/4 w-px bg-white/35" aria-hidden="true" />
+          </div>
+          <div className="font-mono-num tabular-nums text-[11px] text-[#b8cbc0] mt-1.5">
             {result.sameTwoRuleActive
-              ? `後続${result.remainingFollowers}人が全員フォロー`
+              ? `${formatApproxOdds(result.sameTwoActivateProb)} · 後続${result.remainingFollowers}人フォロー`
               : `全員フォロー率 ${formatPct(result.allFollowProb)}（1T無効）`}
           </div>
         </div>
@@ -760,10 +828,24 @@ export function SameTwoCalcPanel() {
           >
             {formatPct(result.cleanWinProb)}
           </div>
-          <div className="font-mono-num tabular-nums text-[11px] text-[#b8cbc0] mt-1">
+          <div className="relative h-2 w-full rounded-full bg-white/10 overflow-hidden mt-2">
+            <div
+              className={`h-full rounded-full transition-all duration-200 ${
+                result.cleanWinProb >= 0.7
+                  ? 'bg-[#83e3b4]'
+                  : result.cleanWinProb >= 0.45
+                    ? 'bg-[#e1bc70]'
+                    : 'bg-[#f87171]'
+              }`}
+              style={{ width: `${Math.min(100, Math.max(0, result.cleanWinProb * 100))}%` }}
+            />
+            <span className="absolute top-0 bottom-0 left-1/2 w-px bg-white/35" aria-hidden="true" />
+            <span className="absolute top-0 bottom-0 left-3/4 w-px bg-white/35" aria-hidden="true" />
+          </div>
+          <div className="font-mono-num tabular-nums text-[11px] text-[#b8cbc0] mt-1.5">
             {result.activeKillers.length > 0
               ? `役札後続リスク ${formatPct(result.killerBehindProb)} (${result.activeKillers.join('・')})`
-              : '対抗役札なし（回れば勝利）'}
+              : `${formatApproxOdds(result.cleanWinProb)} · 対抗役札なし`}
           </div>
         </div>
 
@@ -772,8 +854,15 @@ export function SameTwoCalcPanel() {
           <div className="font-mono-num tabular-nums text-2xl sm:text-3xl font-bold text-[#fca5a5] mt-1">
             {formatPct(result.anyFollowerVoidProb)}
           </div>
-          <div className="font-mono-num tabular-nums text-[11px] text-[#b8cbc0] mt-1">
-            後続ボイド人数期待値 {result.expectedVoidFollowers.toFixed(2)}人
+          <div className="relative h-2 w-full rounded-full bg-white/10 overflow-hidden mt-2">
+            <div
+              className="h-full rounded-full bg-[#f87171] transition-all duration-200"
+              style={{ width: `${Math.min(100, Math.max(0, result.anyFollowerVoidProb * 100))}%` }}
+            />
+            <span className="absolute top-0 bottom-0 left-1/2 w-px bg-white/35" aria-hidden="true" />
+          </div>
+          <div className="font-mono-num tabular-nums text-[11px] text-[#b8cbc0] mt-1.5">
+            {formatApproxOdds(result.anyFollowerVoidProb)} · 期待 {result.expectedVoidFollowers.toFixed(2)}人
           </div>
         </div>
 
@@ -784,8 +873,28 @@ export function SameTwoCalcPanel() {
             <span className="text-[#9cb5a9] text-xs font-normal mx-1">/</span>
             <span className="text-[#cbd8d1]">{formatPct(result.kittyComparison.allyCleanWinProb)}</span>
           </div>
-          <div className="font-mono-num tabular-nums text-[11px] text-[#b8cbc0] mt-1.5">
-            裏札把握で {formatPct(Math.max(0, result.kittyComparison.napCleanWinProb - result.kittyComparison.allyCleanWinProb))} 上昇
+          <div className="mt-2 space-y-1">
+            <div className="flex items-center gap-1.5 text-[10px] font-mono-num tabular-nums">
+              <span className="text-[#83e3b4] w-9 shrink-0">ナポ</span>
+              <div className="flex-1 h-1.5 rounded-full bg-white/10 overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-[#83e3b4]"
+                  style={{ width: `${Math.min(100, Math.max(0, result.kittyComparison.napCleanWinProb * 100))}%` }}
+                />
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 text-[10px] font-mono-num tabular-nums">
+              <span className="text-[#cbd8d1] w-9 shrink-0">連合</span>
+              <div className="flex-1 h-1.5 rounded-full bg-white/10 overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-[#e1bc70]"
+                  style={{ width: `${Math.min(100, Math.max(0, result.kittyComparison.allyCleanWinProb * 100))}%` }}
+                />
+              </div>
+            </div>
+          </div>
+          <div className="font-mono-num tabular-nums text-[11px] text-[#b8cbc0] mt-1">
+            裏札把握で +{formatPct(Math.max(0, result.kittyComparison.napCleanWinProb - result.kittyComparison.allyCleanWinProb))}
           </div>
         </div>
       </div>
@@ -1002,6 +1111,40 @@ export function SameTwoCalcPanel() {
             </div>
           </div>
         </div>
+
+        {/* Top-N Pattern Coverage Bar */}
+        {topNCoverage.totalPatterns > 0 && (
+          <div
+            data-testid="same-two-topn-coverage"
+            className="mb-4 p-3 rounded-lg border border-white/10 bg-[#081a15]"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs mb-1.5">
+              <span className="font-semibold text-[#cbd8d1]">頻出パターンの累積カバー率</span>
+              <span className="font-mono-num tabular-nums text-[11px] text-[#b8cbc0]">
+                上位3位 <strong className="text-[#f4d78e]">{formatPct(topNCoverage.top3Prob)}</strong>
+                <span aria-hidden="true" className="mx-1.5 text-white/25">·</span>
+                上位5位 <strong className="text-[#83e3b4]">{formatPct(topNCoverage.top5Prob)}</strong>
+                <span aria-hidden="true" className="mx-1.5 text-white/25">·</span>
+                上位8位 <strong className="text-white">{formatPct(topNCoverage.top8Prob)}</strong>
+                <span className="text-[#8da79a] ml-1.5">（全{topNCoverage.totalPatterns}通り）</span>
+              </span>
+            </div>
+            <div className="relative h-2.5 w-full rounded-full bg-white/10 overflow-hidden">
+              <div
+                className="absolute inset-y-0 left-0 rounded-full bg-[#2a6b54]"
+                style={{ width: `${Math.min(100, Math.max(0, topNCoverage.top8Prob * 100))}%` }}
+              />
+              <div
+                className="absolute inset-y-0 left-0 rounded-full bg-[#83e3b4]"
+                style={{ width: `${Math.min(100, Math.max(0, topNCoverage.top5Prob * 100))}%` }}
+              />
+              <div
+                className="absolute inset-y-0 left-0 rounded-full bg-[#e1bc70]"
+                style={{ width: `${Math.min(100, Math.max(0, topNCoverage.top3Prob * 100))}%` }}
+              />
+            </div>
+          </div>
+        )}
 
         {/* Distribution Chart + Table */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">

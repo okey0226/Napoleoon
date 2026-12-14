@@ -1,12 +1,15 @@
 import { useEffect, useState } from 'react';
-import { ArrowLeft, Bell, BellOff, LogOut, Mail, Send, Smartphone, Trophy, UserCheck } from 'lucide-react';
+import { ArrowLeft, Bell, BellOff, Coins, LogOut, Mail, Send, ShoppingBag, Smartphone, Sparkles, Trophy, UserCheck, Wand2 } from 'lucide-react';
 import type { UserProfile } from '../types/app.ts';
+import type { CosmeticSlot, GachaCatalogItem } from '../utils/stampShop.ts';
+import type { StampWallet } from '../utils/stampWallet.ts';
 import {
   getNotificationPermission,
   isPushSupported,
   type NotificationSettingsState,
 } from '../utils/pushNotifications.ts';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
+import { ShopGachaPanel } from './ShopGachaPanel.tsx';
 import {
   ensureUserProfile,
   signInWithGoogle,
@@ -15,9 +18,20 @@ import {
 } from '../firebase.ts';
 import salonBackdrop from '../assets/images/title_salon_backdrop_1795258754146.jpg';
 
+export type ProfileSubTab = 'account' | 'shop' | 'gacha' | 'wardrobe';
+
 interface ProfileViewProps {
   profile: UserProfile | null;
   authLoading: boolean;
+  initialTab?: ProfileSubTab;
+  wallet: StampWallet | null;
+  guestLoadoutIds: string[];
+  loadoutLocked: boolean;
+  walletBusy: boolean;
+  onPurchaseStamp: (stampId: string) => Promise<void>;
+  onUpdateLoadout: (nextIds: string[]) => Promise<void>;
+  onPullGacha: () => Promise<GachaCatalogItem | null>;
+  onEquipCosmetic: (slot: CosmeticSlot, itemId: string | null) => Promise<void>;
   notificationSettings: NotificationSettingsState | null;
   notificationBusy: boolean;
   onEnablePush: () => void;
@@ -56,6 +70,15 @@ function GoogleIcon() {
 export function ProfileView({
   profile,
   authLoading,
+  initialTab = 'account',
+  wallet,
+  guestLoadoutIds,
+  loadoutLocked,
+  walletBusy,
+  onPurchaseStamp,
+  onUpdateLoadout,
+  onPullGacha,
+  onEquipCosmetic,
   notificationSettings,
   notificationBusy,
   onEnablePush,
@@ -67,12 +90,17 @@ export function ProfileView({
   onLogout,
   onBack,
 }: ProfileViewProps) {
+  const [subTab, setSubTab] = useState<ProfileSubTab>(initialTab);
   const [displayName, setDisplayName] = useState(profile?.id || '');
   const [dorm, setDorm] = useState(profile?.dorm || '');
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [bgFailed, setBgFailed] = useState(false);
+
+  useEffect(() => {
+    setSubTab(initialTab);
+  }, [initialTab]);
 
   useEffect(() => {
     setDisplayName(profile?.id || '');
@@ -188,12 +216,102 @@ export function ProfileView({
         </div>
       </header>
 
-      <main className="px-4 sm:px-8 py-7 max-w-2xl mx-auto">
-        <h1 className="font-display text-3xl sm:text-4xl font-bold text-white mb-6">
-          {profile ? 'プロフィール' : 'Googleログイン'}
-        </h1>
+      <main className="px-4 sm:px-8 py-7 max-w-2xl mx-auto space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h1 className="font-display text-3xl sm:text-4xl font-bold text-white">
+            {subTab === 'account'
+              ? profile ? 'プロフィール' : 'Googleログイン'
+              : subTab === 'shop'
+                ? 'スタンプ・装備枠'
+                : subTab === 'gacha'
+                  ? 'ポイントガチャ'
+                  : '演出・カード装備'}
+          </h1>
+          <div
+            data-testid="wallet-points-badge"
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl border border-[#e1bc70]/50 bg-[#0b231c] text-xs font-bold text-[#f4d78e] shadow"
+          >
+            <Coins className="w-4 h-4 text-[#e1bc70]" />
+            <span className="font-mono-num text-base font-black">{profile ? (wallet?.points ?? 0) : 0}</span>
+            <span>pt</span>
+          </div>
+        </div>
 
-        {authLoading ? (
+        {/* Sub-tab navigation */}
+        <div
+          role="tablist"
+          aria-label="メニュー切り替え"
+          className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 p-1 rounded-xl bg-[#061511] border border-[#e1bc70]/25"
+        >
+          <button
+            type="button"
+            role="tab"
+            data-testid="tab-account"
+            aria-selected={subTab === 'account'}
+            onClick={() => setSubTab('account')}
+            className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+              subTab === 'account' ? 'bg-[#e1bc70] text-[#0c2019]' : 'text-[#b5c7bd] hover:text-white'
+            }`}
+          >
+            <UserCheck className="w-3.5 h-3.5" />
+            アカウント
+          </button>
+          <button
+            type="button"
+            role="tab"
+            data-testid="tab-shop"
+            aria-selected={subTab === 'shop'}
+            onClick={() => setSubTab('shop')}
+            className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+              subTab === 'shop' ? 'bg-[#e1bc70] text-[#0c2019]' : 'text-[#b5c7bd] hover:text-white'
+            }`}
+          >
+            <ShoppingBag className="w-3.5 h-3.5" />
+            ショップ・枠
+          </button>
+          <button
+            type="button"
+            role="tab"
+            data-testid="tab-gacha"
+            aria-selected={subTab === 'gacha'}
+            onClick={() => setSubTab('gacha')}
+            className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+              subTab === 'gacha' ? 'bg-[#e1bc70] text-[#0c2019]' : 'text-[#b5c7bd] hover:text-white'
+            }`}
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            ガチャ
+          </button>
+          <button
+            type="button"
+            role="tab"
+            data-testid="tab-wardrobe"
+            aria-selected={subTab === 'wardrobe'}
+            onClick={() => setSubTab('wardrobe')}
+            className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+              subTab === 'wardrobe' ? 'bg-[#e1bc70] text-[#0c2019]' : 'text-[#b5c7bd] hover:text-white'
+            }`}
+          >
+            <Wand2 className="w-3.5 h-3.5" />
+            演出・札装備
+          </button>
+        </div>
+
+        {subTab !== 'account' ? (
+          <ShopGachaPanel
+            activeTab={subTab}
+            isSignedIn={Boolean(profile)}
+            wallet={wallet}
+            guestLoadoutIds={guestLoadoutIds}
+            loadoutLocked={loadoutLocked}
+            busy={walletBusy}
+            onPurchaseStamp={onPurchaseStamp}
+            onUpdateLoadout={onUpdateLoadout}
+            onPullGacha={onPullGacha}
+            onEquipCosmetic={onEquipCosmetic}
+            onRequestSignIn={() => setSubTab('account')}
+          />
+        ) : authLoading ? (
           <section className="game-panel-surface p-8 rounded-2xl border border-[#e1bc70]/20 text-center text-sm text-[#a7bab0]">
             確認中...
           </section>

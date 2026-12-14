@@ -37,7 +37,19 @@ import {
   computeNextProfileStats,
   MAX_PAST_GAMES,
 } from './utils/profileHelpers.ts';
-import { normalizePeakTrophy } from './game/constants.ts';
+import { normalizeEliteTrophies, normalizePeakTrophy } from './game/constants.ts';
+import type { CosmeticSlot, GachaCatalogItem } from './utils/stampShop.ts';
+import {
+  applyGachaPull,
+  applyMatchReward,
+  applyStampPurchase,
+  createInitialStampWallet,
+  equipCosmetic,
+  normalizeStampWallet,
+  updateStampLoadout,
+  type ComputeMatchRewardInput,
+  type StampWallet,
+} from './utils/stampWallet.ts';
 
 export enum OperationType {
   CREATE = 'create',
@@ -457,6 +469,10 @@ export async function fetchUserPastGames(uid: string): Promise<PastGameRecord[]>
       if (normalizedTrophy) {
         item.peakTrophy = normalizedTrophy;
       }
+      const normalizedElites = normalizeEliteTrophies(data.eliteTrophies, mode);
+      if (normalizedElites.length > 0) {
+        item.eliteTrophies = normalizedElites;
+      }
       items.push(item);
     });
     return items.sort((a, b) => b.endedAt - a.endedAt);
@@ -502,4 +518,194 @@ export function subscribeLeaderboard(
       }
     },
   );
+}
+
+export async function ensureStampWallet(uid: string): Promise<StampWallet> {
+  const walletRef = doc(db, 'users', uid, 'stampWallet', 'wallet');
+  const path = `users/${uid}/stampWallet/wallet`;
+  try {
+    const snap = await getDoc(walletRef);
+    if (snap.exists()) {
+      return normalizeStampWallet(snap.data() as Partial<StampWallet>, uid);
+    }
+    const initial = createInitialStampWallet(uid);
+    await setDoc(walletRef, {
+      uid: initial.uid,
+      points: 0,
+      ownedStampIds: initial.ownedStampIds,
+      stampLoadoutIds: initial.stampLoadoutIds,
+      ownedItemIds: [],
+      equippedCardSurfaceId: null,
+      equippedCardBackId: null,
+      equippedVictoryMotionId: null,
+      equippedBidCutinId: null,
+      equippedDeputyRevealId: null,
+      equippedRoleCardEffectId: null,
+      claimedMatchIds: [],
+      totalEarnedPoints: 0,
+      totalGachaPulls: 0,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return initial;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function claimMatchPointsTx(
+  uid: string,
+  input: ComputeMatchRewardInput & { matchKey: string },
+): Promise<{ wallet: StampWallet; grantedPoints: number; alreadyClaimed: boolean }> {
+  const walletRef = doc(db, 'users', uid, 'stampWallet', 'wallet');
+  const path = `users/${uid}/stampWallet/wallet`;
+  try {
+    await ensureStampWallet(uid);
+    return await runTransaction(db, async tx => {
+      const snap = await tx.get(walletRef);
+      const current = snap.exists()
+        ? normalizeStampWallet(snap.data() as Partial<StampWallet>, uid)
+        : createInitialStampWallet(uid);
+      const outcome = applyMatchReward(current, input);
+      if (outcome.grantedPoints > 0) {
+        tx.update(walletRef, {
+          points: outcome.nextWallet.points,
+          totalEarnedPoints: outcome.nextWallet.totalEarnedPoints,
+          claimedMatchIds: outcome.nextWallet.claimedMatchIds,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      return {
+        wallet: outcome.nextWallet,
+        grantedPoints: outcome.grantedPoints,
+        alreadyClaimed: outcome.alreadyClaimed,
+      };
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function purchaseStampTx(uid: string, stampId: string): Promise<StampWallet> {
+  const walletRef = doc(db, 'users', uid, 'stampWallet', 'wallet');
+  const path = `users/${uid}/stampWallet/wallet`;
+  try {
+    await ensureStampWallet(uid);
+    return await runTransaction(db, async tx => {
+      const snap = await tx.get(walletRef);
+      const current = snap.exists()
+        ? normalizeStampWallet(snap.data() as Partial<StampWallet>, uid)
+        : createInitialStampWallet(uid);
+      const res = applyStampPurchase(current, stampId);
+      if (!res.ok) {
+        throw new Error(`stamp_purchase_failed:${res.reason}`);
+      }
+      tx.update(walletRef, {
+        points: res.nextWallet.points,
+        ownedStampIds: res.nextWallet.ownedStampIds,
+        updatedAt: serverTimestamp(),
+      });
+      return res.nextWallet;
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function pullGachaTx(
+  uid: string,
+): Promise<{ wallet: StampWallet; drawnItem: GachaCatalogItem }> {
+  const walletRef = doc(db, 'users', uid, 'stampWallet', 'wallet');
+  const path = `users/${uid}/stampWallet/wallet`;
+  try {
+    await ensureStampWallet(uid);
+    return await runTransaction(db, async tx => {
+      const snap = await tx.get(walletRef);
+      const current = snap.exists()
+        ? normalizeStampWallet(snap.data() as Partial<StampWallet>, uid)
+        : createInitialStampWallet(uid);
+      const res = applyGachaPull(current);
+      if (!res.ok) {
+        throw new Error(`gacha_pull_failed:${res.reason}`);
+      }
+      tx.update(walletRef, {
+        points: res.nextWallet.points,
+        ownedItemIds: res.nextWallet.ownedItemIds,
+        totalGachaPulls: res.nextWallet.totalGachaPulls,
+        updatedAt: serverTimestamp(),
+      });
+      return {
+        wallet: res.nextWallet,
+        drawnItem: res.drawnItem,
+      };
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function updateStampLoadoutTx(
+  uid: string,
+  nextLoadoutIds: string[],
+  isMatchActive = false,
+): Promise<StampWallet> {
+  const walletRef = doc(db, 'users', uid, 'stampWallet', 'wallet');
+  const path = `users/${uid}/stampWallet/wallet`;
+  try {
+    await ensureStampWallet(uid);
+    return await runTransaction(db, async tx => {
+      const snap = await tx.get(walletRef);
+      const current = snap.exists()
+        ? normalizeStampWallet(snap.data() as Partial<StampWallet>, uid)
+        : createInitialStampWallet(uid);
+      const res = updateStampLoadout(current, nextLoadoutIds, { isMatchActive });
+      if (!res.ok) {
+        throw new Error(`loadout_update_failed:${res.reason}`);
+      }
+      tx.update(walletRef, {
+        stampLoadoutIds: res.nextWallet.stampLoadoutIds,
+        updatedAt: serverTimestamp(),
+      });
+      return res.nextWallet;
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function equipCosmeticTx(
+  uid: string,
+  slot: CosmeticSlot,
+  itemId: string | null,
+): Promise<StampWallet> {
+  const walletRef = doc(db, 'users', uid, 'stampWallet', 'wallet');
+  const path = `users/${uid}/stampWallet/wallet`;
+  try {
+    await ensureStampWallet(uid);
+    return await runTransaction(db, async tx => {
+      const snap = await tx.get(walletRef);
+      const current = snap.exists()
+        ? normalizeStampWallet(snap.data() as Partial<StampWallet>, uid)
+        : createInitialStampWallet(uid);
+      const res = equipCosmetic(current, slot, itemId);
+      if (!res.ok) {
+        throw new Error(`equip_cosmetic_failed:${res.reason}`);
+      }
+      const fieldBySlot: Record<CosmeticSlot, string> = {
+        card_surface: 'equippedCardSurfaceId',
+        card_back: 'equippedCardBackId',
+        victory_motion: 'equippedVictoryMotionId',
+        bid_cutin: 'equippedBidCutinId',
+        deputy_reveal: 'equippedDeputyRevealId',
+        role_card: 'equippedRoleCardEffectId',
+      };
+      tx.update(walletRef, {
+        [fieldBySlot[slot]]: itemId,
+        updatedAt: serverTimestamp(),
+      });
+      return res.nextWallet;
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
 }

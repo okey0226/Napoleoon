@@ -670,21 +670,29 @@ function normalizeBidSuit(raw: unknown): BidSuit {
   return typeof raw === 'string' && VALID_BID_SUITS.has(raw) ? (raw as BidSuit) : '♠';
 }
 
+export const PEAK_SUIT_BONUS: Readonly<Record<BidSuit, number>> = {
+  '♣': 0,
+  '♦': 0.1,
+  '♥': 0.2,
+  '♠': 0.3,
+  'NT': 0.4,
+};
+
+export const PEAK_SOLO_BONUS = 6;
+
 /**
- * Axis value for a successful Napoleon declaration (§4.1 & §4.2):
- * Solo16..20 => 22..26, Solo15 => 21, NT20 (non-solo) => 20.5, Trump20 => 20, <=19 => bid.
- * Solo NT follows the exact same solo scaling rule.
+ * Axis value for a successful Napoleon declaration (number primary, suit secondary):
+ * Suit tiebreak: ♣+0.0 < ♦+0.1 < ♥+0.2 < ♠+0.3 < NT+0.4 (e.g. ♦15 = 15.1 < ♠15 = 15.3 < ♦16 = 16.1).
+ * Solo >= 15 adds +6 (Solo15 => 21..21.4, Solo16..20 => 22..26.4), strictly above NT20 (20.4).
+ * Solo <= 14 uses bid + suitBonus without solo boost. No success => 12.
  */
 export function computeNapoleonPeakAxisValue(declaration: number, solo: boolean, suit: BidSuit): number {
   const d = Math.round(Number(declaration) || 0);
   if (d < 13) return 12;
-  if (solo) {
-    if (d >= 16) return 22 + (d - 16);
-    if (d === 15) return 21;
-    return d;
-  }
-  if (d === 20 && suit === 'NT') return 20.5;
-  return d;
+  const safeSuit = normalizeBidSuit(suit);
+  const suitBonus = PEAK_SUIT_BONUS[safeSuit] ?? 0;
+  const base = solo && d >= 15 ? d + PEAK_SOLO_BONUS : d;
+  return Math.round((base + suitBonus) * 10) / 10;
 }
 
 /**
@@ -701,7 +709,9 @@ export function formatPeakDeclarationLabel(
 ): string {
   if (declaration === null || !Number.isFinite(declaration) || declaration < 13) return '成功なし';
   const d = Math.round(declaration);
-  if (solo) return `ソロ${d}`;
+  if (solo) {
+    return suit ? `ソロ${suit === 'NT' ? 'NT' : suit}${d}` : `ソロ${d}`;
+  }
   if (suit === 'NT') return `NT${d}`;
   return `${suit ?? '♠'}${d}`;
 }
@@ -993,6 +1003,110 @@ export function selectCareerPeakTrophy(
     }
   }
   return best;
+}
+
+export const MAX_ELITE_TROPHIES_PER_MATCH = 15;
+
+export interface CareerEliteTrophyEntry extends PeakTrophyShape {
+  gameId?: string;
+}
+
+export function isElitePeakTrophy(
+  trophy: Pick<PeakTrophyShape, 'declaration' | 'solo'> | null | undefined,
+): boolean {
+  if (!trophy) return false;
+  return trophy.declaration === 20 || (Boolean(trophy.solo) && trophy.declaration >= 15);
+}
+
+export function normalizeEliteTrophies(
+  raw: unknown,
+  fallbackMode?: 'com' | 'ranked' | 'friend',
+  maxItems = MAX_ELITE_TROPHIES_PER_MATCH,
+): PeakTrophyShape[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const out: PeakTrophyShape[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (out.length >= maxItems) break;
+    const normalized = normalizePeakTrophy(item, fallbackMode);
+    if (!normalized || !isElitePeakTrophy(normalized)) continue;
+    const dedupKey = `${normalized.achievedAt}|${normalized.round}|${normalized.axisValue}|${normalized.hand.join(',')}`;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    out.push(normalized);
+  }
+  return out;
+}
+
+export function appendMatchEliteTrophy(
+  current: readonly PeakTrophyShape[] | undefined,
+  candidate: PeakTrophyShape | undefined,
+  maxItems = MAX_ELITE_TROPHIES_PER_MATCH,
+): PeakTrophyShape[] {
+  const base = Array.isArray(current) ? [...current] : [];
+  if (!candidate || !isElitePeakTrophy(candidate)) return base;
+  const sig = `${candidate.round}|${candidate.axisValue}|${candidate.hand.join(',')}`;
+  if (base.some(item => `${item.round}|${item.axisValue}|${item.hand.join(',')}` === sig)) {
+    return base;
+  }
+  if (base.length >= maxItems) return base;
+  base.push(candidate);
+  return base;
+}
+
+export function selectCareerEliteTrophies(
+  games: ReadonlyArray<{
+    id?: string;
+    peakTrophy?: unknown;
+    eliteTrophies?: unknown;
+    mode?: 'com' | 'ranked' | 'friend';
+  }>,
+  options: {
+    sortBy?: 'recent' | 'axis';
+    category?: 'all' | 'bid20' | 'solo15';
+  } = {},
+): CareerEliteTrophyEntry[] {
+  if (!Array.isArray(games) || games.length === 0) return [];
+  const sortBy = options.sortBy ?? 'recent';
+  const category = options.category ?? 'all';
+  const out: CareerEliteTrophyEntry[] = [];
+  const seenGlobal = new Set<string>();
+
+  for (const g of games) {
+    const gameEntries: PeakTrophyShape[] = [];
+    const seenInGame = new Set<string>();
+    const addToGame = (entry: PeakTrophyShape | undefined) => {
+      if (!entry || !isElitePeakTrophy(entry)) return;
+      const inGameKey = `${entry.round}|${entry.axisValue}|${entry.hand.join(',')}`;
+      if (seenInGame.has(inGameKey)) return;
+      seenInGame.add(inGameKey);
+      gameEntries.push(entry);
+    };
+
+    for (const item of normalizeEliteTrophies(g?.eliteTrophies, g?.mode)) {
+      addToGame(item);
+    }
+    addToGame(normalizePeakTrophy(g?.peakTrophy, g?.mode));
+
+    for (const entry of gameEntries) {
+      const globalKey = `${entry.achievedAt}|${entry.round}|${entry.axisValue}|${entry.hand.join(',')}`;
+      if (seenGlobal.has(globalKey)) continue;
+      seenGlobal.add(globalKey);
+      if (category === 'bid20' && entry.declaration !== 20) continue;
+      if (category === 'solo15' && !(entry.solo && entry.declaration >= 15)) continue;
+      out.push({
+        ...entry,
+        ...(typeof g?.id === 'string' && g.id ? { gameId: g.id } : {}),
+      });
+    }
+  }
+
+  return out.sort((a, b) => {
+    if (sortBy === 'axis') {
+      return b.axisValue - a.axisValue || b.points - a.points || b.achievedAt - a.achievedAt;
+    }
+    return b.achievedAt - a.achievedAt || b.round - a.round || b.axisValue - a.axisValue;
+  });
 }
 
 export interface MatchRatingChange {

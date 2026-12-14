@@ -27,6 +27,7 @@ import {
   applyPlayCard,
   advanceAfterTrick,
   finishRound,
+  startNextRound,
   serializePublicStateForSeat,
   computeTeamMinBid,
   computeAllLastSummary,
@@ -862,4 +863,86 @@ test('returnToDiscard and returnToAuction preserve all 52 cards, hide discarded 
   const expectedRevealed = st3.discardedKitty.filter(k => FACE.includes(k.rank));
   assert.deepEqual(serializePublicStateForSeat(st3, 1).revealedKitty, expectedRevealed);
 });
+
+test('All-Last Playoff triggers on ANY bottom tie (including falling into a tie without a riser) and restricts Playoff auction to tied bottom seats', () => {
+  // Exact scenario matching IMG_2611:
+  // Pre-R10 scores: P0=-4 (5th), P1=0, P2=+4, P3=0, P4=0
+  // R10 (2x): P0 stands 13♠ with P4 as deputy and wins -> P0:+4(0), P4:+2(+2), P1:-2(-2), P2:-2(+2), P3:-2(-2)
+  // Resulting scores: [0, -2, 2, -2, 2] -> P1 and P3 tie at 4th (-2) via negative delta! Playoff MUST trigger!
+  const base = createMatchState(['P0', 'P1', 'P2', 'P3', 'P4'], [false, true, true, true, true]);
+  const r10 = finishRound({
+    ...base,
+    round: 10,
+    mult: 1,
+    playoff: false,
+    playoffCount: 0,
+    matchScores: [-4, 0, 4, 0, 0],
+    allianceKittyPoints: 0,
+    contract: { nap: 0, suit: '♠', num: 13, call: c('♣J'), solo: false, deputy: 4, revealedCall: true },
+    players: base.players.map((p, i) => ({ ...p, points: i === 0 ? 13 : 0 })),
+  });
+
+  assert.deepEqual(r10.matchScores, [0, -2, 2, -2, 2]);
+  assert.equal(r10.phase, 'round-result');
+  assert.equal(r10.playoff, true);
+  assert.equal(r10.playoffCount, 1);
+  assert.equal(r10.lastResult?.replayAllLast, true);
+  assert.equal(r10.lastResult?.isMatchOver, false);
+
+  // Advance into Playoff #1
+  let po = startNextRound(r10);
+  if (po.phase === 'green-prompt') po = applyGreenRedraw(po, false);
+  assert.equal(po.round, 10);
+  assert.equal(po.playoff, true);
+  assert.equal(po.playoffCount, 1);
+  assert.equal(po.phase, 'all-last-confirm');
+  assert.ok(po.notice.includes('プレーオフ'));
+  assert.equal(po.allLastConfirm?.summary.isBottomTied, true);
+  assert.deepEqual(po.allLastConfirm?.summary.eligible, [1, 3]);
+
+  // Human P0 confirms -> skips appeal-offer (bottom tied) -> enters auction with ONLY P1 and P3 active
+  po = confirmAllLast(po, 0);
+  assert.equal(po.phase, 'auction');
+  assert.deepEqual(po.auction?.active, [false, true, false, true, false]);
+
+  // P1 bids 13♥ and P3 approves -> P1 becomes Napoleon and teams with P0 to win -> breaks bottom tie (P3 sole 5th at -4)
+  po = applyAuctionAction(po, 1, { type: 'bid', num: 13, suit: '♥' });
+  po = applyAuctionAction(po, 3, { type: 'approve' });
+  assert.equal(po.phase, 'discard');
+  const p1Discard = po.players[1].hand.slice(0, 2).map(x => x.id);
+  po = applyDiscard(po, 1, p1Discard);
+  const p0Call = po.players[0].hand[0];
+  po = applyDeputyCall(po, 1, p0Call);
+  assert.equal(po.phase, 'play');
+
+  const poFinished = finishRound({
+    ...po,
+    players: po.players.map((p, i) => ({ ...p, points: i === 1 ? 13 : 0 })),
+  });
+  // Scores: P0(+2)->2, P1(+4)->2, P2(-2)->0, P3(-2)->-4, P4(-2)->0
+  assert.deepEqual(poFinished.matchScores, [2, 2, 0, -4, 0]);
+  assert.equal(poFinished.playoff, false);
+  assert.equal(poFinished.phase, 'result');
+  assert.equal(poFinished.lastResult?.isMatchOver, true);
+  assert.equal(poFinished.matchRatingRounds?.length, 2); // 1 from r10 stub + 1 from po1
+  assert.equal(poFinished.lastResult?.placements?.[3], 5);
+
+  // Continuing bottom tie stops cleanly once PLAYOFF_MAX_ITERATIONS is reached
+  const capped = finishRound({
+    ...base,
+    round: 10,
+    mult: 1,
+    playoff: true,
+    playoffCount: PLAYOFF_MAX_ITERATIONS - 1,
+    matchScores: [-22, -22, 0, 22, 22],
+    allianceKittyPoints: 0,
+    contract: { nap: 3, suit: '♠', num: 13, call: c('♣2'), solo: false, deputy: 4, revealedCall: true },
+    players: base.players.map((p, i) => ({ ...p, points: i === 3 ? 13 : 0 })),
+  });
+  assert.equal(capped.playoff, false);
+  assert.equal(capped.playoffCount, PLAYOFF_MAX_ITERATIONS);
+  assert.equal(capped.phase, 'result');
+  assert.equal(capped.lastResult?.isMatchOver, true);
+});
+
 

@@ -6,6 +6,7 @@ import {
   HIGH_BID_BONUS_TABLE,
   PEAK_ADJUTANT_CREDIT,
   PEAK_AXIS_WEIGHT,
+  appendMatchEliteTrophy,
   buildPeakTrophyCandidate,
   computeDeputyPeakAxisValue,
   computeNapoleonPeakAxisValue,
@@ -17,8 +18,11 @@ import {
   detectRoundBlunders,
   formatPeakAxisDisplayText,
   formatPeakDeclarationLabel,
+  isElitePeakTrophy,
+  normalizeEliteTrophies,
   normalizePeakTrophy,
   projectZeroSumCapped,
+  selectCareerEliteTrophies,
   selectCareerPeakTrophy,
   updateMatchPeakTrophy,
   computeExternalMatchRating,
@@ -396,7 +400,7 @@ test('High-declaration win bonus applies +3/-1 (16), +6/-2 (17), +9/-3 (18-20), 
     { round: 5, nap: 3, deputy: 3, solo: true, bid: 15, suit: '♣', made: true, points: 15 },   // [-2, -2, -2, +8, -2]
   ];
   // Expected sum declarationDelta: [-2, -7, 0, +5, +4]
-  // Expected peak values: seat0=14.5 (dep17), seat1=12, seat2=17 (nap17), seat3=21 (solo15), seat4=19 (nap19)
+  // Expected peak values (number primary, suit secondary): seat0=16.3 (♠16), seat1=12, seat2=17.2 (♥17), seat3=21 (solo♣15), seat4=19.1 (♦19)
   // Expected peakDelta: [-4, -10, 0, +10, +4]
   const scores = [0, 0, 0, 0, 0];
   const extRes = computeExternalMatchRating(scores, [], { rounds });
@@ -462,13 +466,13 @@ test('§5.5 (1-3): Peak axis evaluation uses max Nap success only, ignores fail/
 
   // 1. Napoleon max success vs fail vs allTakeLoss vs deputy (deputy gets NO peak credit)
   const rounds1: RoundRatingRecord[] = [
-    { round: 1, nap: 0, deputy: 1, solo: false, bid: 14, suit: '♠', made: true, points: 14 },
-    { round: 2, nap: 0, deputy: 2, solo: false, bid: 17, suit: '♥', made: true, points: 17 },
+    { round: 1, nap: 0, deputy: 1, solo: false, bid: 14, suit: '♠', made: true, points: 14 }, // 14.3
+    { round: 2, nap: 0, deputy: 2, solo: false, bid: 17, suit: '♥', made: true, points: 17 }, // 17.2
     { round: 3, nap: 0, deputy: 3, solo: false, bid: 19, suit: '♦', made: false, points: 16 }, // fail -> ignored
     { round: 4, nap: 1, deputy: 2, solo: false, bid: 18, suit: '♣', made: false, points: 20, allTakeLoss: true }, // allTake -> ignored
   ];
   const eval1 = computePeakAxisEvaluation(rounds1);
-  assert.equal(eval1[0].peakValue, 17); // max of 14 and 17, ignoring 19 fail
+  assert.equal(eval1[0].peakValue, 17.2); // max of 14.3 (♠14) and 17.2 (♥17), ignoring 19 fail
   assert.equal(eval1[0].peakRole, 'napoleon');
   assert.equal(eval1[1].peakValue, 12); // deputy in round 1 & allTake in round 4 -> no credit (12)
   assert.equal(eval1[1].peakRole, null);
@@ -478,47 +482,66 @@ test('§5.5 (1-3): Peak axis evaluation uses max Nap success only, ignores fail/
   assert.equal(eval1[3].peakRole, null);
   assert.equal(eval1[4].peakValue, 12); // no stand -> 12
 
-  // 2. Deputy credit helper returns baseline 12; only own Napoleon win updates Peak
+  // 2. Deputy credit helper returns baseline 12; only own Napoleon win updates Peak (♦15 < ♠15 < ♦16)
   assert.equal(computeDeputyPeakAxisValue(15), 12);
   assert.equal(computeDeputyPeakAxisValue(20), 12);
   const rounds2: RoundRatingRecord[] = [
-    { round: 1, nap: 1, deputy: 0, solo: false, bid: 15, suit: '♥', made: true, points: 15 }, // Seat 0 deputy -> NO credit; Seat 1 Nap 15
-    { round: 2, nap: 0, deputy: 2, solo: false, bid: 14, suit: '♠', made: true, points: 14 }, // Seat 0 Nap 14
-    { round: 3, nap: 3, deputy: 4, solo: false, bid: 20, suit: 'NT', made: true, points: 20 }, // Seat 4 deputy -> NO credit; Seat 3 Nap NT20=20.5
+    { round: 1, nap: 1, deputy: 0, solo: false, bid: 15, suit: '♦', made: true, points: 15 }, // Seat 0 deputy -> NO credit; Seat 1 Nap ♦15 = 15.1
+    { round: 2, nap: 0, deputy: 2, solo: false, bid: 15, suit: '♠', made: true, points: 15 }, // Seat 0 Nap ♠15 = 15.3 > ♦15 (15.1)
+    { round: 3, nap: 0, deputy: 2, solo: false, bid: 16, suit: '♦', made: true, points: 16 }, // Seat 0 Nap ♦16 = 16.1 > ♠15 (15.3)
+    { round: 4, nap: 3, deputy: 4, solo: false, bid: 20, suit: 'NT', made: true, points: 20 }, // Seat 4 deputy -> NO credit; Seat 3 Nap NT20 = 20.4
   ];
   const eval2 = computePeakAxisEvaluation(rounds2);
-  assert.equal(eval2[0].peakValue, 14);
+  assert.equal(eval2[0].peakValue, 16.1); // ♦16 beats ♠15
+  assert.equal(eval2[0].displayText, '♦16');
   assert.equal(eval2[0].peakRole, 'napoleon');
-  assert.equal(eval2[1].peakValue, 15);
-  assert.equal(eval2[3].peakValue, 20.5);
+  assert.equal(eval2[1].peakValue, 15.1); // ♦15
+  assert.equal(eval2[3].peakValue, 20.4); // NT20
   assert.equal(eval2[4].peakValue, 12);
   assert.equal(eval2[4].peakRole, null);
 
   // 3. No deputy credit occurs when solo === true either
   const soloNoDeputy: RoundRatingRecord[] = [
-    { round: 1, nap: 0, deputy: 1, solo: true, bid: 16, suit: '♠', made: true, points: 16 },
+    { round: 1, nap: 0, deputy: 1, solo: true, bid: 16, suit: '♠', made: true, points: 16 }, // 16 + 6 + 0.3 = 22.3
   ];
   const evalSolo = computePeakAxisEvaluation(soloNoDeputy);
-  assert.equal(evalSolo[0].peakValue, 22);
+  assert.equal(evalSolo[0].peakValue, 22.3);
   assert.equal(evalSolo[1].peakValue, 12);
   assert.equal(evalSolo[1].peakRole, null);
 });
 
-test('§5.5 (4): Peak declaration axis order (Solo16+ > Solo15 > NT20 > Trump20 > 19..13) and display labels', () => {
-  assert.ok(computeNapoleonPeakAxisValue(16, true, '♠') > computeNapoleonPeakAxisValue(15, true, '♠'));
-  assert.ok(computeNapoleonPeakAxisValue(15, true, '♠') > computeNapoleonPeakAxisValue(20, false, 'NT'));
+test('§5.5 (4): Peak declaration axis order (♦15 < ♠15 < ♦16, Solo15+ > NT20 > ♠20..♣20) and display labels', () => {
+  // User-clarified ordering: ♦15 (15.1) < ♠15 (15.3) < ♦16 (16.1)
+  assert.ok(computeNapoleonPeakAxisValue(15, false, '♦') < computeNapoleonPeakAxisValue(15, false, '♠'));
+  assert.ok(computeNapoleonPeakAxisValue(15, false, '♠') < computeNapoleonPeakAxisValue(16, false, '♦'));
+  assert.equal(computeNapoleonPeakAxisValue(15, false, '♦'), 15.1);
+  assert.equal(computeNapoleonPeakAxisValue(15, false, '♠'), 15.3);
+  assert.equal(computeNapoleonPeakAxisValue(16, false, '♦'), 16.1);
+  // Same-bid suit order: ♣ < ♦ < ♥ < ♠ < NT
+  assert.equal(computeNapoleonPeakAxisValue(16, false, '♣'), 16);
+  assert.equal(computeNapoleonPeakAxisValue(16, false, '♥'), 16.2);
+  assert.equal(computeNapoleonPeakAxisValue(16, false, '♠'), 16.3);
+  assert.equal(computeNapoleonPeakAxisValue(16, false, 'NT'), 16.4);
+  // 20 ordering + Solo15+ strictly above NT20 (20.4)
+  assert.ok(computeNapoleonPeakAxisValue(15, true, '♣') > computeNapoleonPeakAxisValue(20, false, 'NT'));
   assert.ok(computeNapoleonPeakAxisValue(20, false, 'NT') > computeNapoleonPeakAxisValue(20, false, '♠'));
-  assert.equal(computeNapoleonPeakAxisValue(16, true, '♥'), 22);
-  assert.equal(computeNapoleonPeakAxisValue(17, true, '♥'), 23);
-  assert.equal(computeNapoleonPeakAxisValue(18, true, '♥'), 24);
-  assert.equal(computeNapoleonPeakAxisValue(19, true, '♥'), 25);
-  assert.equal(computeNapoleonPeakAxisValue(20, true, '♥'), 26);
-  assert.equal(computeNapoleonPeakAxisValue(15, true, 'NT'), 21);
-  assert.equal(computeNapoleonPeakAxisValue(16, true, 'NT'), 22);
-  assert.equal(computeNapoleonPeakAxisValue(19, false, 'NT'), 19);
-  assert.equal(computeNapoleonPeakAxisValue(14, true, '♠'), 14);
+  assert.ok(computeNapoleonPeakAxisValue(20, false, '♠') > computeNapoleonPeakAxisValue(20, false, '♥'));
+  assert.ok(computeNapoleonPeakAxisValue(20, false, '♥') > computeNapoleonPeakAxisValue(20, false, '♦'));
+  assert.ok(computeNapoleonPeakAxisValue(20, false, '♦') > computeNapoleonPeakAxisValue(20, false, '♣'));
+  assert.ok(computeNapoleonPeakAxisValue(15, true, '♠') < computeNapoleonPeakAxisValue(16, true, '♦'));
+  assert.equal(computeNapoleonPeakAxisValue(16, true, '♥'), 22.2);
+  assert.equal(computeNapoleonPeakAxisValue(17, true, '♥'), 23.2);
+  assert.equal(computeNapoleonPeakAxisValue(18, true, '♥'), 24.2);
+  assert.equal(computeNapoleonPeakAxisValue(19, true, '♥'), 25.2);
+  assert.equal(computeNapoleonPeakAxisValue(20, true, '♥'), 26.2);
+  assert.equal(computeNapoleonPeakAxisValue(15, true, 'NT'), 21.4);
+  assert.equal(computeNapoleonPeakAxisValue(20, true, 'NT'), 26.4);
+  assert.equal(computeNapoleonPeakAxisValue(19, false, 'NT'), 19.4);
+  assert.equal(computeNapoleonPeakAxisValue(14, true, '♠'), 14.3);
 
-  assert.equal(formatPeakDeclarationLabel(15, '♠', true), 'ソロ15');
+  assert.equal(formatPeakDeclarationLabel(15, '♠', true), 'ソロ♠15');
+  assert.equal(formatPeakDeclarationLabel(15, 'NT', true), 'ソロNT15');
+  assert.equal(formatPeakDeclarationLabel(15, null, true), 'ソロ15');
   assert.equal(formatPeakDeclarationLabel(20, 'NT', false), 'NT20');
   assert.equal(formatPeakDeclarationLabel(20, '♠', false), '♠20');
   assert.equal(formatPeakDeclarationLabel(null, null, false), '成功なし');
@@ -535,21 +558,21 @@ test('§5.5 (4): Peak declaration axis order (Solo16+ > Solo15 > NT20 > Trump20 
 });
 
 test('§5.5 (5-9): Tie averaging, strict 0.0 zero-sum across random matches, w=0 compat, matchRatingChanges consistency, and +10/+4/0/-4/-10 ranks', () => {
-  // 9. Exact distinct ordering at w=0.5 gives [+10, +4, 0, -4, -10]
+  // 9. Exact distinct ordering at w=0.5 gives [+10, +4, 0, -4, -10] (♦16 > ♠15 > ♦15)
   const distinctRounds: RoundRatingRecord[] = [
-    { round: 1, nap: 0, deputy: 0, solo: true, bid: 15, suit: '♠', made: true, points: 15 },  // 21 -> 1st (+10)
-    { round: 2, nap: 1, deputy: 2, solo: false, bid: 20, suit: 'NT', made: true, points: 20 }, // 20.5 -> 2nd (+4)
-    { round: 3, nap: 2, deputy: 3, solo: false, bid: 18, suit: '♠', made: true, points: 18 },  // 18 -> 3rd (0)
-    { round: 4, nap: 3, deputy: 4, solo: false, bid: 15, suit: '♥', made: true, points: 15 },  // 15 -> 4th (-4), seat4 none=12 -> 5th (-10)
+    { round: 1, nap: 0, deputy: 0, solo: false, bid: 16, suit: '♦', made: true, points: 16 }, // 16.1 -> 1st (+10)
+    { round: 2, nap: 1, deputy: 2, solo: false, bid: 15, suit: '♠', made: true, points: 15 }, // 15.3 -> 2nd (+4)
+    { round: 3, nap: 2, deputy: 3, solo: false, bid: 15, suit: '♦', made: true, points: 15 }, // 15.1 -> 3rd (0)
+    { round: 4, nap: 3, deputy: 4, solo: false, bid: 14, suit: '♥', made: true, points: 14 }, // 14.2 -> 4th (-4), seat4 none=12 -> 5th (-10)
   ];
   const distEval = computePeakAxisEvaluation(distinctRounds);
   assert.deepEqual(distEval.map(r => r.peakDelta), [10, 4, 0, -4, -10]);
   assert.deepEqual(distEval.map(r => r.peakRank), [1, 2, 3, 4, 5]);
 
-  // 5. Tie averaging (two tied at top, three tied at bottom -> zero-sum preserved)
+  // 5. Tie averaging (exact same declaration+suit ♠15=15.3 ties; three tied at bottom -> zero-sum preserved)
   const tieRounds: RoundRatingRecord[] = [
-    { round: 1, nap: 0, deputy: 0, solo: true, bid: 15, suit: '♠', made: true, points: 15 },
-    { round: 2, nap: 1, deputy: 1, solo: true, bid: 15, suit: '♥', made: true, points: 15 },
+    { round: 1, nap: 0, deputy: 0, solo: false, bid: 15, suit: '♠', made: true, points: 15 }, // 15.3
+    { round: 2, nap: 1, deputy: 1, solo: false, bid: 15, suit: '♠', made: true, points: 15 }, // 15.3
   ];
   const tieEval = computePeakAxisEvaluation(tieRounds);
   assert.equal(tieEval[0].peakRank, 1);
@@ -614,14 +637,14 @@ test('§5.5 (10): Cumulative mid-match peak standings ranking, ties, Napoleon-on
 
   // Mid-match with completed rounds (deputy seat 4 receives NO credit -> tied 3rd with seats 1 & 3)
   const partial: RoundRatingRecord[] = [
-    { round: 1, nap: 2, deputy: 4, solo: false, bid: 20, suit: 'NT', made: true, points: 20 }, // Carol=20.5(NT20), Eve=12(deputy ignored)
-    { round: 2, nap: 0, deputy: 0, solo: true, bid: 15, suit: '♠', made: true, points: 15 },  // Alice=21(ソロ15)
+    { round: 1, nap: 2, deputy: 4, solo: false, bid: 20, suit: 'NT', made: true, points: 20 }, // Carol=20.4(NT20), Eve=12(deputy ignored)
+    { round: 2, nap: 0, deputy: 0, solo: true, bid: 15, suit: '♠', made: true, points: 15 },  // Alice=21.3(ソロ♠15)
     { round: 3, nap: 1, deputy: 3, solo: false, bid: 18, suit: '♥', made: false, points: 14 }, // fail -> ignored
   ];
   const mid = computePeakStandings(partial, names);
   assert.deepEqual(mid.map(s => s.seat), [0, 2, 1, 3, 4]);
   assert.equal(mid[0].peakRank, 1);
-  assert.equal(mid[0].displayText, 'ソロ15');
+  assert.equal(mid[0].displayText, 'ソロ♠15');
   assert.equal(mid[1].peakRank, 2);
   assert.equal(mid[1].displayText, 'NT20');
   assert.equal(mid[2].peakRank, 3);
@@ -671,9 +694,16 @@ test('§5.5 (12): PeakTrophy candidate validation, strict > replacement, oldest-
   const nt20 = buildPeakTrophyCandidate({ isNapoleon: true, made: true, declaration: 20, suit: 'NT', solo: false, callCardId: '♣2', hand: hand10, points: 20, round: 3, achievedAt: 3000, mode: 'ranked' })!;
   const solo15 = buildPeakTrophyCandidate({ isNapoleon: true, made: true, declaration: 15, suit: '♥', solo: true, callCardId: '♠A', hand: hand10, points: 15, round: 4, achievedAt: 4000, mode: 'friend' })!;
   const solo16Older = buildPeakTrophyCandidate({ isNapoleon: true, made: true, declaration: 16, suit: '♠', solo: true, callCardId: null, hand: hand10, points: 17, round: 5, achievedAt: 1500, mode: 'ranked' })!;
-  const solo16Newer = buildPeakTrophyCandidate({ isNapoleon: true, made: true, declaration: 16, suit: '♥', solo: true, callCardId: null, hand: hand10, points: 18, round: 6, achievedAt: 5000, mode: 'com' })!;
+  const solo16SamePeakNewer = buildPeakTrophyCandidate({ isNapoleon: true, made: true, declaration: 16, suit: '♠', solo: true, callCardId: null, hand: hand10, points: 18, round: 6, achievedAt: 5000, mode: 'com' })!;
+  const soloNT20 = buildPeakTrophyCandidate({ isNapoleon: true, made: true, declaration: 20, suit: 'NT', solo: true, callCardId: null, hand: hand10, points: 20, round: 7, achievedAt: 6000, mode: 'com' })!;
 
   assert.equal(solo15.callCardId, null);
+  assert.equal(trump20.axisValue, 20.3);
+  assert.equal(nt20.axisValue, 20.4);
+  assert.equal(solo15.axisValue, 21.2);
+  assert.equal(solo16Older.axisValue, 22.3);
+  assert.equal(soloNT20.axisValue, 26.4);
+  assert.equal(soloNT20.label, 'ソロNT20');
   assert.ok(trump20.axisValue < nt20.axisValue);
   assert.ok(nt20.axisValue < solo15.axisValue);
   assert.ok(solo15.axisValue < solo16Older.axisValue);
@@ -683,17 +713,17 @@ test('§5.5 (12): PeakTrophy candidate validation, strict > replacement, oldest-
   assert.equal(matchBest?.round, 2);
   matchBest = updateMatchPeakTrophy(matchBest, trump20); // equal -> ignored
   assert.equal(matchBest?.achievedAt, 2000);
-  matchBest = updateMatchPeakTrophy(matchBest, solo16Older); // 22 > 20 -> replaces
+  matchBest = updateMatchPeakTrophy(matchBest, solo16Older); // 22.3 > 20.3 -> replaces
   assert.equal(matchBest?.round, 5);
-  matchBest = updateMatchPeakTrophy(matchBest, solo16Newer); // 22 == 22 -> keeps earlier round 5
+  matchBest = updateMatchPeakTrophy(matchBest, solo16SamePeakNewer); // 22.3 == 22.3 -> keeps earlier round 5
   assert.equal(matchBest?.round, 5);
-  matchBest = updateMatchPeakTrophy(matchBest, solo15); // 21 < 22 -> keeps round 5
+  matchBest = updateMatchPeakTrophy(matchBest, solo15); // 21.2 < 22.3 -> keeps round 5
   assert.equal(matchBest?.round, 5);
 
   // Career selection picks highest axisValue across all modes and breaks ties by oldest achievedAt
   const picked = selectCareerPeakTrophy([
     { mode: 'com', peakTrophy: trump20 },
-    { mode: 'com', peakTrophy: solo16Newer },
+    { mode: 'com', peakTrophy: solo16SamePeakNewer },
     { mode: 'ranked', peakTrophy: solo16Older },
     { mode: 'friend', peakTrophy: solo15 },
   ]);
@@ -703,7 +733,7 @@ test('§5.5 (12): PeakTrophy candidate validation, strict > replacement, oldest-
   // Tamper-proof recomputation on normalizePeakTrophy / durableStorage / sanitize / game-analysis
   const forged = { ...trump20, axisValue: 999, label: 'FORGED' };
   const recomputed = normalizePeakTrophy(forged, 'com');
-  assert.equal(recomputed?.axisValue, 20);
+  assert.equal(recomputed?.axisValue, 20.3);
   assert.equal(recomputed?.label, '♠20');
 
   const rawGame = {
@@ -722,35 +752,133 @@ test('§5.5 (12): PeakTrophy candidate validation, strict > replacement, oldest-
     peakTrophy: forged,
   };
   const fromDurable = normalizePastGameRecord(rawGame);
-  assert.equal(fromDurable?.peakTrophy?.axisValue, 20);
+  assert.equal(fromDurable?.peakTrophy?.axisValue, 20.3);
   assert.equal(fromDurable?.peakTrophy?.label, '♠20');
   const fromAnalysis = parsePastGamePayload(rawGame);
-  assert.equal(fromAnalysis?.peakTrophy?.axisValue, 20);
+  assert.equal(fromAnalysis?.peakTrophy?.axisValue, 20.3);
   assert.equal(fromAnalysis?.peakTrophy?.label, '♠20');
   const forFirestore = sanitizePastGameForFirestore('uid_1', fromDurable!);
-  assert.equal((forFirestore.peakTrophy as any).axisValue, 20);
+  assert.equal((forFirestore.peakTrophy as any).axisValue, 20.3);
   assert.equal((forFirestore.peakTrophy as any).label, '♠20');
   assert.equal(forFirestore.ratingFormulaVersion, 2);
 });
 
-test('§8 (1-3): v2 COM bid EV models score*0.5, +9R normal bonus cap, stepped Solo 15..20 bonus, zero extra fail penalty, and NT20 > Trump20 Peak edge', () => {
+test('§5.5 (13): Career elite trophies collect all winning declaration=20 and solo>=15 hands with deduplication, filtering, and persistence', () => {
+  const handA = ['♠A', '♠K', '♠Q', '♠J', '♠10', '♥A', '♥K', '♣A', '♦A', '♦2'];
+  const handB = ['♥A', '♥K', '♥Q', '♥J', '♥10', '♠A', '♣A', '♣K', '♦A', '♦K'];
+  const handC = ['♣A', '♣K', '♣Q', '♣J', '♣10', '♠A', '♥A', '♦A', '♦K', '♦Q'];
+
+  const nonElite19 = buildPeakTrophyCandidate({ isNapoleon: true, made: true, declaration: 19, suit: '♠', solo: false, callCardId: '♥A', hand: handA, points: 19, round: 1, achievedAt: 1000, mode: 'com' })!;
+  const nonEliteSolo14 = buildPeakTrophyCandidate({ isNapoleon: true, made: true, declaration: 14, suit: '♥', solo: true, callCardId: null, hand: handB, points: 15, round: 2, achievedAt: 2000, mode: 'com' })!;
+  const bid20 = buildPeakTrophyCandidate({ isNapoleon: true, made: true, declaration: 20, suit: '♠', solo: false, callCardId: '♥Q', hand: handA, points: 20, round: 3, achievedAt: 3000, mode: 'com' })!;
+  const solo15 = buildPeakTrophyCandidate({ isNapoleon: true, made: true, declaration: 15, suit: '♥', solo: true, callCardId: null, hand: handB, points: 16, round: 5, achievedAt: 5000, mode: 'com' })!;
+  const legacySolo17 = buildPeakTrophyCandidate({ isNapoleon: true, made: true, declaration: 17, suit: '♣', solo: true, callCardId: null, hand: handC, points: 18, round: 7, achievedAt: 4000, mode: 'ranked' })!;
+
+  assert.equal(isElitePeakTrophy(nonElite19), false);
+  assert.equal(isElitePeakTrophy(nonEliteSolo14), false);
+  assert.equal(isElitePeakTrophy(bid20), true);
+  assert.equal(isElitePeakTrophy(solo15), true);
+  assert.equal(isElitePeakTrophy(legacySolo17), true);
+
+  // Within the same match, both bid20 (round 3) and solo15 (round 5) are preserved without overwriting!
+  let matchElites = appendMatchEliteTrophy(undefined, nonElite19);
+  matchElites = appendMatchEliteTrophy(matchElites, nonEliteSolo14);
+  matchElites = appendMatchEliteTrophy(matchElites, bid20);
+  matchElites = appendMatchEliteTrophy(matchElites, bid20); // duplicate round ignored
+  matchElites = appendMatchEliteTrophy(matchElites, solo15);
+  assert.equal(matchElites.length, 2);
+
+  // Normalization drops non-elite/forged entries and preserves qualifying ones
+  const normalizedList = normalizeEliteTrophies([nonElite19, nonEliteSolo14, { ...bid20, axisValue: 99 }, solo15], 'com');
+  assert.equal(normalizedList.length, 2);
+  assert.equal(normalizedList[0].axisValue, 20.3);
+  assert.equal(normalizedList[1].axisValue, 21.2);
+
+  // Career selector merges eliteTrophies + legacy peakTrophy without duplicating solo15 when it's also peakTrophy
+  const games = [
+    {
+      id: 'g-new',
+      endedAt: 6000,
+      mode: 'com' as const,
+      scores: [10, 0, 0, -5, -5],
+      playerNames: ['P1', 'P2', 'P3', 'P4', 'P5'],
+      mySeat: 0,
+      myPlacement: 1,
+      ratingDelta: 15,
+      rounds: [{ round: 3, nap: 0, deputy: 1, num: 20, suit: '♠' as const, solo: false, made: true, points: 20 }],
+      peakTrophy: solo15,
+      eliteTrophies: matchElites,
+    },
+    {
+      id: 'g-legacy',
+      endedAt: 4500,
+      mode: 'ranked' as const,
+      scores: [8, 0, 0, -4, -4],
+      playerNames: ['P1', 'P2', 'P3', 'P4', 'P5'],
+      mySeat: 0,
+      myPlacement: 1,
+      ratingDelta: 12,
+      rounds: [{ round: 7, nap: 0, deputy: 0, num: 17, suit: '♣' as const, solo: true, made: true, points: 18 }],
+      peakTrophy: legacySolo17, // legacy record before eliteTrophies existed
+    },
+    {
+      id: 'g-normal',
+      endedAt: 7000,
+      mode: 'friend' as const,
+      scores: [4, 0, 0, -2, -2],
+      playerNames: ['P1', 'P2', 'P3', 'P4', 'P5'],
+      mySeat: 0,
+      myPlacement: 1,
+      ratingDelta: 0,
+      rounds: [{ round: 1, nap: 0, deputy: 1, num: 19, suit: '♠' as const, solo: false, made: true, points: 19 }],
+      peakTrophy: nonElite19,
+    },
+  ];
+
+  const recentAll = selectCareerEliteTrophies(games, { sortBy: 'recent', category: 'all' });
+  assert.equal(recentAll.length, 3);
+  assert.deepEqual(recentAll.map(e => e.label), ['ソロ♥15', 'ソロ♣17', '♠20']);
+
+  const axisSorted = selectCareerEliteTrophies(games, { sortBy: 'axis', category: 'all' });
+  assert.deepEqual(axisSorted.map(e => e.label), ['ソロ♣17', 'ソロ♥15', '♠20']);
+
+  assert.equal(selectCareerEliteTrophies(games, { category: 'bid20' }).length, 1);
+  assert.equal(selectCareerEliteTrophies(games, { category: 'solo15' }).length, 2);
+
+  // Storage + Firestore sanitization keep eliteTrophies intact
+  const durable = normalizePastGameRecord(games[0]);
+  assert.equal(durable?.eliteTrophies?.length, 2);
+  const forFs = sanitizePastGameForFirestore('uid_1', durable!);
+  assert.equal(forFs.eliteTrophies?.length, 2);
+  const fromAnalysis = parsePastGamePayload(games[0]);
+  assert.equal(fromAnalysis?.eliteTrophies?.length, 2);
+});
+
+test('§8 (1-3): v2 COM bid EV models score*0.5, +9R normal bonus cap, stepped Solo 15..20 bonus, zero extra fail penalty, and suit/NT Peak edge', () => {
   // Normal 18 vs 19: bonus plateaus at +9R (both get +9R), so identical pMake only adds marginal score/peak
   const ev18 = computeV2BidRatingEV(18, 0.72, { solo: false, suit: '♠', round: 5 });
   const ev19 = computeV2BidRatingEV(19, 0.72, { solo: false, suit: '♠', round: 5 });
   assert.equal(ev18.highWinBonus, 9);
   assert.equal(ev19.highWinBonus, 9);
 
-  // Solo 16 at 85% yields high stepped bonus (+12R) + huge Peak (22) vs normal 16 (+3R, Peak 16)
+  // Solo 16 at 85% yields high stepped bonus (+12R) + huge Peak (22.3) vs normal 16 (+3R, Peak 16.3)
   const solo16 = computeV2BidRatingEV(16, 0.85, { solo: true, suit: '♠', round: 5 });
   const norm16 = computeV2BidRatingEV(16, 0.85, { solo: false, suit: '♠', round: 5 });
   assert.equal(solo16.highWinBonus, 12);
   assert.equal(norm16.highWinBonus, 3);
   assert.ok(solo16.ev > norm16.ev, `Expected Solo 16@85% (${solo16.ev.toFixed(2)}) > Normal 16@85% (${norm16.ev.toFixed(2)})`);
 
-  // NT 20 (Peak 20.5) has strictly higher marginal peak gain and EV than Trump 20 (Peak 20) at equal pMake
+  // Suit sub-ordering in Peak EV: ♦15 (15.1) < ♠15 (15.3) < ♦16 (16.1), and NT20 (20.4) > ♠20 (20.3) > ♣20 (20)
+  const dm15Peak = computeV2MarginalPeakGain(15, '♦', false, { mySeat: 0, round: 6, matchRatingRounds: [] });
+  const sp15Peak = computeV2MarginalPeakGain(15, '♠', false, { mySeat: 0, round: 6, matchRatingRounds: [] });
+  const dm16Peak = computeV2MarginalPeakGain(16, '♦', false, { mySeat: 0, round: 6, matchRatingRounds: [] });
+  assert.ok(sp15Peak > dm15Peak, `Expected ♠15 peak gain (${sp15Peak.toFixed(2)}) > ♦15 (${dm15Peak.toFixed(2)})`);
+  assert.ok(dm16Peak > sp15Peak, `Expected ♦16 peak gain (${dm16Peak.toFixed(2)}) > ♠15 (${sp15Peak.toFixed(2)})`);
   const nt20 = computeV2BidRatingEV(20, 0.7, { solo: false, suit: 'NT', round: 6 });
   const sp20 = computeV2BidRatingEV(20, 0.7, { solo: false, suit: '♠', round: 6 });
+  const cl20 = computeV2BidRatingEV(20, 0.7, { solo: false, suit: '♣', round: 6 });
   assert.ok(nt20.marginalPeakGain > sp20.marginalPeakGain, `Expected NT20 peak gain (${nt20.marginalPeakGain.toFixed(2)}) > ♠20 (${sp20.marginalPeakGain.toFixed(2)})`);
+  assert.ok(sp20.marginalPeakGain > cl20.marginalPeakGain, `Expected ♠20 peak gain (${sp20.marginalPeakGain.toFixed(2)}) > ♣20 (${cl20.marginalPeakGain.toFixed(2)})`);
   assert.ok(nt20.ev > sp20.ev);
 
   // Prior higher peak suppresses marginal peak gain on 16, whereas holding no peak (12) retains positive marginal gain & late catch-up

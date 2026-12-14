@@ -55,6 +55,15 @@ export default defineConfig(() => {
           importScripts: ['/push-sw.js'],
           maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          globIgnores: [
+            '**/stamps/**',
+            '**/cards/**',
+            '**/effects/**',
+            '**/stamp_*',
+            '**/card_art_*',
+            '**/crest_*',
+            '**/banner_*',
+          ],
           navigateFallbackDenylist: [/^\/api\//, /^\/ws/],
         },
         devOptions: {

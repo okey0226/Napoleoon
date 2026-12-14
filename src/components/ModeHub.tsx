@@ -6,6 +6,7 @@ import {
   BookOpen,
   Check,
   ChevronRight,
+  Coins,
   Copy,
   Cpu,
   History,
@@ -13,6 +14,7 @@ import {
   RefreshCw,
   RotateCcw,
   Send,
+  ShoppingBag,
   Smartphone,
   Trophy,
   User,
@@ -25,11 +27,14 @@ import {
 import type { LeaderboardEntry, ScreenId, UserProfile } from '../types/app.ts';
 import type { RematchPublicView } from '../game/rematch.ts';
 import type { NotificationSettingsState } from '../utils/pushNotifications.ts';
+import type { StampWallet } from '../utils/stampWallet.ts';
+import type { ProfileSubTab } from './ProfileView.tsx';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
 import { subscribeLeaderboard } from '../firebase.ts';
 import { buildRoomInviteUrl, normalizeRoomCode } from '../utils/profileHelpers.ts';
 import { formatQueueDuration } from '../utils/rankedHelpers.ts';
 import { TURN_FREE_SECONDS, TURN_BANK_SECONDS } from '../game/timers.ts';
+import { formatRemainingSaveTime, type ComMatchSaveSummary } from '../utils/comMatchSave.ts';
 import titleSalonBackdrop from '../assets/images/title_salon_backdrop_1795258754146.jpg';
 import bannerRankedDuel from '../assets/images/banner_ranked_duel_1795258754017.jpg';
 import bannerComTactics from '../assets/images/banner_com_tactics_1795258752406.jpg';
@@ -38,6 +43,7 @@ import bannerFriendLounge from '../assets/images/banner_friend_lounge_1795258753
 interface ModeHubProps {
   mode: 'hub' | 'extra';
   profile: UserProfile | null;
+  wallet?: StampWallet | null;
   comRating?: number;
   isOnline: boolean;
   wsConnected: boolean;
@@ -47,6 +53,7 @@ interface ModeHubProps {
   queueJoinedAt: number | null;
   friendLobby: { code: string; count: number; host: boolean } | null;
   resumableMatch: { matchId: string; mode: 'ranked' | 'friend'; round: number; reconnectToken?: string | null } | null;
+  savedComMatch?: ComMatchSaveSummary | null;
   rematchState: RematchPublicView | null;
   chatMessages: Array<{ from: string; text: string; at: number }>;
   muted: boolean;
@@ -56,7 +63,9 @@ interface ModeHubProps {
   onToggleMute: () => void;
   onOpenRules: () => void;
   onNavigate: (screen: ScreenId) => void;
+  onOpenStampShop?: (tab: ProfileSubTab) => void;
   onStartCom: () => void;
+  onResumeCom?: () => void;
   onJoinRanked: () => void;
   onCreateFriend: (code: string) => void;
   onJoinFriend: (code: string) => void;
@@ -72,6 +81,7 @@ interface ModeHubProps {
 export function ModeHub({
   mode,
   profile,
+  wallet = null,
   comRating = profile?.comRating ?? 1000,
   isOnline,
   wsConnected,
@@ -81,6 +91,7 @@ export function ModeHub({
   queueJoinedAt,
   friendLobby,
   resumableMatch,
+  savedComMatch = null,
   rematchState,
   chatMessages,
   muted,
@@ -90,7 +101,9 @@ export function ModeHub({
   onToggleMute,
   onOpenRules,
   onNavigate,
+  onOpenStampShop,
   onStartCom,
+  onResumeCom,
   onJoinRanked,
   onCreateFriend,
   onJoinFriend,
@@ -236,10 +249,18 @@ export function ModeHub({
                 {profile ? (
                   <>
                     <span className="font-mono-num font-bold text-[#f4d78e]">R{profile.rating}</span>
+                    <span aria-hidden="true">·</span>
+                    <span
+                      data-testid="hub-wallet-points"
+                      className="font-mono-num font-bold text-[#83e3b4] inline-flex items-center gap-0.5"
+                    >
+                      <Coins className="w-3 h-3" />
+                      {wallet?.points ?? 0}pt
+                    </span>
                     {profile.dorm && (
                       <>
                         <span aria-hidden="true">·</span>
-                        <span className="truncate max-w-[120px]">{profile.dorm}</span>
+                        <span className="truncate max-w-[100px] hidden sm:inline">{profile.dorm}</span>
                       </>
                     )}
                   </>
@@ -363,6 +384,36 @@ export function ModeHub({
               <RotateCcw className="w-3.5 h-3.5" />
               対局に復帰する
             </button>
+          </div>
+        )}
+
+        {savedComMatch && (
+          <div
+            data-testid="saved-com-match-banner"
+            className="game-panel-surface p-4 rounded-xl border-[1.5px] border-[#e1bc70]/55 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-lg"
+          >
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-sm font-bold text-[#f4d78e]">
+                <span>保存中のCOM戦（第{savedComMatch.round}局）があります</span>
+                <span className="font-mono-num text-xs text-[#83e3b4]">
+                  {formatRemainingSaveTime(savedComMatch.remainingMs)}
+                </span>
+              </div>
+              <p className="text-xs text-[#c7d7ce] mt-0.5">
+                保存中の対局を再開するまで新しいCOM戦は開始できません（48時間経過でペナルティなし自動破棄）。
+              </p>
+            </div>
+            {onResumeCom && (
+              <button
+                type="button"
+                data-testid="resume-com-btn"
+                onClick={onResumeCom}
+                className="btn-gold-cta min-h-[44px] px-5 py-2 rounded-lg text-[#0b1c16] font-extrabold text-xs flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <RotateCcw className="relative z-10 w-3.5 h-3.5" />
+                <span className="relative z-10">続きから再開</span>
+              </button>
+            )}
           </div>
         )}
 
@@ -754,8 +805,12 @@ export function ModeHub({
               <button
                 type="button"
                 data-testid="start-com-btn"
+                disabled={Boolean(savedComMatch)}
+                aria-disabled={Boolean(savedComMatch)}
                 onClick={onStartCom}
-                className="sm:col-span-5 mode-banner-card bankara-steel-plate group relative rounded-lg overflow-hidden flex flex-col justify-between p-4 sm:p-5 min-h-[150px] text-left cursor-pointer"
+                className={`sm:col-span-5 mode-banner-card bankara-steel-plate group relative rounded-lg overflow-hidden flex flex-col justify-between p-4 sm:p-5 min-h-[150px] text-left ${
+                  savedComMatch ? 'opacity-65 cursor-not-allowed' : 'cursor-pointer'
+                }`}
               >
                 <div className="absolute inset-0 pointer-events-none" aria-hidden="true">
                   {!imgErrors.com && (
@@ -790,11 +845,13 @@ export function ModeHub({
                   </span>
                 </div>
 
-                <div className="relative z-10 mt-4 w-full flex items-center justify-between pt-2.5 border-t border-[#9ad6ba]/20">
+                <div className="relative z-10 mt-4 w-full flex items-center justify-between gap-2 pt-2.5 border-t border-[#9ad6ba]/20">
                   <span className="text-xs font-extrabold tracking-wide text-[#a3ecc8] group-hover:text-[#f4fbf7] transition-colors">
-                    すぐに対戦する
+                    {savedComMatch
+                      ? `保存中(第${savedComMatch.round}局)のため新規開始不可`
+                      : 'すぐに対戦する'}
                   </span>
-                  <span className="btn-bankara-brass-dark w-8 h-8 rounded-md flex items-center justify-center">
+                  <span className="btn-bankara-brass-dark w-8 h-8 rounded-md flex items-center justify-center shrink-0">
                     <ChevronRight className="relative z-10 w-4 h-4 text-[#9ef0c8] stroke-[2.5]" />
                   </span>
                 </div>
@@ -960,8 +1017,29 @@ export function ModeHub({
               )}
             </section>
 
-            {/* Forged-Iron Shortcut Bars (Chronicle + AI Strategy Lab) */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-2.5 shrink-0">
+            {/* Forged-Iron Shortcut Bars (Chronicle + Stamp/Gacha + AI Strategy Lab) */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-1 gap-2.5 shrink-0">
+              <button
+                type="button"
+                data-testid="open-stamp-gacha"
+                onClick={() => (onOpenStampShop ? onOpenStampShop('shop') : onNavigate('profile'))}
+                className="btn-bankara-iron min-h-[52px] px-4 py-2.5 rounded-lg border-[#e1bc70]/55 flex items-center justify-between gap-3 text-left shrink-0 cursor-pointer"
+              >
+                <div className="relative z-10 flex items-center gap-2.5 min-w-0">
+                  <ShoppingBag className="w-4 h-4 text-[#f4d78e] shrink-0" />
+                  <span className="text-sm font-extrabold tracking-wide text-[#f6efe0] truncate">
+                    スタンプ・ガチャ
+                  </span>
+                </div>
+                <div className="relative z-10 flex items-center gap-1.5 shrink-0">
+                  {profile && (
+                    <span className="font-mono-num text-[11px] font-bold text-[#83e3b4]">
+                      {wallet?.points ?? 0}pt
+                    </span>
+                  )}
+                  <ChevronRight className="w-4 h-4 text-[#f4d78e]" />
+                </div>
+              </button>
               <button
                 type="button"
                 data-testid="open-extra-menu"

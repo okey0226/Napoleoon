@@ -4,6 +4,7 @@
 import {
   FACE,
   HIGH_BID_BONUS_TABLE,
+  MAX_ELITE_TROPHIES_PER_MATCH,
   PEAK_ADJUTANT_CREDIT,
   PEAK_AXIS_WEIGHT,
   RANKS,
@@ -11,6 +12,7 @@ import {
   SCORE_RATE_MULTIPLIER,
   SOLO_HIGH_BID_BONUS,
   SUITS,
+  appendMatchEliteTrophy,
   buildPeakTrophyCandidate,
   cardPowerCanonical,
   computeDeputyPeakAxisValue,
@@ -21,9 +23,12 @@ import {
   computeSoloHighBidBonuses,
   formatPeakAxisDisplayText,
   formatPeakDeclarationLabel,
+  isElitePeakTrophy,
   isSameColorSuit,
   matchRatingChanges,
+  normalizeEliteTrophies,
   normalizePeakTrophy,
+  selectCareerEliteTrophies,
   selectCareerPeakTrophy,
   updateMatchPeakTrophy,
   validateHand10CardIds,
@@ -31,6 +36,7 @@ import {
 import type {
   BidSuit,
   Card,
+  CareerEliteTrophyEntry,
   Contract,
   HighBidBonusRow,
   MatchRatingChange,
@@ -46,9 +52,11 @@ import type {
 
 export {
   HIGH_BID_BONUS_TABLE,
+  MAX_ELITE_TROPHIES_PER_MATCH,
   PEAK_ADJUTANT_CREDIT,
   PEAK_AXIS_WEIGHT,
   SOLO_HIGH_BID_BONUS,
+  appendMatchEliteTrophy,
   buildPeakTrophyCandidate,
   computeDeputyPeakAxisValue,
   computeHighBidBonusDeltas,
@@ -58,13 +66,17 @@ export {
   computeSoloHighBidBonuses,
   formatPeakAxisDisplayText,
   formatPeakDeclarationLabel,
+  isElitePeakTrophy,
   matchRatingChanges,
+  normalizeEliteTrophies,
   normalizePeakTrophy,
+  selectCareerEliteTrophies,
   selectCareerPeakTrophy,
   updateMatchPeakTrophy,
   validateHand10CardIds,
 };
 export type {
+  CareerEliteTrophyEntry,
   HighBidBonusRow,
   MatchRatingChange,
   PeakAxisSeatResult,
@@ -659,6 +671,9 @@ export interface RoundRatingRecord extends RoundDeclarationInput {
   declarationDeltas?: number[];
   blunderDeltas?: number[];
   blunders?: BlunderEvent[];
+  mult?: number;
+  scoreChanges?: number[];
+  allLastReplay?: boolean;
 }
 
 export interface ExternalMatchRatingOptions {
@@ -853,7 +868,7 @@ function rankBaseDeltaForScores(scores: readonly number[], seat: number): number
 
 /**
  * Expected final Peak Declaration Axis rating contribution [~ -6R .. +10R] in a typical 10-round match
- * given a seat reaches `peakValue`. Monotonically reflects Solo16+ > Solo15 > NT20 (20.5) > Trump20 (20) > 19..12.
+ * given a seat reaches `peakValue` (number primary + suit secondary ♣+0..NT+0.4, Solo15+ +6 => 12..26.4).
  */
 export function expectedFinalPeakRankR(peakValue: number): number {
   const v = Number.isFinite(peakValue) ? peakValue : 12;
@@ -868,7 +883,7 @@ export function expectedFinalPeakRankR(peakValue: number): number {
     [18, 4.0],
     [19, 5.6],
     [20, 7.4],
-    [20.5, 8.4],
+    [20.4, 8.4],
     [21, 9.2],
     [22, 9.8],
   ];
@@ -880,7 +895,7 @@ export function expectedFinalPeakRankR(peakValue: number): number {
       return y0 + t * (y1 - y0);
     }
   }
-  return Math.min(10.0, 9.8 + (v - 22) * 0.05);
+  return Math.min(10.0, 9.8 + (v - 22) * 0.045);
 }
 
 /**

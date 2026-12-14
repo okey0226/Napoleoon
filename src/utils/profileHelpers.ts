@@ -1,5 +1,5 @@
-import type { PastGameRecord, PastGameRoundRecord, UserProfile } from '../types/app.ts';
-import { normalizePeakTrophy } from '../game/constants.ts';
+import type { PastGameRecord, PastGameRoundRecord, PeakTrophyRecord, UserProfile } from '../types/app.ts';
+import { normalizeEliteTrophies, normalizePeakTrophy } from '../game/constants.ts';
 
 export const MIN_RATING = 100;
 export const MAX_RATING = 5000;
@@ -147,6 +147,7 @@ export function sanitizePastGameForFirestore(uid: string, rec: PastGameRecord) {
     peakDelta?: number;
     ratingFormulaVersion?: number;
     peakTrophy?: Record<string, unknown>;
+    eliteTrophies?: Record<string, unknown>[];
   } = {
     id: safeId,
     uid,
@@ -159,6 +160,20 @@ export function sanitizePastGameForFirestore(uid: string, rec: PastGameRecord) {
     ratingDelta,
     rounds,
   };
+
+  const serializeTrophy = (t: PeakTrophyRecord): Record<string, unknown> => ({
+    axisValue: t.axisValue,
+    label: t.label,
+    declaration: t.declaration,
+    suit: t.suit,
+    solo: t.solo,
+    callCardId: t.callCardId,
+    hand: t.hand,
+    points: t.points,
+    round: t.round,
+    achievedAt: t.achievedAt,
+    ...(t.mode ? { mode: t.mode } : {}),
+  });
 
   if (typeof rec.peakDeclaration === 'number' && Number.isFinite(rec.peakDeclaration)) {
     const val = Math.round(rec.peakDeclaration * 10) / 10;
@@ -178,19 +193,11 @@ export function sanitizePastGameForFirestore(uid: string, rec: PastGameRecord) {
   }
   const normalizedTrophy = normalizePeakTrophy(rec.peakTrophy, mode);
   if (normalizedTrophy) {
-    payload.peakTrophy = {
-      axisValue: normalizedTrophy.axisValue,
-      label: normalizedTrophy.label,
-      declaration: normalizedTrophy.declaration,
-      suit: normalizedTrophy.suit,
-      solo: normalizedTrophy.solo,
-      callCardId: normalizedTrophy.callCardId,
-      hand: normalizedTrophy.hand,
-      points: normalizedTrophy.points,
-      round: normalizedTrophy.round,
-      achievedAt: normalizedTrophy.achievedAt,
-      ...(normalizedTrophy.mode ? { mode: normalizedTrophy.mode } : {}),
-    };
+    payload.peakTrophy = serializeTrophy(normalizedTrophy);
+  }
+  const normalizedElites = normalizeEliteTrophies(rec.eliteTrophies, mode);
+  if (normalizedElites.length > 0) {
+    payload.eliteTrophies = normalizedElites.map(serializeTrophy);
   }
 
   return payload;

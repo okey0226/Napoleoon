@@ -8,7 +8,7 @@ import {
   getRoundRoleForSeat,
   didSeatWinRound,
 } from './stats.ts';
-import { normalizePeakTrophy } from './constants.ts';
+import { normalizeEliteTrophies, normalizePeakTrophy } from './constants.ts';
 
 export type AnalysisGrade = 'S' | 'A+' | 'A' | 'B+' | 'B' | 'C+' | 'C' | 'D';
 export type MistakeSeverity = 'critical' | 'major' | 'minor';
@@ -227,6 +227,10 @@ export function parsePastGamePayload(raw: unknown): PastGameRecord | null {
   const normalizedTrophy = normalizePeakTrophy(obj.peakTrophy, mode);
   if (normalizedTrophy) {
     recOut.peakTrophy = normalizedTrophy;
+  }
+  const normalizedElites = normalizeEliteTrophies(obj.eliteTrophies, mode);
+  if (normalizedElites.length > 0) {
+    recOut.eliteTrophies = normalizedElites;
   }
   return recOut;
 }

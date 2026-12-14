@@ -19,12 +19,26 @@ import type { RematchPublicView } from './game/rematch.ts';
 import { soundFX } from './utils/sound.ts';
 import { shouldPlayChatReceiveSound } from './utils/onlineSoundEvents.ts';
 import {
+  claimMatchPointsTx,
+  ensureStampWallet,
   ensureUserProfile,
+  equipCosmeticTx,
   fetchUserPastGames,
+  pullGachaTx,
+  purchaseStampTx,
   recordMatchOutcomeToFirestore,
   savePastGameToFirestore,
   subscribeAuthState,
+  updateStampLoadoutTx,
 } from './firebase.ts';
+import { FREE_STAMP_IDS } from './utils/rankedHelpers.ts';
+import {
+  computeMatchPointReward,
+  createInitialStampWallet,
+  updateStampLoadout,
+  type StampWallet,
+} from './utils/stampWallet.ts';
+import type { CosmeticSlot, GachaCatalogItem } from './utils/stampShop.ts';
 import {
   applyGuestComOutcome,
   COM_RATING_SEASON,
@@ -66,13 +80,20 @@ import {
 import { TitleScreen } from './components/TitleScreen.tsx';
 import { ModeHub } from './components/ModeHub.tsx';
 import { GameTable } from './components/GameTable.tsx';
+import {
+  clearComMatchSave,
+  loadComMatchSave,
+  type ComMatchSavePayload,
+  type ComMatchSaveSummary,
+} from './utils/comMatchSave.ts';
 import { RulesModal, GameLogModal } from './components/Modals.tsx';
 import { QuizView } from './components/QuizView.tsx';
 import { StrategyLabView } from './components/StrategyLabView.tsx';
 import { TrainingView } from './components/TrainingView.tsx';
 import { NapPlanLabView } from './components/NapPlanLabView.tsx';
 import { PastGamesView } from './components/PastGamesView.tsx';
-import { ProfileView } from './components/ProfileView.tsx';
+import { ProfileView, type ProfileSubTab } from './components/ProfileView.tsx';
+import { CardSkinProvider } from './components/CardSkinContext.tsx';
 
 const GUEST_ID_KEY = 'nap_guest_id';
 const ACTIVE_MATCH_KEY = 'nap_active_online_match_v1';
@@ -150,7 +171,10 @@ function getOrCreateGuestId(): string {
 function initialScreen(): ScreenId {
   try {
     const params = new URLSearchParams(window.location.search);
-    if (params.get('screen') === 'strategy') return 'strategy';
+    const sc = params.get('screen');
+    if (sc === 'strategy') return 'strategy';
+    if (sc === 'past-games') return 'past-games';
+    if (sc === 'profile' || sc === 'shop' || sc === 'gacha' || sc === 'wardrobe') return 'profile';
     if (params.has('autostart')) return 'game';
     if (params.has('match')) return 'hub';
     if (parseRoomCodeFromLocation(window.location.pathname, window.location.search)) return 'hub';
@@ -158,6 +182,14 @@ function initialScreen(): ScreenId {
   } catch {
     return 'title';
   }
+}
+
+function initialProfileTab(): ProfileSubTab {
+  try {
+    const sc = new URLSearchParams(window.location.search).get('screen');
+    if (sc === 'shop' || sc === 'gacha' || sc === 'wardrobe') return sc;
+  } catch {}
+  return 'account';
 }
 
 function parsePendingMatchFromLocation(): string | null {
@@ -192,6 +224,11 @@ export default function App() {
   const [rulesOpen, setRulesOpen] = useState(false);
   const [logsOpen, setLogsOpen] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [stampWallet, setStampWallet] = useState<StampWallet | null>(null);
+  const [walletBusy, setWalletBusy] = useState(false);
+  const [guestLoadoutIds, setGuestLoadoutIds] = useState<string[]>(() => [...FREE_STAMP_IDS]);
+  const [profileInitialTab, setProfileInitialTab] = useState<ProfileSubTab>(() => initialProfileTab());
+  const [lastMatchReward, setLastMatchReward] = useState<{ matchKey: string; points: number } | null>(null);
 
   const effectiveComRating = profile?.comRating ?? guestComStats.comRating;
 
@@ -226,6 +263,17 @@ export default function App() {
   const [notificationBusy, setNotificationBusy] = useState(false);
   const onlineSessionRef = useRef<OnlineGameSession | null>(null);
   onlineSessionRef.current = onlineSession;
+  const [savedComSummary, setSavedComSummary] = useState<ComMatchSaveSummary | null>(null);
+  const [activeComSave, setActiveComSave] = useState<ComMatchSavePayload | null>(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      if (params.has('preview') || !params.has('autostart')) return null;
+      const res = loadComMatchSave();
+      return res.status === 'valid' ? res.payload : null;
+    } catch {
+      return null;
+    }
+  });
 
   const enqueuePendingWs = useCallback((payload: any) => {
     if (!payload || typeof payload !== 'object') return;
@@ -253,6 +301,44 @@ export default function App() {
   useEffect(() => {
     document.body.dataset.state = screen === 'game' ? 'playing' : 'title';
   }, [screen]);
+
+  const refreshSavedComMatch = useCallback((notifyExpiry = false) => {
+    const res = loadComMatchSave();
+    if (res.status === 'valid') {
+      setSavedComSummary(res.summary);
+      return res;
+    }
+    setSavedComSummary(null);
+    if (res.status === 'expired' && notifyExpiry) {
+      showToast('保存されていたCOM戦は48時間経過のため自動破棄されました（ペナルティなし）');
+    } else if (res.status === 'corrupted' && notifyExpiry) {
+      showToast('破損していたCOM戦の保存データを初期化しました');
+    }
+    return res;
+  }, [showToast]);
+
+  useEffect(() => {
+    refreshSavedComMatch(true);
+    const onStorage = (ev: StorageEvent) => {
+      if (!ev.key || ev.key === 'nap_com_match_v1') {
+        refreshSavedComMatch(false);
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    const iv = setInterval(() => {
+      refreshSavedComMatch(true);
+    }, 30000);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      clearInterval(iv);
+    };
+  }, [refreshSavedComMatch]);
+
+  useEffect(() => {
+    if (screen === 'hub' || screen === 'title') {
+      refreshSavedComMatch(true);
+    }
+  }, [screen, refreshSavedComMatch]);
 
   const flushPendingSync = useCallback(async (uid: string, initialProfile?: UserProfile | null) => {
     if (!uid || flushingSyncRef.current) return;
@@ -381,6 +467,7 @@ export default function App() {
       if (cancelled) return;
       if (!user) {
         setProfile(null);
+        setStampWallet(null);
         setNotificationSettings(null);
         setAuthLoading(false);
         return;
@@ -389,6 +476,11 @@ export default function App() {
         const loaded = await ensureUserProfile(user);
         if (cancelled) return;
         setProfile(loaded);
+        void ensureStampWallet(user.uid)
+          .then(w => {
+            if (!cancelled) setStampWallet(w);
+          })
+          .catch(() => {});
         const ws = wsRef.current;
         if (ws && ws.readyState === WebSocket.OPEN) {
           try {
@@ -929,12 +1021,36 @@ export default function App() {
   };
 
   const handleStartCom = () => {
+    const existing = refreshSavedComMatch(true);
+    if (existing.status === 'valid') {
+      showToast('保存中のCOM戦があります。「続きから再開」から再開してください');
+      return;
+    }
     if (queueStatusText || friendLobby) {
       sendWs({ type: 'cancel-queue', uid: profile?.internalUserId || null });
       setQueueStatusText(null);
       setQueueJoinedAt(null);
       setFriendLobby(null);
     }
+    setActiveComSave(null);
+    setLogs([]);
+    setOnlineSession(null);
+    setGameMode('com');
+    setScreen('game');
+  };
+
+  const handleResumeCom = () => {
+    const existing = refreshSavedComMatch(true);
+    if (existing.status !== 'valid') {
+      return;
+    }
+    if (queueStatusText || friendLobby) {
+      sendWs({ type: 'cancel-queue', uid: profile?.internalUserId || null });
+      setQueueStatusText(null);
+      setQueueJoinedAt(null);
+      setFriendLobby(null);
+    }
+    setActiveComSave(existing.payload);
     setLogs([]);
     setOnlineSession(null);
     setGameMode('com');
@@ -1109,6 +1225,30 @@ export default function App() {
       }
 
       void flushPendingSync(uid, currentProfile);
+
+      if (!enrichedRec.id.startsWith('com-abandon-')) {
+        const expectedReward = computeMatchPointReward({
+          mode: enrichedRec.mode,
+          myPlacement: enrichedRec.myPlacement,
+          isGuest: false,
+        });
+        if (expectedReward > 0) {
+          void claimMatchPointsTx(uid, {
+            matchKey: enrichedRec.id,
+            mode: enrichedRec.mode,
+            myPlacement: enrichedRec.myPlacement,
+            isGuest: false,
+          })
+            .then(res => {
+              setStampWallet(res.wallet);
+              if (res.grantedPoints > 0) {
+                setLastMatchReward({ matchKey: enrichedRec.id, points: res.grantedPoints });
+                showToast(`+${res.grantedPoints}ポイント獲得！`);
+              }
+            })
+            .catch(() => {});
+        }
+      }
     } else if (enrichedRec.mode === 'com') {
       setGuestComStats(prev => {
         const next = applyGuestComOutcome(prev, {
@@ -1193,6 +1333,13 @@ export default function App() {
     setScreen('hub');
   };
 
+  const handlePauseComGame = () => {
+    setActiveComSave(null);
+    refreshSavedComMatch(false);
+    showToast('COM戦を一時保存しました（48時間以内に続きから再開できます）');
+    setScreen('hub');
+  };
+
   const handleLeaveGame = () => {
     if (gameMode === 'online') {
       saveActiveMatch(null);
@@ -1201,6 +1348,10 @@ export default function App() {
       sendWs({ type: 'rematch-leave' });
       setRematchState(null);
       setOnlineSession(null);
+    } else {
+      setActiveComSave(null);
+      clearComMatchSave();
+      refreshSavedComMatch(false);
     }
     setScreen('hub');
   };
@@ -1212,6 +1363,9 @@ export default function App() {
       setResumableMatch(null);
       sendWs({ type: 'rematch-return-lobby' });
       setOnlineSession(null);
+    } else {
+      setActiveComSave(null);
+      refreshSavedComMatch(false);
     }
     setScreen('hub');
   };
@@ -1253,147 +1407,293 @@ export default function App() {
     }
   };
 
+  const isLoadoutLocked = Boolean(savedComSummary || resumableMatch || screen === 'game');
+
+  const openProfileTab = (tab: ProfileSubTab = 'account') => {
+    setProfileInitialTab(tab);
+    setScreen('profile');
+  };
+
+  const handlePurchaseStamp = async (stampId: string) => {
+    const uid = profileRef.current?.internalUserId;
+    if (!uid) {
+      showToast('ポイント購入にはGoogleログインが必要です');
+      return;
+    }
+    setWalletBusy(true);
+    try {
+      const updated = await purchaseStampTx(uid, stampId);
+      setStampWallet(updated);
+      showToast('スタンプを購入しました');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.includes('insufficient_points')) {
+        showToast('ポイントが不足しています（300pt必要）');
+      } else if (msg.includes('already_owned')) {
+        showToast('このスタンプは既に所持しています');
+      } else {
+        showToast('スタンプ購入に失敗しました');
+      }
+    } finally {
+      setWalletBusy(false);
+    }
+  };
+
+  const handleUpdateLoadout = async (nextIds: string[]) => {
+    if (isLoadoutLocked) {
+      showToast('対局中または保存中のCOM戦があるため変更できません');
+      return;
+    }
+    const uid = profileRef.current?.internalUserId;
+    if (!uid) {
+      const guestBase: StampWallet = {
+        ...createInitialStampWallet('guest'),
+        stampLoadoutIds: guestLoadoutIds,
+      };
+      const res = updateStampLoadout(guestBase, nextIds, { isMatchActive: false });
+      if (!res.ok) {
+        showToast('使用枠を更新できませんでした');
+        return;
+      }
+      setGuestLoadoutIds(res.nextWallet.stampLoadoutIds);
+      return;
+    }
+    setWalletBusy(true);
+    try {
+      const updated = await updateStampLoadoutTx(uid, nextIds, isLoadoutLocked);
+      setStampWallet(updated);
+    } catch {
+      showToast('使用枠の保存に失敗しました');
+    } finally {
+      setWalletBusy(false);
+    }
+  };
+
+  const handlePullGacha = async (): Promise<GachaCatalogItem | null> => {
+    const uid = profileRef.current?.internalUserId;
+    if (!uid) {
+      showToast('ガチャにはGoogleログインが必要です');
+      return null;
+    }
+    setWalletBusy(true);
+    try {
+      const res = await pullGachaTx(uid);
+      setStampWallet(res.wallet);
+      return res.drawnItem;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.includes('insufficient_points')) {
+        showToast('ポイントが不足しています（1回100pt必要）');
+      } else if (msg.includes('pool_exhausted')) {
+        showToast('全景品をコンプリート済みです！');
+      } else {
+        showToast('ガチャ実行に失敗しました');
+      }
+      return null;
+    } finally {
+      setWalletBusy(false);
+    }
+  };
+
+  const handleEquipCosmetic = async (slot: CosmeticSlot, itemId: string | null) => {
+    const uid = profileRef.current?.internalUserId;
+    if (!uid) {
+      showToast('装備変更にはGoogleログインが必要です');
+      return;
+    }
+    setWalletBusy(true);
+    try {
+      const updated = await equipCosmeticTx(uid, slot, itemId);
+      setStampWallet(updated);
+      showToast(itemId ? '装備を変更しました' : '標準表示に戻しました');
+    } catch {
+      showToast('装備変更に失敗しました');
+    } finally {
+      setWalletBusy(false);
+    }
+  };
+
+  const activeLoadoutIds = profile ? (stampWallet?.stampLoadoutIds ?? [...FREE_STAMP_IDS]) : guestLoadoutIds;
+
   return (
-    <div className="min-h-[100dvh] text-[#f3f5ef] relative">
-      {toastMsg && (
-        <div
-          role="status"
-          className="fixed top-4 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-lg border border-[#e1bc70]/50 bg-[#0b231c] text-xs font-semibold text-[#f4d78e] shadow-xl"
-        >
-          {toastMsg}
-        </div>
-      )}
+    <CardSkinProvider
+      surfaceId={profile ? (stampWallet?.equippedCardSurfaceId ?? null) : null}
+      backId={profile ? (stampWallet?.equippedCardBackId ?? null) : null}
+    >
+      <div className="min-h-[100dvh] text-[#f3f5ef] relative">
+        {toastMsg && (
+          <div
+            role="status"
+            className="fixed top-4 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-lg border border-[#e1bc70]/50 bg-[#0b231c] text-xs font-semibold text-[#f4d78e] shadow-xl"
+          >
+            {toastMsg}
+          </div>
+        )}
 
-      {screen === 'title' && (
-        <TitleScreen
-          profile={profile}
-          muted={muted}
-          onStart={() => setScreen('hub')}
-          onToggleMute={handleToggleMute}
-          onOpenProfile={() => setScreen('profile')}
-        />
-      )}
+        {screen === 'title' && (
+          <TitleScreen
+            profile={profile}
+            muted={muted}
+            onStart={() => setScreen('hub')}
+            onToggleMute={handleToggleMute}
+            onOpenProfile={() => openProfileTab('account')}
+          />
+        )}
 
-      {(screen === 'hub' || screen === 'extra') && (
-        <ModeHub
-          mode={screen}
-          profile={profile}
-          comRating={effectiveComRating}
-          isOnline={isOnline}
-          wsConnected={wsConnected}
-          presenceCount={presenceCount}
-          rankedQueueSize={rankedQueueSize}
-          queueStatusText={queueStatusText}
-          queueJoinedAt={queueJoinedAt}
-          friendLobby={friendLobby}
-          resumableMatch={resumableMatch}
-          rematchState={rematchState}
-          chatMessages={chatMessages}
-          muted={muted}
-          notificationSettings={notificationSettings}
-          notificationBusy={notificationBusy}
-          onEnablePush={handleEnablePush}
-          onToggleMute={handleToggleMute}
-          onOpenRules={() => setRulesOpen(true)}
-          onNavigate={setScreen}
-          onStartCom={handleStartCom}
-          onJoinRanked={handleJoinRanked}
-          onCreateFriend={handleCreateFriend}
-          onJoinFriend={handleJoinFriend}
-          onStartFriendNow={handleStartFriendNow}
-          onResumeActiveMatch={handleResumeActiveMatch}
-          onToggleRematchReady={handleToggleRematchReady}
-          onRematchStartNow={handleRematchStartNow}
-          onLeaveRematchGroup={handleLeaveRematchGroup}
-          onCancelQueueOrRoom={handleCancelQueueOrRoom}
-          onSendChat={handleSendChat}
-        />
-      )}
+        {(screen === 'hub' || screen === 'extra') && (
+          <ModeHub
+            mode={screen}
+            profile={profile}
+            wallet={stampWallet}
+            comRating={effectiveComRating}
+            isOnline={isOnline}
+            wsConnected={wsConnected}
+            presenceCount={presenceCount}
+            rankedQueueSize={rankedQueueSize}
+            queueStatusText={queueStatusText}
+            queueJoinedAt={queueJoinedAt}
+            friendLobby={friendLobby}
+            resumableMatch={resumableMatch}
+            savedComMatch={savedComSummary}
+            rematchState={rematchState}
+            chatMessages={chatMessages}
+            muted={muted}
+            notificationSettings={notificationSettings}
+            notificationBusy={notificationBusy}
+            onEnablePush={handleEnablePush}
+            onToggleMute={handleToggleMute}
+            onOpenRules={() => setRulesOpen(true)}
+            onNavigate={sc => {
+              if (sc === 'profile') setProfileInitialTab('account');
+              setScreen(sc);
+            }}
+            onOpenStampShop={tab => openProfileTab(tab)}
+            onStartCom={handleStartCom}
+            onResumeCom={handleResumeCom}
+            onJoinRanked={handleJoinRanked}
+            onCreateFriend={handleCreateFriend}
+            onJoinFriend={handleJoinFriend}
+            onStartFriendNow={handleStartFriendNow}
+            onResumeActiveMatch={handleResumeActiveMatch}
+            onToggleRematchReady={handleToggleRematchReady}
+            onRematchStartNow={handleRematchStartNow}
+            onLeaveRematchGroup={handleLeaveRematchGroup}
+            onCancelQueueOrRoom={handleCancelQueueOrRoom}
+            onSendChat={handleSendChat}
+          />
+        )}
 
-      {screen === 'game' && (
-        <GameTable
-          mode={gameMode}
-          profile={profile}
-          comRating={effectiveComRating}
-          isOnline={isOnline}
-          wsConnected={wsConnected}
-          onlineSession={onlineSession}
-          rematchState={rematchState}
-          aiWeights={aiWeights}
-          muted={muted}
-          onToggleMute={handleToggleMute}
-          onOpenRules={() => setRulesOpen(true)}
-          onOpenLogs={() => setLogsOpen(true)}
-          onAddLog={handleAddLog}
-          onSavePastGame={handleSavePastGame}
-          onComRoundLearned={handleComRoundLearned}
-          onRequeueRanked={handleRequeueRanked}
-          onReturnLobby={handleReturnLobbyFromResult}
-          onToggleRematchReady={handleToggleRematchReady}
-          onRematchStartNow={handleRematchStartNow}
-          onPauseFriend={handlePauseFriendGame}
-          onLeave={handleLeaveGame}
-        />
-      )}
+        {screen === 'game' && (
+          <GameTable
+            mode={gameMode}
+            profile={profile}
+            comRating={effectiveComRating}
+            isOnline={isOnline}
+            wsConnected={wsConnected}
+            onlineSession={onlineSession}
+            initialComSave={activeComSave}
+            rematchState={rematchState}
+            aiWeights={aiWeights}
+            muted={muted}
+            stampLoadoutIds={activeLoadoutIds}
+            equippedCosmetics={
+              profile && stampWallet
+                ? {
+                    victoryMotionId: stampWallet.equippedVictoryMotionId,
+                    bidCutinId: stampWallet.equippedBidCutinId,
+                    deputyRevealId: stampWallet.equippedDeputyRevealId,
+                    roleCardEffectId: stampWallet.equippedRoleCardEffectId,
+                  }
+                : undefined
+            }
+            lastEarnedRewardPoints={lastMatchReward}
+            onToggleMute={handleToggleMute}
+            onOpenRules={() => setRulesOpen(true)}
+            onOpenLogs={() => setLogsOpen(true)}
+            onAddLog={handleAddLog}
+            onSavePastGame={handleSavePastGame}
+            onComRoundLearned={handleComRoundLearned}
+            onComSaveChange={() => refreshSavedComMatch(false)}
+            onPauseCom={handlePauseComGame}
+            onRequeueRanked={handleRequeueRanked}
+            onReturnLobby={handleReturnLobbyFromResult}
+            onToggleRematchReady={handleToggleRematchReady}
+            onRematchStartNow={handleRematchStartNow}
+            onPauseFriend={handlePauseFriendGame}
+            onLeave={handleLeaveGame}
+          />
+        )}
 
-      {screen === 'quiz' && (
-        <QuizView guestId={profile?.internalUserId || guestId} onBack={() => setScreen('hub')} />
-      )}
+        {screen === 'quiz' && (
+          <QuizView guestId={profile?.internalUserId || guestId} onBack={() => setScreen('hub')} />
+        )}
 
-      {screen === 'strategy' && (
-        <StrategyLabView
-          onBack={() => setScreen('hub')}
-          onWeightsUpdated={w => {
-            const next = normalizeBotStrategy(w);
-            saveLocalLearnedWeights(next);
-            setAiWeights(next);
-          }}
-        />
-      )}
+        {screen === 'strategy' && (
+          <StrategyLabView
+            onBack={() => setScreen('hub')}
+            onWeightsUpdated={w => {
+              const next = normalizeBotStrategy(w);
+              saveLocalLearnedWeights(next);
+              setAiWeights(next);
+            }}
+          />
+        )}
 
-      {screen === 'training' && (
-        <TrainingView aiWeights={aiWeights} onBack={() => setScreen('hub')} />
-      )}
+        {screen === 'training' && (
+          <TrainingView aiWeights={aiWeights} onBack={() => setScreen('hub')} />
+        )}
 
-      {screen === 'nap-lab' && (
-        <NapPlanLabView aiWeights={aiWeights} onBack={() => setScreen('hub')} />
-      )}
+        {screen === 'nap-lab' && (
+          <NapPlanLabView aiWeights={aiWeights} onBack={() => setScreen('hub')} />
+        )}
 
-      {screen === 'past-games' && (
-        <PastGamesView
-          games={pastGames}
-          onBack={() => setScreen('hub')}
-          onImportGames={handleImportPastGames}
-        />
-      )}
+        {screen === 'past-games' && (
+          <PastGamesView
+            games={pastGames}
+            onBack={() => setScreen('hub')}
+            onImportGames={handleImportPastGames}
+          />
+        )}
 
-      {screen === 'profile' && (
-        <ProfileView
-          profile={profile}
-          authLoading={authLoading}
-          notificationSettings={notificationSettings}
-          notificationBusy={notificationBusy}
-          onEnablePush={handleEnablePush}
-          onDisablePush={handleDisablePush}
-          onToggleEmailNotify={handleToggleEmailNotify}
-          onTestPush={handleTestPush}
-          onAuthSuccess={prof => {
-            setProfile(prof);
-            setScreen('hub');
-            showToast(`${prof.id} としてログインしました`);
-          }}
-          onProfileUpdate={prof => setProfile(prof)}
-          onLogout={() => {
-            setProfile(null);
-            setNotificationSettings(null);
-            showToast('ログアウトしました');
-          }}
-          onBack={() => setScreen('hub')}
-        />
-      )}
+        {screen === 'profile' && (
+          <ProfileView
+            profile={profile}
+            authLoading={authLoading}
+            initialTab={profileInitialTab}
+            wallet={stampWallet}
+            guestLoadoutIds={guestLoadoutIds}
+            loadoutLocked={isLoadoutLocked}
+            walletBusy={walletBusy}
+            onPurchaseStamp={handlePurchaseStamp}
+            onUpdateLoadout={handleUpdateLoadout}
+            onPullGacha={handlePullGacha}
+            onEquipCosmetic={handleEquipCosmetic}
+            notificationSettings={notificationSettings}
+            notificationBusy={notificationBusy}
+            onEnablePush={handleEnablePush}
+            onDisablePush={handleDisablePush}
+            onToggleEmailNotify={handleToggleEmailNotify}
+            onTestPush={handleTestPush}
+            onAuthSuccess={prof => {
+              setProfile(prof);
+              void ensureStampWallet(prof.internalUserId).then(setStampWallet).catch(() => {});
+              setScreen('hub');
+              showToast(`${prof.id} としてログインしました`);
+            }}
+            onProfileUpdate={prof => setProfile(prof)}
+            onLogout={() => {
+              setProfile(null);
+              setStampWallet(null);
+              setNotificationSettings(null);
+              showToast('ログアウトしました');
+            }}
+            onBack={() => setScreen('hub')}
+          />
+        )}
 
-      <RulesModal open={rulesOpen} onClose={() => setRulesOpen(false)} />
-      <GameLogModal open={logsOpen} logs={logs} onClose={() => setLogsOpen(false)} />
-    </div>
+        <RulesModal open={rulesOpen} onClose={() => setRulesOpen(false)} />
+        <GameLogModal open={logsOpen} logs={logs} onClose={() => setLogsOpen(false)} />
+      </div>
+    </CardSkinProvider>
   );
 }

@@ -807,8 +807,7 @@ function simRound(
   const finalRule = round >= 10 ? finalAuctionRuleLocal(matchScores, mult) : null;
   const lowestScoreAfter = finalRule ? matchScores[finalRule.bottomSeat] : 0;
   const isBottomTiedAfter = !!(finalRule && lowestScoreAfter === matchScores[finalRule.fourthSeat]);
-  const bottomTieHasRiser = isBottomTiedAfter && matchScores.some((val, idx) => val === lowestScoreAfter && sc[idx] > 0);
-  const replayAllLast = !!(round >= 10 && isBottomTiedAfter && bottomTieHasRiser);
+  const replayAllLast = !!(round >= 10 && isBottomTiedAfter);
 
   if (high.player >= 0 && winningBidTacticId) {
     queues.bidTacticExp.push({

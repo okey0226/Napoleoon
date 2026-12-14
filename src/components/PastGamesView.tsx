@@ -1,7 +1,7 @@
 import { useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { ArrowLeft, ChevronDown, ChevronUp, Download, History, Sparkles, Upload } from 'lucide-react';
 import type { PastGameRecord, RoleKey } from '../types/app.ts';
-import { cardById, selectCareerPeakTrophy } from '../game/constants.ts';
+import { cardById, selectCareerEliteTrophies, selectCareerPeakTrophy, sortHand } from '../game/constants.ts';
 import { parseImportedPastGamesJson } from '../utils/durableStorage.ts';
 import { MAX_DETAILED_PAST_GAMES, MAX_PAST_GAMES } from '../utils/profileHelpers.ts';
 import {
@@ -71,6 +71,9 @@ export function PastGamesView({ games, onBack, onImportGames }: PastGamesViewPro
   const [analyzingIds, setAnalyzingIds] = useState<Record<string, boolean>>({});
   const [analysisErrors, setAnalysisErrors] = useState<Record<string, string | null>>({});
   const [importError, setImportError] = useState<string | null>(null);
+  const [eliteCategory, setEliteCategory] = useState<'all' | 'bid20' | 'solo15'>('all');
+  const [eliteSort, setEliteSort] = useState<'recent' | 'axis'>('recent');
+  const [showAllElites, setShowAllElites] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const modeCounts = useMemo(() => {
@@ -91,6 +94,18 @@ export function PastGamesView({ games, onBack, onImportGames }: PastGamesViewPro
   const aggregate = useMemo(() => computeAggregateStats(filteredGames), [filteredGames]);
   const trendData = useMemo(() => buildMatchTrendData(filteredGames), [filteredGames]);
   const careerPeakTrophy = useMemo(() => selectCareerPeakTrophy(games), [games]);
+  const allEliteTrophies = useMemo(
+    () => selectCareerEliteTrophies(games, { sortBy: eliteSort, category: 'all' }),
+    [games, eliteSort],
+  );
+  const eliteTrophies = useMemo(
+    () => selectCareerEliteTrophies(filteredGames, { sortBy: eliteSort, category: eliteCategory }),
+    [filteredGames, eliteSort, eliteCategory],
+  );
+  const visibleEliteTrophies = useMemo(
+    () => (showAllElites ? eliteTrophies : eliteTrophies.slice(0, 12)),
+    [eliteTrophies, showAllElites],
+  );
   const detailedMatchList = useMemo(
     () =>
       filteredGames
@@ -190,17 +205,17 @@ export function PastGamesView({ games, onBack, onImportGames }: PastGamesViewPro
 
       {/* Top HUD bar */}
       <header className="sticky top-0 z-20 border-b border-[#e1bc70]/15 bg-[#061511]/85 backdrop-blur-md">
-        <div className="max-w-5xl mx-auto px-4 sm:px-8 h-16 flex items-center justify-between gap-4">
+        <div className="max-w-5xl mx-auto px-3 sm:px-8 h-16 flex items-center justify-between gap-2 sm:gap-4">
           <button
             type="button"
             onClick={onBack}
-            className="min-h-[44px] inline-flex items-center gap-2 text-sm font-bold text-[#d2e0d9] hover:text-[#f4d78e] transition-colors whitespace-nowrap"
+            className="min-h-[44px] inline-flex items-center gap-1.5 sm:gap-2 text-xs sm:text-sm font-bold text-[#d2e0d9] hover:text-[#f4d78e] transition-colors whitespace-nowrap shrink-0"
           >
-            <ArrowLeft className="w-4 h-4" />
+            <ArrowLeft className="w-4 h-4 shrink-0" />
             ロビーへ戻る
           </button>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             {onImportGames && (
               <>
                 <input
@@ -214,9 +229,9 @@ export function PastGamesView({ games, onBack, onImportGames }: PastGamesViewPro
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-white/20 bg-[#0d2720]/90 hover:border-[#e1bc70]/50 text-xs font-bold text-[#d2e0d9] hover:text-[#f4d78e] whitespace-nowrap transition-colors"
+                  className="min-h-[40px] inline-flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3 py-2 rounded-xl border border-white/20 bg-[#0d2720]/90 hover:border-[#e1bc70]/50 text-[11px] sm:text-xs font-bold text-[#d2e0d9] hover:text-[#f4d78e] whitespace-nowrap transition-colors"
                 >
-                  <Upload className="w-3.5 h-3.5" />
+                  <Upload className="w-3.5 h-3.5 shrink-0" />
                   JSON読み込み
                 </button>
               </>
@@ -225,9 +240,9 @@ export function PastGamesView({ games, onBack, onImportGames }: PastGamesViewPro
               <button
                 type="button"
                 onClick={handleExport}
-                className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#e1bc70]/30 bg-[#0d2720]/90 hover:border-[#e1bc70]/60 text-xs font-bold text-[#f4d78e] whitespace-nowrap transition-colors"
+                className="min-h-[40px] inline-flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3.5 py-2 rounded-xl border border-[#e1bc70]/30 bg-[#0d2720]/90 hover:border-[#e1bc70]/60 text-[11px] sm:text-xs font-bold text-[#f4d78e] whitespace-nowrap transition-colors"
               >
-                <Download className="w-3.5 h-3.5" />
+                <Download className="w-3.5 h-3.5 shrink-0" />
                 JSON書き出し
               </button>
             )}
@@ -326,10 +341,183 @@ export function PastGamesView({ games, onBack, onImportGames }: PastGamesViewPro
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-                {careerPeakTrophy.hand.map(cardId => (
-                  <PlayingCard key={cardId} card={cardById(cardId)} size="sm" />
+                {sortHand(careerPeakTrophy.hand.map(cardById)).map(card => (
+                  <PlayingCard key={card.id} card={card} size="sm" />
                 ))}
               </div>
+            </div>
+          )}
+        </section>
+
+        {/* Winning Hands Gallery: Declaration 20 or Solo 15+ */}
+        <section
+          aria-label="達成手札一覧（宣言20・ひとり立ち15以上）"
+          data-testid="career-elite-trophies-panel"
+          className="game-panel-surface mb-6 p-5 sm:p-6 rounded-2xl border border-[#e1bc70]/30 space-y-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm sm:text-base font-bold text-[#f4d78e]">
+                  達成手札一覧（宣言20・ひとり立ち15以上）
+                </h2>
+                <span
+                  data-testid="career-elite-trophies-count"
+                  className="font-mono-num text-xs font-bold text-[#83e3b4]"
+                >
+                  {eliteTrophies.length}件
+                </span>
+              </div>
+              <p className="text-[11px] text-[#8fa59a] mt-0.5">
+                ナポレオンで勝利した宣言数20、またはひとり立ち15以上の10枚手札を記録順・宣言順に閲覧できます
+              </p>
+            </div>
+
+            {allEliteTrophies.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                <div
+                  role="group"
+                  aria-label="手札条件絞り込み"
+                  className="inline-flex rounded-lg border border-white/12 bg-[#071713]/90 p-0.5 gap-0.5"
+                >
+                  {(
+                    [
+                      { id: 'all', label: 'すべて' },
+                      { id: 'bid20', label: '宣言20' },
+                      { id: 'solo15', label: 'ひとり立ち15+' },
+                    ] as const
+                  ).map(opt => {
+                    const active = eliteCategory === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          setEliteCategory(opt.id);
+                          setShowAllElites(false);
+                        }}
+                        aria-pressed={active}
+                        className={`min-h-[32px] px-2.5 py-1 rounded-md text-[11px] font-bold whitespace-nowrap transition-colors ${
+                          active
+                            ? 'bg-[#e1bc70] text-[#0c2019]'
+                            : 'text-[#a5bab0] hover:text-white'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div
+                  role="group"
+                  aria-label="手札並び替え"
+                  className="inline-flex rounded-lg border border-white/12 bg-[#071713]/90 p-0.5 gap-0.5"
+                >
+                  {(
+                    [
+                      { id: 'recent', label: '新しい順' },
+                      { id: 'axis', label: '宣言上位順' },
+                    ] as const
+                  ).map(opt => {
+                    const active = eliteSort === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setEliteSort(opt.id)}
+                        aria-pressed={active}
+                        className={`min-h-[32px] px-2.5 py-1 rounded-md text-[11px] font-bold whitespace-nowrap transition-colors ${
+                          active
+                            ? 'bg-[#174637] text-[#83e3b4] border border-[#83e3b4]/35'
+                            : 'text-[#a5bab0] hover:text-white'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {allEliteTrophies.length === 0 ? (
+            <p className="text-xs text-[#9eb2a7]">
+              宣言数20 または ひとり立ち15以上で立ち成功した記録がまだありません。達成するとここに手札が一覧で残ります。
+            </p>
+          ) : eliteTrophies.length === 0 ? (
+            <p className="text-xs text-[#9eb2a7]">
+              この絞り込み条件に一致する手札はありません（全モード合計では {allEliteTrophies.length}件 あります）。
+            </p>
+          ) : (
+            <div className="space-y-3">
+              {visibleEliteTrophies.map((entry, idx) => {
+                const sortedCards = sortHand(entry.hand.map(cardById));
+                const isBid20 = entry.declaration === 20;
+                const isSolo15Plus = entry.solo && entry.declaration >= 15;
+                return (
+                  <article
+                    key={`${entry.gameId ?? 'g'}-${entry.achievedAt}-${entry.round}-${entry.axisValue}-${idx}`}
+                    data-testid={`elite-trophy-card-${idx}`}
+                    className="p-3.5 sm:p-4 rounded-xl bg-[#071813]/90 border border-white/10 space-y-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-baseline gap-2.5">
+                        <span className="font-display text-xl sm:text-2xl font-extrabold text-[#f4d78e] tracking-tight">
+                          {entry.label}
+                        </span>
+                        <span className="font-mono-num text-xs font-bold text-[#83e3b4]">
+                          獲得 {entry.points}点
+                        </span>
+                        {isBid20 && (
+                          <span className="px-1.5 py-0.5 rounded border border-[#e1bc70]/45 bg-[#e1bc70]/12 text-[10px] font-bold text-[#f4d78e]">
+                            宣言20
+                          </span>
+                        )}
+                        {isSolo15Plus && (
+                          <span className="px-1.5 py-0.5 rounded border border-[#83e3b4]/45 bg-[#83e3b4]/12 text-[10px] font-bold text-[#83e3b4]">
+                            ひとり立ち15+
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] sm:text-xs font-mono-num text-[#cbd8d1]">
+                        <span>
+                          指名札：
+                          <strong className="text-white">
+                            {entry.solo ? 'ひとり立ち' : (entry.callCardId || '不明')}
+                          </strong>
+                        </span>
+                        <span aria-hidden="true" className="text-[#5e776a]">·</span>
+                        <span>{new Date(entry.achievedAt).toLocaleDateString('ja-JP')}</span>
+                        <span aria-hidden="true" className="text-[#5e776a]">·</span>
+                        <span>{entry.mode ? (MODE_LABELS[entry.mode] || 'COM戦') : '—'}</span>
+                        <span aria-hidden="true" className="text-[#5e776a]">·</span>
+                        <span>第{entry.round}局</span>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                      {sortedCards.map(card => (
+                        <PlayingCard key={card.id} card={card} size="sm" />
+                      ))}
+                    </div>
+                  </article>
+                );
+              })}
+
+              {eliteTrophies.length > 12 && (
+                <div className="pt-1 text-center">
+                  <button
+                    type="button"
+                    onClick={() => setShowAllElites(prev => !prev)}
+                    className="min-h-[38px] px-4 py-1.5 rounded-lg border border-[#e1bc70]/35 bg-[#0a231c] hover:border-[#e1bc70]/70 text-xs font-bold text-[#f4d78e] transition-colors"
+                  >
+                    {showAllElites ? '折りたたむ（最新12件のみ表示）' : `すべて表示（残り ${eliteTrophies.length - 12}件）`}
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </section>

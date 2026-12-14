@@ -1,4 +1,4 @@
-import { normalizePeakTrophy, type BidSuit } from '../game/constants.ts';
+import { normalizeEliteTrophies, normalizePeakTrophy, type BidSuit } from '../game/constants.ts';
 import type { PastGameRecord, PastGameRoundRecord, RoleKey } from '../types/app.ts';
 import {
   COM_RATING_SEASON,
@@ -135,6 +135,10 @@ export function normalizePastGameRecord(raw: unknown): PastGameRecord | null {
   const normalizedTrophy = normalizePeakTrophy(g.peakTrophy, mode);
   if (normalizedTrophy) {
     rec.peakTrophy = normalizedTrophy;
+  }
+  const normalizedElites = normalizeEliteTrophies(g.eliteTrophies, mode);
+  if (normalizedElites.length > 0) {
+    rec.eliteTrophies = normalizedElites;
   }
   return rec;
 }
