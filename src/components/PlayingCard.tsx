@@ -194,19 +194,19 @@ export function PlayingCard({
         </>
       )}
       <span
-        className={`relative z-10 absolute font-extrabold leading-none tracking-tight ${fallbackColorClass} ${idxClass.rank}`}
+        className={`absolute z-10 font-extrabold leading-none tracking-tight ${fallbackColorClass} ${idxClass.rank}`}
         style={textStyleColor}
       >
         {card.rank}
       </span>
       <span
-        className={`relative z-10 absolute leading-none ${fallbackColorClass} ${idxClass.suit}`}
+        className={`absolute z-10 leading-none ${fallbackColorClass} ${idxClass.suit}`}
         style={textStyleColor}
       >
         {card.suit}
       </span>
       {protectedCard && (
-        <span className="relative z-10 absolute top-1 right-1 text-[9px] font-bold text-[#9c6f18]" title="保護札">
+        <span className="absolute z-10 top-1 right-1 text-[9px] font-bold text-[#9c6f18]" title="保護札">
           ★
         </span>
       )}

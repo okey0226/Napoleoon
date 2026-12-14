@@ -146,9 +146,15 @@ import {
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_CLOUD_RUN = Boolean(process.env.K_SERVICE || process.env.K_REVISION);
+const IS_DEV_SERVER =
+  process.env.NODE_ENV === 'development' ||
+  process.env.npm_lifecycle_event === 'dev' ||
+  String(process.env.K_SERVICE || '').startsWith('ais-dev-');
 const DIST_PATH = path.resolve(process.cwd(), 'dist');
 const DIST_INDEX_PATH = path.join(DIST_PATH, 'index.html');
-const IS_PRODUCTION = process.env.NODE_ENV === 'production' || IS_CLOUD_RUN;
+const IS_PRODUCTION =
+  process.env.NODE_ENV === 'production' ||
+  (IS_CLOUD_RUN && !IS_DEV_SERVER);
 
 const FIREBASE_PROJECT_ID = (() => {
   try {
@@ -3325,15 +3331,45 @@ async function start() {
   });
 
   let viteMiddleware: ((req: express.Request, res: express.Response, next: express.NextFunction) => void) | null = null;
+  let viteReadyPromise: Promise<void> | null = null;
   if (!IS_PRODUCTION) {
+    viteReadyPromise = (async () => {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+        plugins: [
+          {
+            name: 'disable-vite-client-ws',
+            enforce: 'post',
+            transform(code, id) {
+              if (id.endsWith('/vite/dist/client/client.mjs')) {
+                return code.replace(
+                  /const transport = normalizeModuleRunnerTransport\(\(\(\) => \{[\s\S]*?\}\)\(\)\);/,
+                  'const transport = normalizeModuleRunnerTransport({ async connect() {}, async disconnect() {}, send() {} });',
+                );
+              }
+            },
+          },
+        ],
+        appType: 'spa',
+      });
+      viteMiddleware = vite.middlewares;
+    })();
     app.use((req, res, next) => {
       if (viteMiddleware) {
         viteMiddleware(req, res, next);
-      } else if (req.path === '/') {
-        res.status(200).type('html').send('<!doctype html><html><head><title>Napoleon</title></head><body>Starting...</body></html>');
-      } else {
-        next();
+        return;
       }
+      if (viteReadyPromise) {
+        viteReadyPromise
+          .then(() => {
+            if (viteMiddleware) viteMiddleware(req, res, next);
+            else next();
+          })
+          .catch(next);
+        return;
+      }
+      next();
     });
   } else {
     if (fs.existsSync(DIST_PATH)) {
@@ -3373,27 +3409,8 @@ async function start() {
     });
   });
 
-  if (!IS_PRODUCTION) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false, ws: false, watch: null },
-      plugins: [
-        {
-          name: 'disable-vite-client-ws',
-          enforce: 'post',
-          transform(code, id) {
-            if (id.endsWith('/vite/dist/client/client.mjs')) {
-              return code.replace(
-                /const transport = normalizeModuleRunnerTransport\(\(\(\) => \{[\s\S]*?\}\)\(\)\);/,
-                'const transport = normalizeModuleRunnerTransport({ async connect() {}, async disconnect() {}, send() {} });',
-              );
-            }
-          },
-        },
-      ],
-      appType: 'spa',
-    });
-    viteMiddleware = vite.middlewares;
+  if (viteReadyPromise) {
+    await viteReadyPromise;
   }
 
   // Idle-aware internal background COM self-play evolution
