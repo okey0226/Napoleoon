@@ -8,9 +8,9 @@ export const FRIEND_WIN_POINTS = 100;
 
 export const GACHA_PULL_COST = 100;
 export const STAMP_LOADOUT_MAX = 4;
-export const GACHA_TOTAL_ITEMS = 331;
+export const GACHA_TOTAL_ITEMS = 362;
 
-export type GachaRarity = 'normal' | 'rare' | 'jackpot';
+export type GachaRarity = 'normal' | 'rare' | 'jackpot' | 'ultra_rare';
 
 export type GachaCategory =
   | 'stamp'
@@ -34,12 +34,14 @@ export const GACHA_RARITY_LABELS: Record<GachaRarity, string> = {
   normal: '通常',
   rare: 'レア',
   jackpot: '大当たり',
+  ultra_rare: 'ウルトラレア',
 };
 
 export const GACHA_RARITY_BASE_WEIGHTS: Record<GachaRarity, number> = {
   normal: 70,
-  rare: 25,
+  rare: 24,
   jackpot: 5,
+  ultra_rare: 1,
 };
 
 export const GACHA_CATEGORY_LABELS: Record<GachaCategory, string> = {
@@ -93,23 +95,24 @@ export function getShopStampEntry(stampId: string): ShopStampEntry | null {
 }
 
 // ---------------------------------------------------------------------------
-// 331-item deterministic Gacha Catalog (ALL non-starter items are gacha-only)
+// 362-item deterministic Gacha Catalog (ALL non-starter items are gacha-only)
 // Exact distribution:
-//   stamp         :  21 (13 normal /  6 rare /  2 jackpot)
-//   stamp_variant : 125 (75 normal / 38 rare / 12 jackpot)
-//   card_surface  :  40 (24 normal / 12 rare /  4 jackpot)
-//   card_back     :  40 (24 normal / 12 rare /  4 jackpot)
-//   victory_motion:  30 (18 normal /  9 rare /  3 jackpot)
-//   bid_cutin     :  30 (18 normal /  9 rare /  3 jackpot)
-//   deputy_reveal :  25 (15 normal /  7 rare /  3 jackpot)
-//   role_card     :  20 (12 normal /  6 rare /  2 jackpot)
-//   TOTAL         : 331 (199 normal / 99 rare / 33 jackpot)
+//   stamp         :  32 (13 normal /  6 rare /  2 jackpot / 11 ultra_rare)
+//   stamp_variant : 125 (75 normal / 38 rare / 12 jackpot /  0 ultra_rare)
+//   card_surface  :  40 (24 normal / 12 rare /  4 jackpot /  0 ultra_rare)
+//   card_back     :  40 (24 normal / 12 rare /  4 jackpot /  0 ultra_rare)
+//   victory_motion:  35 (18 normal /  9 rare /  3 jackpot /  5 ultra_rare)
+//   bid_cutin     :  35 (18 normal /  9 rare /  3 jackpot /  5 ultra_rare)
+//   deputy_reveal :  30 (15 normal /  7 rare /  3 jackpot /  5 ultra_rare)
+//   role_card     :  25 (12 normal /  6 rare /  2 jackpot /  5 ultra_rare)
+//   TOTAL         : 362 (199 normal / 99 rare / 33 jackpot / 31 ultra_rare)
 // ---------------------------------------------------------------------------
 
 function buildBaseStamps(): GachaCatalogItem[] {
   const nonStarter = BANKARA_STAMPS.filter(s => !FREE_STAMP_SET.has(s.id));
-  // 21 stamps -> 13 normal (0..12), 6 rare (13..18), 2 jackpot (19..20)
-  return nonStarter.map((stamp, idx) => {
+  const legacyNonStarter = nonStarter.filter(s => !s.id.startsWith('bankara_'));
+  const bankaraNew = nonStarter.filter(s => s.id.startsWith('bankara_'));
+  const legacyItems: GachaCatalogItem[] = legacyNonStarter.map((stamp, idx) => {
     const rarity: GachaRarity = idx < 13 ? 'normal' : idx < 19 ? 'rare' : 'jackpot';
     return {
       id: stamp.id,
@@ -122,6 +125,19 @@ function buildBaseStamps(): GachaCatalogItem[] {
       baseStampId: stamp.id,
     };
   });
+  const bankaraItems: GachaCatalogItem[] = bankaraNew.map(stamp => ({
+    id: stamp.id,
+    category: 'stamp',
+    rarity: 'ultra_rare',
+    name: `スタンプ「${stamp.text}」`,
+    description: stamp.isTextlessDance
+      ? '応援団の無言演舞スタンプ（ガチャ限定・ウルトラレア）'
+      : 'バンカラ応援団スタンプ（ガチャ限定・ウルトラレア）',
+    accentHex: stamp.accentHex,
+    secondaryHex: '#f6efe4',
+    baseStampId: stamp.id,
+  }));
+  return [...legacyItems, ...bankaraItems];
 }
 
 const STAMP_VARIANT_PROFILES: readonly {
@@ -176,11 +192,11 @@ const STAMP_VARIANT_PROFILES: readonly {
 
 function buildStampVariants(): GachaCatalogItem[] {
   const items: GachaCatalogItem[] = [];
-  // 25 stamps × 5 variants = 125
-  // normal = 75 (v1, v2, v3 for all 25 stamps)
-  // rare   = 38 (v4 for all 25 stamps [25] + v5 for first 13 stamps [13])
-  // jackpot = 12 (v5 for last 12 stamps)
-  BANKARA_STAMPS.forEach((stamp, stampIdx) => {
+  // 25 legacy stamps × 5 variants = 125 (11 bankara stamps have no __v1..5 variants)
+  // normal = 75 (v1, v2, v3 for all 25)
+  // rare   = 38 (v4 for all 25 [25] + v5 for first 13 [13])
+  // jackpot = 12 (v5 for last 12)
+  BANKARA_STAMPS.filter(s => !s.id.startsWith('bankara_')).forEach((stamp, stampIdx) => {
     STAMP_VARIANT_PROFILES.forEach(profile => {
       let rarity: GachaRarity;
       if (profile.v <= 3) {
@@ -355,8 +371,35 @@ const ROLE_CARD_VARIANTS = [
   { label: '点光', descSuffix: '控えめな光点', motionKind: 'nova' },
 ] as const;
 
+const BANKARA_ULTRA_EFFECTS: readonly GachaCatalogItem[] = [
+  // victory_motion +5 (vm_31..vm_35)
+  { id: 'vm_31', category: 'victory_motion', rarity: 'ultra_rare', name: '応援団の大団旗', description: '大団旗の応援団モチーフで20宣言勝利を祝う演出', accentHex: '#e2bc63', secondaryHex: '#240b10', patternKind: 'bankara_flag', artKey: 'effect_vm_bankara_1', motionKind: 'bankara' },
+  { id: 'vm_32', category: 'victory_motion', rarity: 'ultra_rare', name: '応援団の大太鼓', description: '和太鼓の応援団モチーフで20宣言勝利を祝う演出', accentHex: '#e2bc63', secondaryHex: '#2a160c', patternKind: 'bankara_taiko', artKey: 'effect_vm_bankara_2', motionKind: 'bankara' },
+  { id: 'vm_33', category: 'victory_motion', rarity: 'ultra_rare', name: '応援団の金扇子', description: '金扇子の応援団モチーフで20宣言勝利を祝う演出', accentHex: '#e2bc63', secondaryHex: '#2a1218', patternKind: 'bankara_fans', artKey: 'effect_vm_bankara_3', motionKind: 'bankara' },
+  { id: 'vm_34', category: 'victory_motion', rarity: 'ultra_rare', name: '応援団の三三七拍子', description: '手拍子の応援団モチーフで20宣言勝利を祝う演出', accentHex: '#e2bc63', secondaryHex: '#0d2a20', patternKind: 'bankara_clap', artKey: 'effect_vm_bankara_4', motionKind: 'bankara' },
+  { id: 'vm_35', category: 'victory_motion', rarity: 'ultra_rare', name: '応援団の帽子掲げ', description: '学生帽の応援団モチーフで20宣言勝利を祝う演出', accentHex: '#e2bc63', secondaryHex: '#131926', patternKind: 'bankara_cap', artKey: 'effect_vm_bankara_5', motionKind: 'bankara' },
+  // bid_cutin +5 (bc_31..bc_35)
+  { id: 'bc_31', category: 'bid_cutin', rarity: 'ultra_rare', name: '応援団の手旗合図', description: '手旗を振る応援団モチーフの17+宣言カットイン', accentHex: '#e2bc63', secondaryHex: '#112238', patternKind: 'bankara_signal', artKey: 'effect_bc_bankara_1', motionKind: 'bankara' },
+  { id: 'bc_32', category: 'bid_cutin', rarity: 'ultra_rare', name: '応援団のメガホン', description: 'メガホンを構える応援団モチーフの17+宣言カットイン', accentHex: '#e2bc63', secondaryHex: '#2b0f14', patternKind: 'bankara_megaphone', artKey: 'effect_bc_bankara_2', motionKind: 'bankara' },
+  { id: 'bc_33', category: 'bid_cutin', rarity: 'ultra_rare', name: '応援団の締め太鼓', description: '締め太鼓の応援団モチーフの17+宣言カットイン', accentHex: '#e2bc63', secondaryHex: '#231610', patternKind: 'bankara_shime', artKey: 'effect_bc_bankara_3', motionKind: 'bankara' },
+  { id: 'bc_34', category: 'bid_cutin', rarity: 'ultra_rare', name: '応援団の白い鉢巻', description: '白鉢巻の応援団モチーフの17+宣言カットイン', accentHex: '#e2bc63', secondaryHex: '#0f2622', patternKind: 'bankara_hachimaki', artKey: 'effect_bc_bankara_4', motionKind: 'bankara' },
+  { id: 'bc_35', category: 'bid_cutin', rarity: 'ultra_rare', name: '応援団の大団扇', description: '大団扇の応援団モチーフの17+宣言カットイン', accentHex: '#e2bc63', secondaryHex: '#211216', patternKind: 'bankara_uchiwa', artKey: 'effect_bc_bankara_5', motionKind: 'bankara' },
+  // deputy_reveal +5 (dr_26..dr_30)
+  { id: 'dr_26', category: 'deputy_reveal', rarity: 'ultra_rare', name: '応援団の肩組み', description: '並び立つ団員モチーフの副官判明演出', accentHex: '#e2bc63', secondaryHex: '#10252e', patternKind: 'bankara_duo', artKey: 'effect_dr_bankara_1', motionKind: 'bankara' },
+  { id: 'dr_27', category: 'deputy_reveal', rarity: 'ultra_rare', name: '応援団の交差旗', description: '二本の交差旗モチーフの副官判明演出', accentHex: '#e2bc63', secondaryHex: '#1c1528', patternKind: 'bankara_crossflag', artKey: 'effect_dr_bankara_2', motionKind: 'bankara' },
+  { id: 'dr_28', category: 'deputy_reveal', rarity: 'ultra_rare', name: '応援団の敬礼', description: '帽子に手を添える敬礼モチーフの副官判明演出', accentHex: '#e2bc63', secondaryHex: '#0d261f', patternKind: 'bankara_salute', artKey: 'effect_dr_bankara_3', motionKind: 'bankara' },
+  { id: 'dr_29', category: 'deputy_reveal', rarity: 'ultra_rare', name: '応援団の柏手', description: '白手袋の柏手モチーフの副官判明演出', accentHex: '#e2bc63', secondaryHex: '#152b23', patternKind: 'bankara_clasp', artKey: 'effect_dr_bankara_4', motionKind: 'bankara' },
+  { id: 'dr_30', category: 'deputy_reveal', rarity: 'ultra_rare', name: '応援団の提灯あかり', description: '赤い提灯モチーフの副官判明演出', accentHex: '#e2bc63', secondaryHex: '#29150d', patternKind: 'bankara_lantern', artKey: 'effect_dr_bankara_5', motionKind: 'bankara' },
+  // role_card +5 (rc_21..rc_25)
+  { id: 'rc_21', category: 'role_card', rarity: 'ultra_rare', name: '応援団の旗印', description: '団旗と小マークのマイティ・役J演出', accentHex: '#e2bc63', secondaryHex: '#240b10', patternKind: 'bankara_rc_flag', artKey: 'effect_rc_bankara_1', motionKind: 'bankara' },
+  { id: 'rc_22', category: 'role_card', rarity: 'ultra_rare', name: '応援団の鼓手', description: '和太鼓と小マークのマイティ・役J演出', accentHex: '#e2bc63', secondaryHex: '#2a160c', patternKind: 'bankara_rc_drum', artKey: 'effect_rc_bankara_2', motionKind: 'bankara' },
+  { id: 'rc_23', category: 'role_card', rarity: 'ultra_rare', name: '応援団の扇手', description: '応援扇と小マークのマイティ・役J演出', accentHex: '#e2bc63', secondaryHex: '#2a1218', patternKind: 'bankara_rc_fan', artKey: 'effect_rc_bankara_3', motionKind: 'bankara' },
+  { id: 'rc_24', category: 'role_card', rarity: 'ultra_rare', name: '応援団の喇叭', description: '応援ラッパと小マークのマイティ・役J演出', accentHex: '#e2bc63', secondaryHex: '#1b1d28', patternKind: 'bankara_rc_horn', artKey: 'effect_rc_bankara_4', motionKind: 'bankara' },
+  { id: 'rc_25', category: 'role_card', rarity: 'ultra_rare', name: '応援団の纏', description: '纏飾りと小マークのマイティ・役J演出', accentHex: '#e2bc63', secondaryHex: '#102520', patternKind: 'bankara_rc_matoi', artKey: 'effect_rc_bankara_5', motionKind: 'bankara' },
+];
+
 export const GACHA_CATALOG: readonly GachaCatalogItem[] = [
-  ...buildBaseStamps(), // 21
+  ...buildBaseStamps(), // 32 (21 legacy + 11 bankara ultra_rare)
   ...buildStampVariants(), // 125
   ...buildSequentialItems('cs', 'card_surface', { normal: 24, rare: 12, jackpot: 4 }, SURFACE_PALETTES, SURFACE_VARIANTS), // 40
   ...buildSequentialItems('cb', 'card_back', { normal: 24, rare: 12, jackpot: 4 }, BACK_PRESETS, BACK_VARIANTS), // 40
@@ -372,6 +415,7 @@ export const GACHA_CATALOG: readonly GachaCatalogItem[] = [
         }
       : item,
   ), // 20
+  ...BANKARA_ULTRA_EFFECTS, // 20 (5 per effect category)
 ];
 
 const CATALOG_BY_ID = new Map<string, GachaCatalogItem>(GACHA_CATALOG.map(item => [item.id, item]));

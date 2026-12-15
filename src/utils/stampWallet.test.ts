@@ -178,7 +178,17 @@ test('initial wallet owns only 4 starter stamps, 0 gacha items (including rc_01)
   assert.equal(init.equippedDeputyRevealId, null);
   assert.equal(init.equippedRoleCardEffectId, null);
 
-  // Equipping unowned basic role_card motif rc_01 is rejected until unlocked via gacha
-  const unownedEquip = equipCosmetic(init, 'role_card', 'rc_01');
-  assert.equal(unownedEquip.ok, false);
+  // Equipping unowned basic role_card motif rc_01 or bankara items is rejected until unlocked via gacha
+  assert.equal(equipCosmetic(init, 'role_card', 'rc_01').ok, false);
+  assert.equal(equipCosmetic(init, 'role_card', 'rc_21').ok, false);
+  assert.equal(equipCosmetic(init, 'victory_motion', 'vm_31').ok, false);
+  assert.equal(equipCosmetic(init, 'bid_cutin', 'bc_31').ok, false);
+  assert.equal(equipCosmetic(init, 'deputy_reveal', 'dr_26').ok, false);
+  assert.equal(isStampIdOwnedByWallet(init, 'bankara_osu'), false);
+  assert.equal(isStampIdOwnedByWallet(init, 'bankara_mai_1'), false);
+
+  const withBankara = { ...init, ownedItemIds: ['bankara_osu', 'vm_31', 'bc_32', 'dr_27', 'rc_21'] };
+  assert.equal(isStampIdOwnedByWallet(withBankara, 'bankara_osu'), true);
+  assert.equal(equipCosmetic(withBankara, 'victory_motion', 'vm_31').ok, true);
+  assert.equal(equipCosmetic(withBankara, 'role_card', 'rc_21').ok, true);
 });

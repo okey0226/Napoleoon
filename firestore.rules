@@ -207,11 +207,11 @@ service cloud.firestore {
       && data.uid == request.auth.uid
       && data.points is int && data.points >= 0 && data.points <= 1000000
       && data.totalEarnedPoints is int && data.totalEarnedPoints >= 0 && data.totalEarnedPoints <= 1000000
-      && data.totalGachaPulls is int && data.totalGachaPulls >= 0 && data.totalGachaPulls <= 331
-      && data.ownedStampIds is list && data.ownedStampIds.size() >= 4 && data.ownedStampIds.size() <= 25
+      && data.totalGachaPulls is int && data.totalGachaPulls >= 0 && data.totalGachaPulls <= 362
+      && data.ownedStampIds is list && data.ownedStampIds.size() >= 4 && data.ownedStampIds.size() <= 36
       && data.ownedStampIds.hasAll(['hello', 'thanks', 'yoroshiku', 'otsukare'])
       && data.stampLoadoutIds is list && data.stampLoadoutIds.size() <= 4
-      && data.ownedItemIds is list && data.ownedItemIds.size() <= 331
+      && data.ownedItemIds is list && data.ownedItemIds.size() <= 362
       && data.claimedMatchIds is list && data.claimedMatchIds.size() <= 500
       && (data.equippedCardSurfaceId == null || isValidId(data.equippedCardSurfaceId))
       && (data.equippedCardBackId == null || isValidId(data.equippedCardBackId))

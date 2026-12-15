@@ -18,8 +18,8 @@ test('formatQueueDuration formats elapsed seconds cleanly as MM:SS', () => {
   assert.equal(formatQueueDuration(-12), '00:00');
 });
 
-test('isValidQuickStamp and findBankaraStamp validate all 25 configured stamps and gacha variants cleanly', () => {
-  assert.equal(BANKARA_STAMPS.length, 25);
+test('isValidQuickStamp and findBankaraStamp validate all 36 configured stamps and gacha variants cleanly', () => {
+  assert.equal(BANKARA_STAMPS.length, 36);
   assert.equal(QUICK_STAMPS.length, BANKARA_STAMPS.length);
   const expectedStarterIds = ['hello', 'thanks', 'yoroshiku', 'otsukare'];
   assert.deepEqual(
@@ -32,6 +32,22 @@ test('isValidQuickStamp and findBankaraStamp validate all 25 configured stamps a
   assert.equal(findBankaraStamp('ラス前フォーメーション')?.id, 'rasumaefo');
   assert.equal(findBankaraStamp('攻め攻めファイア🔥')?.id, 'semezeme');
   assert.equal(findBankaraStamp('つけろや')?.id, 'tsukeroya');
+  assert.equal(findBankaraStamp('押忍！')?.id, 'bankara_osu');
+  assert.equal(findBankaraStamp('ごっつあんです！')?.id, 'bankara_gocchuan');
+  assert.equal(findBankaraStamp('バンカラ！')?.id, 'bankara_bankara');
+  assert.equal(findBankaraStamp('承認')?.id, 'bankara_shonin');
+  assert.equal(findBankaraStamp('不承認')?.id, 'bankara_fushonin');
+  assert.equal(findBankaraStamp('必勝！')?.id, 'bankara_hissho');
+  assert.equal(findBankaraStamp('bankara_shonin')?.text.includes('！'), false);
+  assert.equal(findBankaraStamp('bankara_fushonin')?.text.includes('！'), false);
+  for (let i = 1; i <= 5; i++) {
+    const dance = findBankaraStamp(`bankara_mai_${i}`);
+    assert.ok(dance);
+    assert.equal(dance.isTextlessDance, true);
+    assert.equal(dance.seal, '舞');
+    assert.equal(findBankaraStamp(`bankara_mai_${i}__v1`), null);
+  }
+  assert.equal(findBankaraStamp('bankara_osu__v1'), null);
   assert.equal(findBankaraStamp('nishuu__v3')?.id, 'nishuu__v3');
   assert.equal(findBankaraStamp('nishuu__v3')?.text, '2周ゥッッー！！');
   assert.equal(findBankaraStamp('nishuu__v6'), null);

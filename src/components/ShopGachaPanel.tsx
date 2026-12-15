@@ -37,6 +37,7 @@ import {
   type StampWallet,
 } from '../utils/stampWallet.ts';
 import { StampArtwork } from './stampImages.tsx';
+import { getEffectImageUrl } from './effectImages.ts';
 import { PlayingCard } from './PlayingCard.tsx';
 import {
   EffectCutIn,
@@ -70,6 +71,7 @@ const RARITY_BADGE_STYLES: Record<GachaRarity, string> = {
   normal: 'border-white/25 bg-white/10 text-[#d7e5de]',
   rare: 'border-[#7ec8ff]/55 bg-[#12334d] text-[#9ed8ff]',
   jackpot: 'border-[#ffd466]/75 bg-[#3d290c] text-[#ffe58f]',
+  ultra_rare: 'border-[#e69f5c]/80 bg-[#331a12] text-[#ffd4a6]',
 };
 
 const COSMETIC_SLOTS: Array<{ slot: CosmeticSlot; label: string; shortLabel: string }> = [
@@ -404,7 +406,7 @@ export function ShopGachaPanel({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 className="text-sm font-bold text-white">
-                  スタンプ一覧（全25種 + ガチャ差分）
+                  スタンプ一覧（全{BANKARA_STAMPS.length}種 + ガチャ差分）
                 </h3>
                 <p className="text-[11px] text-[#9eb2a7] mt-0.5">
                   初期挨拶4種以外のスタンプ・差分はすべてポイントガチャ（100pt）限定排出です（個別購入不可）。
@@ -799,6 +801,14 @@ export function ShopGachaPanel({
                             {wardrobeSlot === 'card_back' && (
                               <PlayingCard card={{ suit: '♠', rank: 'A' }} faceDown size="sm" backSkinOverride={item.id} />
                             )}
+                            {isEffectSlot && getEffectImageUrl(item.artKey) && (
+                              <img
+                                src={getEffectImageUrl(item.artKey)!}
+                                alt=""
+                                aria-hidden="true"
+                                className="w-10 h-10 rounded-lg shrink-0 object-contain border border-[#e1bc70]/35 bg-[#061511]"
+                              />
+                            )}
                             <div className="min-w-0">
                               <span className={`inline-block px-1.5 py-0.5 rounded border text-[9px] font-bold mb-1 ${RARITY_BADGE_STYLES[item.rarity]}`}>
                                 {GACHA_RARITY_LABELS[item.rarity]}
@@ -847,12 +857,22 @@ export function ShopGachaPanel({
                           data-testid={`unowned-item-${item.id}`}
                           className="p-3 rounded-xl border border-white/8 bg-[#05110d] flex items-center justify-between gap-2 opacity-80"
                         >
-                          <div className="min-w-0">
-                            <span className={`inline-block px-1.5 py-0.5 rounded border text-[9px] font-bold mb-1 ${RARITY_BADGE_STYLES[item.rarity]}`}>
-                              {GACHA_RARITY_LABELS[item.rarity]}
-                            </span>
-                            <div className="text-xs font-bold text-[#dce7e1] truncate">{item.name}</div>
-                            <div className="text-[10px] text-[#7f968b] line-clamp-1">{item.description}</div>
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            {isEffectSlot && getEffectImageUrl(item.artKey) && (
+                              <img
+                                src={getEffectImageUrl(item.artKey)!}
+                                alt=""
+                                aria-hidden="true"
+                                className="w-9 h-9 rounded-lg shrink-0 object-contain border border-white/12 bg-[#081a14]"
+                              />
+                            )}
+                            <div className="min-w-0">
+                              <span className={`inline-block px-1.5 py-0.5 rounded border text-[9px] font-bold mb-1 ${RARITY_BADGE_STYLES[item.rarity]}`}>
+                                {GACHA_RARITY_LABELS[item.rarity]}
+                              </span>
+                              <div className="text-xs font-bold text-[#dce7e1] truncate">{item.name}</div>
+                              <div className="text-[10px] text-[#7f968b] line-clamp-1">{item.description}</div>
+                            </div>
                           </div>
                           <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-white/10 bg-white/5 text-[10px] font-bold text-[#8ea59a] shrink-0">
                             <Lock className="w-3 h-3" />
@@ -934,6 +954,12 @@ export function ShopGachaPanel({
                 <PlayingCard card={{ suit: '♠', rank: 'A' }} size="lg" surfaceSkinOverride={gachaResult.id} />
               ) : gachaResult.category === 'card_back' ? (
                 <PlayingCard card={{ suit: '♠', rank: 'A' }} faceDown size="lg" backSkinOverride={gachaResult.id} />
+              ) : getEffectImageUrl(gachaResult.artKey) ? (
+                <img
+                  src={getEffectImageUrl(gachaResult.artKey)!}
+                  alt={gachaResult.name}
+                  className="w-24 h-24 rounded-2xl object-contain border border-[#e1bc70]/50 bg-[#071813] p-1 shadow-lg"
+                />
               ) : (
                 <div
                   className="w-24 h-24 rounded-2xl border-2 flex items-center justify-center font-display text-2xl font-black text-white shadow-lg"

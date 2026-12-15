@@ -175,4 +175,13 @@ test('diffRoleCardEffect replaces with last role card in batch and preserves act
 
   const roundResult = makeSnapshot({ phase: 'round-result', trick: [] });
   assert.equal(diffRoleCardEffect(batch, roundResult).shouldClear, true);
+
+  // Bankara ultra_rare role_card IDs (rc_21..rc_25) work when equipped on live human play
+  const bankaraPrev = makeSnapshot({ trick: [], myEquippedRoleCardId: 'rc_21' });
+  const bankaraNext = makeSnapshot({
+    myEquippedRoleCardId: 'rc_21',
+    trick: [{ seat: 0, card: { id: '♠A', suit: '♠', rank: 'A' } }],
+  });
+  const bankaraRes = diffRoleCardEffect(bankaraPrev, bankaraNext);
+  assert.equal(bankaraRes.trigger?.equippedItemId, 'rc_21');
 });

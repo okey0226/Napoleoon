@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
 import { findGachaItemById, isCosmeticSlotItem } from '../utils/stampShop.ts';
+import { getEffectImageUrl } from './effectImages.ts';
 
 export const VICTORY_MOTION_DURATION_MS = 1800;
 
@@ -31,6 +32,7 @@ export function VictoryMotion({
       ? findGachaItemById(payload.equippedVictoryMotionId)
       : null;
   if (!item) return null;
+  const effectImgUrl = getEffectImageUrl(item.artKey);
   const accent = item.accentHex || '#ffd978';
   const secondary = item.secondaryHex || '#14382c';
   const reducedMotion =
@@ -56,12 +58,21 @@ export function VictoryMotion({
         }}
       >
         <div className="flex items-center gap-3">
-          <span
-            className="w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 text-sm font-bold"
-            style={{ borderColor: `${accent}88`, color: accent, backgroundColor: 'rgba(8,22,17,0.85)' }}
-          >
-            ◆
-          </span>
+          {effectImgUrl ? (
+            <img
+              src={effectImgUrl}
+              alt=""
+              aria-hidden="true"
+              className="w-10 h-10 rounded-lg shrink-0 object-contain"
+            />
+          ) : (
+            <span
+              className="w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 text-sm font-bold"
+              style={{ borderColor: `${accent}88`, color: accent, backgroundColor: 'rgba(8,22,17,0.85)' }}
+            >
+              ◆
+            </span>
+          )}
           <div className="min-w-0 flex-1">
             <div className="text-sm font-bold text-white truncate">
               {payload.suitLabel}

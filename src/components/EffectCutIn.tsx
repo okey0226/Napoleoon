@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
 import { findGachaItemById, isCosmeticSlotItem } from '../utils/stampShop.ts';
+import { getEffectImageUrl } from './effectImages.ts';
 
 export const EFFECT_CUTIN_DURATION_MS = 1150;
 
@@ -42,6 +43,7 @@ export function EffectCutIn({
       ? findGachaItemById(payload.equippedItemId)
       : null;
   if (!item) return null;
+  const effectImgUrl = getEffectImageUrl(item.artKey);
   const accent = item.accentHex || (payload.kind === 'deputy_reveal' ? '#83e3b4' : '#70b8ff');
   const secondary = item.secondaryHex || '#0f2035';
   const reducedMotion =
@@ -75,12 +77,21 @@ export function EffectCutIn({
         }}
       >
         <div className="flex items-center gap-2.5 px-3.5 py-2">
-          <span
-            className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0 font-display font-bold text-sm border"
-            style={{ borderColor: `${accent}88`, color: accent, backgroundColor: 'rgba(10,24,18,0.82)' }}
-          >
-            {badgeMark}
-          </span>
+          {effectImgUrl ? (
+            <img
+              src={effectImgUrl}
+              alt=""
+              aria-hidden="true"
+              className="w-9 h-9 rounded-lg shrink-0 object-contain"
+            />
+          ) : (
+            <span
+              className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0 font-display font-bold text-sm border"
+              style={{ borderColor: `${accent}88`, color: accent, backgroundColor: 'rgba(10,24,18,0.82)' }}
+            >
+              {badgeMark}
+            </span>
+          )}
           <div className="min-w-0 flex-1">
             <div className="text-sm font-bold text-white truncate">{title}</div>
             <div className="text-[11px] text-[#c7d7cf] truncate">{subtitle}</div>

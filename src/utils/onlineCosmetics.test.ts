@@ -66,8 +66,21 @@ test('resolveDeputyRevealIdForView never leaks deputyRevealId before revealedCal
   assert.equal(resolveDeputyRevealIdForView({ revealedCall: true, solo: false, deputy: 1 }, seats), 'dr_02');
 });
 
-test('effect durations stay compact within v18 thresholds', () => {
+test('effect durations stay compact within v18 thresholds and support bankara ultra_rare effect IDs', () => {
   assert.ok(ROLE_CARD_EFFECT_DURATION_MS <= 800);
   assert.ok(EFFECT_CUTIN_DURATION_MS <= 1200);
   assert.ok(VICTORY_MOTION_DURATION_MS <= 2000);
+
+  const bankaraSanitized = sanitizeEquippedCosmetics({
+    victoryMotionId: 'vm_31',
+    bidCutinId: 'bc_32',
+    deputyRevealId: 'dr_27',
+    roleCardEffectId: 'rc_21',
+  });
+  assert.deepEqual(bankaraSanitized, {
+    victoryMotionId: 'vm_31',
+    bidCutinId: 'bc_32',
+    deputyRevealId: 'dr_27',
+    roleCardEffectId: 'rc_21',
+  });
 });

@@ -24,7 +24,7 @@ export interface GachaProbabilitySummary {
   perItemPctById: Record<string, number>;
 }
 
-const RARITIES: readonly GachaRarity[] = ['normal', 'rare', 'jackpot'];
+const RARITIES: readonly GachaRarity[] = ['normal', 'rare', 'jackpot', 'ultra_rare'];
 const CATEGORIES: readonly GachaCategory[] = [
   'stamp',
   'stamp_variant',
@@ -42,6 +42,7 @@ export function computeRemainingGachaPool(ownedItemIds: readonly string[]): Rema
     normal: [],
     rare: [],
     jackpot: [],
+    ultra_rare: [],
   };
   const remainingItems: GachaCatalogItem[] = [];
 
@@ -64,12 +65,12 @@ export function computeRemainingGachaPool(ownedItemIds: readonly string[]): Rema
 
 /**
  * Computes live probabilities over remaining unowned items so total = 100% whenever > 0 items remain.
- * Uses remaining-tier normalization over base weights (通常 70 / レア 25 / 大当たり 5).
+ * Uses remaining-tier normalization over base weights (通常 70 / レア 24 / 大当たり 5 / ウルトラレア 1).
  */
 export function computeGachaProbabilities(ownedItemIds: readonly string[]): GachaProbabilitySummary {
   const pool = computeRemainingGachaPool(ownedItemIds);
 
-  const totalByRarity: Record<GachaRarity, number> = { normal: 0, rare: 0, jackpot: 0 };
+  const totalByRarity: Record<GachaRarity, number> = { normal: 0, rare: 0, jackpot: 0, ultra_rare: 0 };
   const totalByCategory: Record<GachaCategory, number> = {
     stamp: 0,
     stamp_variant: 0,
@@ -107,6 +108,7 @@ export function computeGachaProbabilities(ownedItemIds: readonly string[]): Gach
     normal: { remaining: pool.byRarity.normal.length, total: totalByRarity.normal, probabilityPct: 0 },
     rare: { remaining: pool.byRarity.rare.length, total: totalByRarity.rare, probabilityPct: 0 },
     jackpot: { remaining: pool.byRarity.jackpot.length, total: totalByRarity.jackpot, probabilityPct: 0 },
+    ultra_rare: { remaining: pool.byRarity.ultra_rare.length, total: totalByRarity.ultra_rare, probabilityPct: 0 },
   };
 
   const perItemPctById: Record<string, number> = {};

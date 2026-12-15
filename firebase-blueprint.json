@@ -269,7 +269,7 @@
         },
         "ownedItemIds": {
           "type": "array",
-          "description": "List of unique gacha item IDs unlocked (max 331, including 21 gacha-only base stamps)."
+          "description": "List of unique gacha item IDs unlocked (max 362, including 32 gacha-only base stamps)."
         },
         "equippedCardSurfaceId": {
           "type": ["string", "null"],
@@ -305,7 +305,7 @@
         },
         "totalGachaPulls": {
           "type": "integer",
-          "description": "Total number of gacha pulls performed (max 331)."
+          "description": "Total number of gacha pulls performed (max 362)."
         },
         "createdAt": {
           "type": "string",

@@ -180,7 +180,7 @@ export function StampArtwork({ stampId, size = 'md', className = '', alt }: Stam
         <span className={size === 'hero' ? 'text-3xl leading-none' : size === 'lg' || size === 'xl' ? 'text-lg leading-none' : 'text-xs leading-none'}>
           {stamp?.seal || '印'}
         </span>
-        {stamp?.text && size !== 'xs' && (
+        {stamp?.text && !stamp.isTextlessDance && size !== 'xs' && (
           <span className="mt-0.5 text-[9px] leading-tight truncate max-w-full">
             {stamp.text}
           </span>

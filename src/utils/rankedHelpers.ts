@@ -25,6 +25,7 @@ export interface BankaraStamp {
   accentHex: string;
   isStarterFree?: boolean;
   isTaunt?: boolean;
+  isTextlessDance?: boolean;
   category?: 'greeting' | 'banter' | 'strategy';
 }
 
@@ -287,6 +288,122 @@ export const BANKARA_STAMPS: readonly BankaraStamp[] = [
     isTaunt: false,
     category: 'strategy',
   },
+  // バンカラ応援団スタンプ11種（ガチャ限定・ウルトラレア・差分v1..v5対象外）
+  {
+    id: 'bankara_osu',
+    text: '押忍！',
+    seal: '押',
+    effect: 'shockwave',
+    accentHex: '#2e8b57',
+    isStarterFree: false,
+    isTaunt: false,
+    category: 'greeting',
+  },
+  {
+    id: 'bankara_gocchuan',
+    text: 'ごっつあんです！',
+    seal: '謝',
+    effect: 'goldburst',
+    accentHex: '#4b83d1',
+    isStarterFree: false,
+    isTaunt: false,
+    category: 'greeting',
+  },
+  {
+    id: 'bankara_bankara',
+    text: 'バンカラ！',
+    seal: '粋',
+    effect: 'banner',
+    accentHex: '#c84b59',
+    isStarterFree: false,
+    isTaunt: false,
+    category: 'banter',
+  },
+  {
+    id: 'bankara_shonin',
+    text: '承認',
+    seal: '承',
+    effect: 'glow',
+    accentHex: '#43b87e',
+    isStarterFree: false,
+    isTaunt: false,
+    category: 'strategy',
+  },
+  {
+    id: 'bankara_fushonin',
+    text: '不承認',
+    seal: '否',
+    effect: 'tremor',
+    accentHex: '#d96957',
+    isStarterFree: false,
+    isTaunt: false,
+    category: 'banter',
+  },
+  {
+    id: 'bankara_mai_1',
+    text: '応援の舞1',
+    seal: '舞',
+    effect: 'banner',
+    accentHex: '#d45a68',
+    isStarterFree: false,
+    isTaunt: false,
+    isTextlessDance: true,
+    category: 'banter',
+  },
+  {
+    id: 'bankara_mai_2',
+    text: '応援の舞2',
+    seal: '舞',
+    effect: 'shockwave',
+    accentHex: '#e2a357',
+    isStarterFree: false,
+    isTaunt: false,
+    isTextlessDance: true,
+    category: 'banter',
+  },
+  {
+    id: 'bankara_mai_3',
+    text: '応援の舞3',
+    seal: '舞',
+    effect: 'sakura',
+    accentHex: '#e57b88',
+    isStarterFree: false,
+    isTaunt: false,
+    isTextlessDance: true,
+    category: 'banter',
+  },
+  {
+    id: 'bankara_mai_4',
+    text: '応援の舞4',
+    seal: '舞',
+    effect: 'lightning',
+    accentHex: '#f0b857',
+    isStarterFree: false,
+    isTaunt: false,
+    isTextlessDance: true,
+    category: 'banter',
+  },
+  {
+    id: 'bankara_mai_5',
+    text: '応援の舞5',
+    seal: '舞',
+    effect: 'goldburst',
+    accentHex: '#d4af5e',
+    isStarterFree: false,
+    isTaunt: false,
+    isTextlessDance: true,
+    category: 'banter',
+  },
+  {
+    id: 'bankara_hissho',
+    text: '必勝！',
+    seal: '勝',
+    effect: 'goldburst',
+    accentHex: '#e05347',
+    isStarterFree: false,
+    isTaunt: false,
+    category: 'strategy',
+  },
 ];
 
 export const QUICK_STAMPS: readonly string[] = BANKARA_STAMPS.map(s => s.text);
@@ -301,7 +418,7 @@ export function parseStampVariantId(rawId: unknown): { baseId: string; variantIn
   if (!match) return null;
   const baseId = match[1];
   const variantIndex = Number(match[2]);
-  if (!BANKARA_STAMPS.some(s => s.id === baseId)) return null;
+  if (!BANKARA_STAMPS.some(s => s.id === baseId && !s.id.startsWith('bankara_'))) return null;
   return { baseId, variantIndex };
 }
 

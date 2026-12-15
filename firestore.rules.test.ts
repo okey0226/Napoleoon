@@ -67,7 +67,8 @@ test('stampWallet enforces owner-only access, max +300pt reward delta, gacha-onl
   assert.match(walletSection, /walletId == 'wallet'/);
   assert.match(rulesText, /function isValidStampWallet\(data, uid\)/);
   assert.match(rulesText, /data\.stampLoadoutIds\.size\(\) <= 4/);
-  assert.match(rulesText, /data\.ownedItemIds\.size\(\) <= 331/);
+  assert.match(rulesText, /data\.ownedItemIds\.size\(\) <= 362/);
+  assert.match(rulesText, /data\.ownedStampIds\.size\(\) <= 36/);
   assert.match(rulesText, /data\.ownedStampIds\.hasAll\(\['hello', 'thanks', 'yoroshiku', 'otsukare'\]\)/);
   assert.match(rulesText, /incoming\(\)\.points <= existing\(\)\.points \+ 300/);
   assert.doesNotMatch(rulesText, /incoming\(\)\.points <= existing\(\)\.points \+ 100\b/);
