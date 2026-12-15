@@ -233,6 +233,8 @@ export default function App() {
 
   const profileRef = useRef<UserProfile | null>(null);
   profileRef.current = profile;
+  const stampWalletRef = useRef<StampWallet | null>(null);
+  stampWalletRef.current = stampWallet;
 
   const pendingRoomCodeRef = useRef<string | null>(
     parseRoomCodeFromLocation(window.location.pathname, window.location.search),
@@ -384,6 +386,14 @@ export default function App() {
                   uid: updated.internalUserId,
                   name: updated.id,
                   rating: updated.rating,
+                  cosmetics: stampWalletRef.current
+                    ? {
+                        victoryMotionId: stampWalletRef.current.equippedVictoryMotionId,
+                        bidCutinId: stampWalletRef.current.equippedBidCutinId,
+                        deputyRevealId: stampWalletRef.current.equippedDeputyRevealId,
+                        roleCardEffectId: stampWalletRef.current.equippedRoleCardEffectId,
+                      }
+                    : undefined,
                 }),
               );
             } catch {}
@@ -684,6 +694,15 @@ export default function App() {
               );
             } catch {}
           }
+          const curWallet = stampWalletRef.current;
+          const cosmeticsPayload = curWallet
+            ? {
+                victoryMotionId: curWallet.equippedVictoryMotionId,
+                bidCutinId: curWallet.equippedBidCutinId,
+                deputyRevealId: curWallet.equippedDeputyRevealId,
+                roleCardEffectId: curWallet.equippedRoleCardEffectId,
+              }
+            : undefined;
           const curLobby = friendLobbyRef.current;
           try {
             ws.send(
@@ -694,6 +713,7 @@ export default function App() {
                 clientId: clientIdRef.current,
                 name: curProfile?.id || 'ゲスト',
                 rating: curProfile?.rating || 1000,
+                cosmetics: cosmeticsPayload,
               }),
             );
           } catch {}
@@ -991,6 +1011,38 @@ export default function App() {
     };
   }, [enqueuePendingWs]);
 
+  useEffect(() => {
+    const ws = wsRef.current;
+    if (!wsConnected || !ws || ws.readyState !== WebSocket.OPEN || !profile?.internalUserId) return;
+    try {
+      ws.send(
+        JSON.stringify({
+          type: 'sync-profile',
+          uid: profile.internalUserId,
+          name: profile.id,
+          rating: profile.rating,
+          cosmetics: stampWallet
+            ? {
+                victoryMotionId: stampWallet.equippedVictoryMotionId,
+                bidCutinId: stampWallet.equippedBidCutinId,
+                deputyRevealId: stampWallet.equippedDeputyRevealId,
+                roleCardEffectId: stampWallet.equippedRoleCardEffectId,
+              }
+            : undefined,
+        }),
+      );
+    } catch {}
+  }, [
+    wsConnected,
+    profile?.internalUserId,
+    profile?.id,
+    profile?.rating,
+    stampWallet?.equippedVictoryMotionId,
+    stampWallet?.equippedBidCutinId,
+    stampWallet?.equippedDeputyRevealId,
+    stampWallet?.equippedRoleCardEffectId,
+  ]);
+
   const sendWs = (payload: any): boolean => {
     const ws = wsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) {
@@ -1056,6 +1108,16 @@ export default function App() {
     setScreen('game');
   };
 
+  const currentCosmeticsPayload = () =>
+    stampWalletRef.current
+      ? {
+          victoryMotionId: stampWalletRef.current.equippedVictoryMotionId,
+          bidCutinId: stampWalletRef.current.equippedBidCutinId,
+          deputyRevealId: stampWalletRef.current.equippedDeputyRevealId,
+          roleCardEffectId: stampWalletRef.current.equippedRoleCardEffectId,
+        }
+      : undefined;
+
   const handleJoinRanked = () => {
     if (!profile) {
       setScreen('profile');
@@ -1068,6 +1130,7 @@ export default function App() {
       clientId,
       name: profile.id,
       rating: profile.rating,
+      cosmetics: currentCosmeticsPayload(),
     });
   };
 
@@ -1081,6 +1144,7 @@ export default function App() {
       clientId,
       name: profile?.id || 'ゲスト',
       rating: profile?.rating || 1000,
+      cosmetics: currentCosmeticsPayload(),
     });
   };
 
@@ -1098,6 +1162,7 @@ export default function App() {
       clientId,
       name: profile?.id || 'ゲスト',
       rating: profile?.rating || 1000,
+      cosmetics: currentCosmeticsPayload(),
     });
   };
 

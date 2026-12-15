@@ -472,148 +472,41 @@
 @keyframes bankara-slam-in {
   0% {
     opacity: 0;
-    transform: translate(-50%, 10px) scale(1.65) rotate(-5deg);
-  }
-  55% {
-    opacity: 1;
-    transform: translate(-50%, -2px) scale(0.94) rotate(1.5deg);
+    transform: translate(-50%, 6px) scale(0.94);
   }
   100% {
     opacity: 1;
-    transform: translate(-50%, 0) scale(1) rotate(0deg);
+    transform: translate(-50%, 0) scale(1);
   }
 }
 
 @keyframes bankara-cutin-enter {
   0% {
     opacity: 0;
-    transform: translate(-50%, -18px) scale(0.82);
-  }
-  12% {
-    opacity: 1;
-    transform: translate(-50%, 0) scale(1.04);
-  }
-  20% {
-    transform: translate(-50%, 0) scale(1);
-  }
-  88% {
-    opacity: 1;
-    transform: translate(-50%, 0) scale(1);
-  }
-  100% {
-    opacity: 0;
     transform: translate(-50%, -8px) scale(0.96);
   }
-}
-
-@keyframes bankara-shock-ring {
-  0% {
-    opacity: 0.9;
-    transform: scale(0.72);
-  }
-  100% {
-    opacity: 0;
-    transform: scale(1.55);
-  }
-}
-
-@keyframes bankara-banner-wave {
-  0%, 100% {
-    transform: translate(-50%, 0) rotate(-1.5deg) scale(1);
-  }
-  35% {
-    transform: translate(-50%, -4px) rotate(2deg) scale(1.05);
-  }
-  70% {
-    transform: translate(-50%, -1px) rotate(-1deg) scale(1.02);
-  }
-}
-
-@keyframes bankara-lightning-jolt {
-  0% {
-    opacity: 0;
-    transform: translate(-50%, 6px) scale(1.4) skewX(-10deg);
-    filter: brightness(1.8);
-  }
-  35% {
-    opacity: 1;
-    transform: translate(-50%, 0) scale(0.96) skewX(4deg);
-    filter: brightness(1.25);
-  }
-  60% {
-    transform: translate(-50%, -2px) scale(1.03) skewX(-2deg);
-    filter: brightness(1.08);
-  }
-  100% {
-    opacity: 1;
-    transform: translate(-50%, 0) scale(1) skewX(0deg);
-    filter: brightness(1);
-  }
-}
-
-@keyframes bankara-gold-pulse {
-  0% {
-    opacity: 0;
-    transform: translate(-50%, 10px) scale(1.45);
-    box-shadow: 0 0 0 0 rgba(244, 215, 142, 0.85);
-  }
-  45% {
-    opacity: 1;
-    transform: translate(-50%, 0) scale(1.04);
-    box-shadow: 0 0 28px 8px rgba(244, 215, 142, 0.45);
-  }
-  100% {
+  14% {
     opacity: 1;
     transform: translate(-50%, 0) scale(1);
-    box-shadow: 0 0 18px 2px rgba(244, 215, 142, 0.25);
   }
-}
-
-@keyframes bankara-tremor {
-  0% {
-    opacity: 0;
-    transform: translate(-50%, -6px) scale(1.15);
-  }
-  20% {
+  84% {
     opacity: 1;
-    transform: translate(calc(-50% - 6px), 1px) rotate(-3deg);
-  }
-  40% {
-    transform: translate(calc(-50% + 6px), -1px) rotate(3deg);
-  }
-  60% {
-    transform: translate(calc(-50% - 4px), 1px) rotate(-2deg);
-  }
-  80% {
-    transform: translate(calc(-50% + 3px), 0) rotate(1deg);
+    transform: translate(-50%, 0) scale(1);
   }
   100% {
-    opacity: 1;
-    transform: translate(-50%, 0) rotate(0deg);
+    opacity: 0;
+    transform: translate(-50%, -4px) scale(0.98);
   }
 }
 
 @keyframes bankara-steam-drift {
   0% {
     opacity: 0;
-    transform: translate(-50%, 8px) scale(0.92);
-  }
-  40% {
-    opacity: 1;
-    transform: translate(-50%, -2px) scale(1.02);
+    transform: translate(-50%, 5px) scale(0.95);
   }
   100% {
     opacity: 1;
-    transform: translate(-50%, -4px) scale(1);
-  }
-}
-
-@keyframes bankara-shimmer-sweep {
-  0% {
-    transform: translateX(-140%) skewX(-22deg);
-  }
-  100% {
-    transform: translateX(240%) skewX(-22deg);
+    transform: translate(-50%, 0) scale(1);
   }
 }
 
@@ -622,73 +515,23 @@
   will-change: transform, opacity;
 }
 
-.bankara-stamp-shockwave {
-  animation: bankara-slam-in 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-
-.bankara-stamp-shockwave::after {
-  content: '';
-  position: absolute;
-  inset: -4px;
-  border-radius: 0.75rem;
-  border: 2px solid rgba(244, 215, 142, 0.85);
-  animation: bankara-shock-ring 680ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
-  pointer-events: none;
-}
-
-.bankara-stamp-banner {
-  animation: bankara-slam-in 300ms cubic-bezier(0.22, 1, 0.36, 1) both,
-    bankara-banner-wave 1.1s ease-in-out 300ms 2;
-}
-
-.bankara-stamp-lightning {
-  animation: bankara-lightning-jolt 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-
-.bankara-stamp-goldburst {
-  animation: bankara-gold-pulse 520ms cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-
-.bankara-stamp-goldburst::after {
-  content: '';
-  position: absolute;
-  inset: -5px;
-  border-radius: 0.75rem;
-  border: 2px solid rgba(255, 217, 120, 0.9);
-  animation: bankara-shock-ring 780ms ease-out forwards;
-  pointer-events: none;
+.bankara-stamp-shockwave,
+.bankara-stamp-banner,
+.bankara-stamp-lightning,
+.bankara-stamp-goldburst,
+.bankara-stamp-tremor,
+.bankara-stamp-glow,
+.bankara-stamp-sakura {
+  animation: bankara-slam-in 190ms ease-out both;
 }
 
 .bankara-stamp-steam {
-  animation: bankara-steam-drift 550ms ease-out both;
-}
-
-.bankara-stamp-tremor {
-  animation: bankara-tremor 480ms ease-out both;
-}
-
-.bankara-stamp-glow {
-  animation: bankara-gold-pulse 540ms ease-out both;
-}
-
-.bankara-stamp-sakura {
-  animation: bankara-slam-in 340ms cubic-bezier(0.22, 1, 0.36, 1) both,
-    bankara-banner-wave 1.3s ease-in-out 340ms 2;
+  animation: bankara-steam-drift 200ms ease-out both;
 }
 
 .bankara-cutin-banner {
-  animation: bankara-cutin-enter 3400ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: bankara-cutin-enter 1450ms ease-out both;
   overflow: hidden;
-}
-
-.bankara-cutin-banner::after {
-  content: '';
-  position: absolute;
-  inset: 0;
-  width: 45%;
-  background: linear-gradient(90deg, transparent, rgba(255, 240, 195, 0.28), transparent);
-  animation: bankara-shimmer-sweep 950ms ease-out 180ms both;
-  pointer-events: none;
 }
 
 @media (prefers-reduced-motion: reduce) {

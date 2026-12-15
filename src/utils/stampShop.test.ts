@@ -54,13 +54,23 @@ test('331-item gacha catalog has exact category & rarity breakdowns with unique 
   const idSet = new Set<string>();
   const idRe = /^[a-zA-Z0-9_-]+$/;
 
+  const bannedTerms = ['降臨', '凱旋', '蒼天', '覇王', '紫電', '轟天', '一閃', '宣誓', '勅令', '覇気', '覇道', '天啓', '覇者', '美学', '最高峰', '荘厳'];
+
   for (const item of GACHA_CATALOG) {
     assert.ok(idRe.test(item.id), `Invalid ID format: ${item.id}`);
     assert.equal(idSet.has(item.id), false, `Duplicate ID: ${item.id}`);
     idSet.add(item.id);
     assert.equal(findGachaItemById(item.id)?.id, item.id);
     assert.ok(item.name.length > 0);
-    assert.equal(item.name.includes('美学'), false);
+    for (const term of bannedTerms) {
+      assert.equal(item.name.includes(term), false, `Banned term "${term}" in item.name: ${item.name}`);
+      assert.equal(item.description.includes(term), false, `Banned term "${term}" in item.description: ${item.description}`);
+    }
+    if (item.category !== 'stamp' && item.category !== 'stamp_variant') {
+      assert.equal(item.name.includes('！'), false, `Banned exclamation mark in cosmetic name: ${item.name}`);
+      assert.notEqual(item.artKey, 'crest_crown');
+      assert.equal(item.artKey?.startsWith('banner_') ?? false, false);
+    }
 
     if (!byCategory[item.category]) {
       byCategory[item.category] = { normal: 0, rare: 0, jackpot: 0, total: 0 };

@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import { findGachaItemById } from '../utils/stampShop.ts';
-import { resolveCardArtUrl, resolveEffectBannerUrl } from './cardSkins.ts';
+
+export const VICTORY_MOTION_DURATION_MS = 1800;
 
 export interface VictoryMotionPayload {
   key: number;
@@ -19,7 +20,7 @@ export function VictoryMotion({
 }) {
   useEffect(() => {
     if (!payload) return;
-    const timer = window.setTimeout(onSkip, 2600);
+    const timer = window.setTimeout(onSkip, VICTORY_MOTION_DURATION_MS);
     return () => window.clearTimeout(timer);
   }, [payload, onSkip]);
 
@@ -27,9 +28,7 @@ export function VictoryMotion({
 
   const item = payload.equippedVictoryMotionId ? findGachaItemById(payload.equippedVictoryMotionId) : null;
   const accent = item?.accentHex || '#ffd978';
-  const secondary = item?.secondaryHex || '#6b1824';
-  const bannerUrl = resolveEffectBannerUrl(item?.artKey) || resolveEffectBannerUrl('banner_1');
-  const crestUrl = resolveCardArtUrl('crest_crown');
+  const secondary = item?.secondaryHex || '#14382c';
   const reducedMotion =
     typeof window !== 'undefined' &&
     typeof window.matchMedia === 'function' &&
@@ -39,54 +38,35 @@ export function VictoryMotion({
     <div
       key={payload.key}
       role="status"
+      aria-live="polite"
       data-testid="victory-motion-overlay"
-      onClick={onSkip}
-      className="fixed inset-0 z-[58] flex items-center justify-center p-4 bg-black/55 backdrop-blur-[2px] cursor-pointer"
+      className="pointer-events-none fixed top-14 sm:top-16 left-1/2 -translate-x-1/2 z-[58] w-[min(340px,90vw)]"
     >
       <div
-        className={`relative w-full max-w-md rounded-2xl border-2 overflow-hidden shadow-[0_20px_60px_rgba(0,0,0,0.75)] ${
-          reducedMotion ? '' : 'animate-[fade-in_0.25s_ease-out]'
+        className={`relative rounded-xl border px-4 py-2.5 shadow-[0_12px_28px_rgba(0,0,0,0.55)] ${
+          reducedMotion ? '' : 'animate-[fade-in_0.18s_ease-out]'
         }`}
         style={{
           borderColor: accent,
-          background: `radial-gradient(circle at 50% 25%, ${accent}33, ${secondary}ee 72%)`,
+          background: `linear-gradient(120deg, ${secondary}f0 0%, #091d16f2 70%, ${accent}26 100%)`,
         }}
       >
-        {bannerUrl && (
-          <img
-            src={bannerUrl}
-            alt=""
-            className="absolute inset-0 w-full h-full object-cover opacity-55 pointer-events-none"
-          />
-        )}
-        <div className="relative z-10 px-6 py-7 text-center bg-gradient-to-b from-black/35 via-black/45 to-black/75">
-          {crestUrl && (
-            <img
-              src={crestUrl}
-              alt=""
-              className={`w-16 h-16 mx-auto mb-2 object-contain drop-shadow-[0_6px_16px_rgba(0,0,0,0.75)] ${
-                reducedMotion ? '' : 'animate-bounce'
-              }`}
-            />
-          )}
-          <div
-            className="inline-block px-3 py-1 rounded-full text-[11px] font-bold tracking-[0.2em] uppercase border mb-2"
-            style={{ color: accent, borderColor: `${accent}88`, backgroundColor: 'rgba(10,20,16,0.78)' }}
+        <div className="flex items-center gap-3">
+          <span
+            className="w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 text-sm font-bold"
+            style={{ borderColor: `${accent}88`, color: accent, backgroundColor: 'rgba(8,22,17,0.85)' }}
           >
-            20 DECLARATION VICTORY
+            ◆
+          </span>
+          <div className="min-w-0 flex-1">
+            <div className="text-sm font-bold text-white truncate">
+              {payload.suitLabel}
+              {payload.solo ? '（ひとり立ち）' : ''} 成功
+            </div>
+            <div className="text-xs font-semibold truncate" style={{ color: accent }}>
+              {payload.winnerName}
+            </div>
           </div>
-          <h3 className="font-display text-2xl sm:text-3xl font-black text-white drop-shadow-[0_2px_10px_rgba(0,0,0,0.85)]">
-            全絵札制覇 20宣言達成！
-          </h3>
-          <p className="mt-1.5 text-sm font-bold" style={{ color: accent }}>
-            {payload.winnerName}（{payload.suitLabel}・{payload.solo ? 'ひとり立ち' : '通常'}）
-          </p>
-          {item && (
-            <p className="mt-2 text-[11px] text-[#e5efe8]/85">
-              演出：{item.name}
-            </p>
-          )}
-          <p className="mt-3 text-[10px] text-[#c7d6cd]/75">タップでスキップ</p>
         </div>
       </div>
     </div>

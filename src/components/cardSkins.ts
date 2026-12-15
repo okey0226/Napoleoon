@@ -48,7 +48,7 @@ export function getCardSurfaceSpec(itemId: string | null | undefined): CardSurfa
   const idx = numMatch ? Number(numMatch[1]) : 1;
   const kind = item.motionKind || 'plain';
 
-  const watermarkGlyphs = ['✦', '❖', '❀', '♛', '✧', '❂', '❖', '✿', '♔', '❁'];
+  const watermarkGlyphs = ['✦', '❖', '❀', '◆', '✧', '❂', '❖', '✿', '◇', '❁'];
   const watermarkText = watermarkGlyphs[idx % watermarkGlyphs.length];
   const cornerMap: Record<string, CardSurfaceVisualSpec['cornerOrnament']> = {
     plain: 'dot',

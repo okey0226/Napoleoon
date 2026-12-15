@@ -70,7 +70,15 @@ import {
   parsePastGamePayload,
 } from './src/game/game-analysis.ts';
 import { summarizeRoundTricks, type RoundTrickLog } from './src/game/stats.ts';
-import { STAMP_COOLDOWN_MS, findBankaraStamp } from './src/utils/rankedHelpers.ts';
+import { STAMP_COOLDOWN_MS, findBankaraStamp, parseStampVariantId } from './src/utils/rankedHelpers.ts';
+import {
+  EMPTY_EQUIPPED_COSMETICS,
+  resolveAbandonedSeatsForMatch,
+  resolveDeputyRevealIdForView,
+  sanitizeEquippedCosmetics,
+  toPublicPlayerCosmetics,
+  type EquippedCosmeticsPayload,
+} from './src/utils/onlineCosmetics.ts';
 import {
   getQuestion,
   QUIZ_CATEGORIES,
@@ -1081,6 +1089,7 @@ interface WsConn {
   authUserId: string | null;
   username: string;
   rating: number;
+  cosmetics: EquippedCosmeticsPayload;
   send: (msg: any) => void;
 }
 
@@ -1171,6 +1180,7 @@ function launchRematchFromGroup(group: RematchGroup, readyMembers: RematchMember
       authUserId: m.authUserId,
       username: liveConn?.username || m.username,
       rating: latestRating,
+      cosmetics: liveConn?.cosmetics,
     };
   });
   beginOnlineMatch(group.mode, group.code || '', playersPayload);
@@ -1317,6 +1327,7 @@ function beginOnlineMatch(kind: 'ranked' | 'friend', roomCode: string, group: an
       disconnected: isBackgrounded,
       disconnectedAt: isBackgrounded ? now : 0,
       abandoned: false,
+      cosmetics: sanitizeEquippedCosmetics(liveConn?.cosmetics ?? g.cosmetics),
       hand: [] as Card[],
       points: 0,
       taken: [] as Card[],
@@ -1336,6 +1347,7 @@ function beginOnlineMatch(kind: 'ranked' | 'friend', roomCode: string, group: an
       disconnected: false,
       disconnectedAt: 0,
       abandoned: false,
+      cosmetics: { ...EMPTY_EQUIPPED_COSMETICS },
       hand: [],
       points: 0,
       taken: [],
@@ -1524,6 +1536,7 @@ function serializeOnlineViewForSeat(m: any, viewerSeat: number) {
       bot: p.bot,
       disconnected: !!p.disconnected,
       abandoned: !!p.abandoned,
+      cosmetics: toPublicPlayerCosmetics(p.cosmetics, !!p.bot),
       handCount: p.hand.length,
       points: p.points,
       takenFaceCards: sortFaceCards(p.taken || []),
@@ -1580,6 +1593,7 @@ function serializeOnlineViewForSeat(m: any, viewerSeat: number) {
       solo: c.revealedCall ? c.solo : false,
       revealedCall: !!c.revealedCall,
       call: c.call,
+      deputyRevealId: resolveDeputyRevealIdForView(c, m.seats),
     } : null,
     trick: m.trick,
     trickNo: m.trickNo,
@@ -2031,7 +2045,7 @@ function onlineFinishRound(m: any) {
     m.playoff = false;
   }
 
-  const abandonedSeats = m.seats.map((s: any, i: number) => (s.abandoned || s.disconnected) ? i : -1).filter((i: number) => i >= 0);
+  const abandonedSeats = resolveAbandonedSeatsForMatch(m.kind, m.seats);
   const allTakeLoss = c.num < 20 && points === 20;
   const roundDeclarationDeltas = computeHighBidBonusDeltas({
     nap,
@@ -2145,12 +2159,12 @@ function onlineFinishRound(m: any) {
   m.phase = lastRound ? 'result' : 'round-result';
   m.deadline = lastRound ? 0 : Date.now() + 6500;
   m.notice = lastRound
-    ? '対戦終了！'
+    ? '対局終了'
     : allTakeLoss
-      ? `20点全部取りのためナポレオン軍敗北！（宣言 ${c.num}）`
+      ? `20点全取りによりナポレオン側負け（宣言 ${c.num}）`
       : made
-        ? `ナポレオン軍が ${points} 点を獲得し、宣言 ${c.num} を達成！`
-        : `連合軍が防衛に成功！（ナポレオン軍 ${points} / 宣言 ${c.num}）`;
+        ? `ナポレオン側が ${points} 点を獲得（宣言 ${c.num}）`
+        : `連合側の勝ち（ナポレオン側 ${points} / 宣言 ${c.num}）`;
 
   // Internal COM self-learning from completed online rounds containing bots
   if (internalSelfLearnEnabled && m.seats.some((s: any) => s.bot)) {
@@ -2702,6 +2716,7 @@ wss.on('connection', (ws) => {
     authUserId: null,
     username: 'ゲスト',
     rating: 1000,
+    cosmetics: { ...EMPTY_EQUIPPED_COSMETICS },
     send: (msg: any) => { try { ws.send(JSON.stringify(msg)); } catch {} },
   };
   conns.set(id, conn);
@@ -2745,9 +2760,20 @@ wss.on('connection', (ws) => {
       if (Number.isFinite(parsedRating) && parsedRating >= 100 && parsedRating <= 5000) {
         conn.rating = Math.round(parsedRating);
       }
+      if (msg.cosmetics && typeof msg.cosmetics === 'object') {
+        conn.cosmetics = sanitizeEquippedCosmetics(msg.cosmetics);
+      }
       if (conn.authUserId && store.users[conn.authUserId]) {
         store.users[conn.authUserId].id = conn.username;
         store.users[conn.authUserId].rating = conn.rating;
+      }
+      const activeMatchId = connMatch.get(conn.id);
+      const activeM = activeMatchId ? matches.get(activeMatchId) : null;
+      if (activeM) {
+        const seat = activeM.seats.find((s: any) => s.connId === conn.id && !s.bot);
+        if (seat) {
+          seat.cosmetics = conn.cosmetics;
+        }
       }
       return;
     }
@@ -2767,6 +2793,9 @@ wss.on('connection', (ws) => {
       const parsedRating = Number(msg.rating);
       if (Number.isFinite(parsedRating) && parsedRating >= 100 && parsedRating <= 5000) {
         conn.rating = Math.round(parsedRating);
+      }
+      if (msg.cosmetics && typeof msg.cosmetics === 'object') {
+        conn.cosmetics = sanitizeEquippedCosmetics(msg.cosmetics);
       }
 
       leaveAnyRematchGroup(conn.id, conn.authUserId);
@@ -2871,6 +2900,9 @@ wss.on('connection', (ws) => {
       const parsedRating = Number(msg.rating);
       if (Number.isFinite(parsedRating) && parsedRating >= 100 && parsedRating <= 5000) {
         conn.rating = Math.round(parsedRating);
+      }
+      if (msg.cosmetics && typeof msg.cosmetics === 'object') {
+        conn.cosmetics = sanitizeEquippedCosmetics(msg.cosmetics);
       }
       const syncUid = conn.authUserId;
       const syncClientId = sanitizeClientId(msg.clientId);
@@ -3119,8 +3151,11 @@ wss.on('connection', (ws) => {
     if (msg.type === 'game-stamp') {
       const mId = connMatch.get(conn.id);
       const m = mId ? matches.get(mId) : null;
-      const stamp = findBankaraStamp(msg.stampId ?? msg.text);
+      const rawInput = msg.stampId ?? msg.text;
+      const stamp = findBankaraStamp(rawInput);
       if (!m || !stamp) return;
+      const parsedStamp = parseStampVariantId(rawInput);
+      const resolvedStampId = parsedStamp?.variantIndex ? `${parsedStamp.baseId}__v${parsedStamp.variantIndex}` : stamp.id;
       const now = Date.now();
       const last = lastStampByConn.get(conn.id) || 0;
       if (now - last < STAMP_COOLDOWN_MS) return;
@@ -3129,7 +3164,7 @@ wss.on('connection', (ws) => {
       if (seatIdx < 0) return;
       const stampMsg = {
         type: 'game-stamp',
-        stampId: stamp.id,
+        stampId: resolvedStampId,
         seat: seatIdx,
         name: m.seats[seatIdx].player.username,
         text: stamp.text,

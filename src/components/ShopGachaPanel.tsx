@@ -18,7 +18,6 @@ import {
   parseStampVariantId,
 } from '../utils/rankedHelpers.ts';
 import {
-  GACHA_CATALOG,
   GACHA_CATEGORY_LABELS,
   GACHA_PULL_COST,
   GACHA_RARITY_LABELS,
@@ -28,7 +27,6 @@ import {
   getGachaItemsByCategory,
   type CosmeticSlot,
   type GachaCatalogItem,
-  type GachaCategory,
   type GachaRarity,
 } from '../utils/stampShop.ts';
 import { computeGachaProbabilities } from '../utils/gacha.ts';
@@ -40,7 +38,13 @@ import {
 } from '../utils/stampWallet.ts';
 import { StampArtwork } from './stampImages.tsx';
 import { PlayingCard } from './PlayingCard.tsx';
-import { EffectCutIn, type TableEffectCutInPayload } from './EffectCutIn.tsx';
+import {
+  EffectCutIn,
+  ROLE_CARD_EFFECT_DURATION_MS,
+  RoleCardEffectOverlay,
+  type RoleCardEffectPayload,
+  type TableEffectCutInPayload,
+} from './EffectCutIn.tsx';
 import { VictoryMotion, type VictoryMotionPayload } from './VictoryMotion.tsx';
 
 export type ShopSubTab = 'shop' | 'gacha' | 'wardrobe';
@@ -104,6 +108,7 @@ export function ShopGachaPanel({
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [previewVictory, setPreviewVictory] = useState<VictoryMotionPayload | null>(null);
   const [previewCutin, setPreviewCutin] = useState<TableEffectCutInPayload | null>(null);
+  const [previewRoleCard, setPreviewRoleCard] = useState<RoleCardEffectPayload | null>(null);
 
   const effectiveOwnedGachaIds = useMemo(
     () => getEffectiveOwnedGachaIds(effectiveWallet),
@@ -186,7 +191,7 @@ export function ShopGachaPanel({
       return;
     }
     await onEquipCosmetic(item.category, item.id);
-    setActionNotice(`「${item.name}」を装備しました！`);
+    setActionNotice(`「${item.name}」を装備しました。`);
     setGachaResult(null);
   };
 
@@ -236,14 +241,17 @@ export function ShopGachaPanel({
         equippedItemId: itemId,
       });
     } else if (slot === 'role_card') {
-      setPreviewCutin({
-        kind: 'role_card',
+      const payload: RoleCardEffectPayload = {
         key,
-        actorName: 'あなた（プレビュー）',
+        cardId: '♠A',
         roleKind: 'mighty',
         cardLabel: '♠A',
         equippedItemId: itemId,
-      });
+      };
+      setPreviewRoleCard(payload);
+      window.setTimeout(() => {
+        setPreviewRoleCard(prev => (prev && prev.key === key ? null : prev));
+      }, ROLE_CARD_EFFECT_DURATION_MS);
     }
   };
 
@@ -565,39 +573,41 @@ export function ShopGachaPanel({
       )}
 
       {/* ================================================================ */}
-      {/* TAB 2: POINT GACHA (310 ITEMS, NO DUPLICATES, NO PITY)           */}
+      {/* TAB 2: POINT GACHA (MINIMAL COPY, NO DUPLICATES, NO PITY)         */}
       {/* ================================================================ */}
       {activeTab === 'gacha' && (
-        <div className="space-y-5">
+        <div className="space-y-4">
           <section className="game-panel-surface p-5 sm:p-6 rounded-2xl border border-[#e1bc70]/45 space-y-4">
-            <div className="flex flex-wrap items-start justify-between gap-4">
-              <div>
-                <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded bg-[#2d210d] border border-[#e1bc70]/45 text-[10px] font-bold text-[#f4d78e] mb-2">
-                  <Sparkles className="w-3 h-3" />
-                  重複排出なし・天井なし（単発専用）
-                </div>
-                <h3 className="font-display text-xl sm:text-2xl font-bold text-white">
-                  ポイントガチャ（全{probabilities.totalCount}種）
-                </h3>
-                <p className="text-xs text-[#b5c7bd] mt-1 leading-relaxed">
-                  1回 <strong className="text-[#f4d78e] font-mono-num">{GACHA_PULL_COST}pt</strong> で未所持の景品から1点排出されます。獲得済み景品は確率対象から除外され、残りの景品だけで合計100%になるよう自動再計算されます。
-                </p>
-              </div>
-              <div className="p-3 rounded-xl bg-[#071813] border border-[#e1bc70]/35 text-right shrink-0">
-                <div className="text-[10px] text-[#9eb2a7]">残り未獲得</div>
-                <div className="font-mono-num text-2xl font-black text-[#f4d78e]">
-                  {probabilities.remainingCount}
-                  <span className="text-xs font-normal text-[#9eb2a7]"> / {probabilities.totalCount}</span>
-                </div>
-              </div>
+            <div>
+              <h3 className="font-display text-xl sm:text-2xl font-bold text-white">
+                ポイントガチャ
+              </h3>
+              <ul className="mt-2 space-y-1 text-xs text-[#b5c7bd] leading-relaxed">
+                <li>・1回 <strong className="text-[#f4d78e] font-mono-num">{GACHA_PULL_COST}pt</strong></li>
+                <li>・所持済みの景品は排出されません</li>
+                <li>・天井はありません</li>
+                <li className="text-[#9eb2a7]">・ポイント獲得：レート戦 1位100pt / 2位50pt・COM戦 1位50pt・友人戦 1位50pt</li>
+              </ul>
             </div>
 
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-white/10">
-              <div className="text-xs text-[#dce7e1] flex items-center gap-2">
-                <Coins className="w-4 h-4 text-[#f4d78e]" />
-                <span>
-                  所持ポイント: <strong className="font-mono-num text-base text-[#f4d78e]">{effectiveWallet.points} pt</strong>
-                </span>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-3 border-t border-white/10">
+              <div className="space-y-1">
+                <div className="text-xs text-[#dce7e1] flex items-center gap-2">
+                  <Coins className="w-4 h-4 text-[#f4d78e]" />
+                  <span>
+                    所持ポイント: <strong className="font-mono-num text-base text-[#f4d78e]">{effectiveWallet.points} pt</strong>
+                  </span>
+                </div>
+                {isSignedIn && !probabilities.isComplete && effectiveWallet.points < GACHA_PULL_COST && (
+                  <p className="text-[11px] text-[#ffaf99] font-mono-num">
+                    あと {GACHA_PULL_COST - effectiveWallet.points} pt で1回引けます
+                  </p>
+                )}
+                {probabilities.isComplete && (
+                  <p className="text-xs font-bold text-[#83e3b4]">
+                    全ての景品を所持しています
+                  </p>
+                )}
               </div>
               <button
                 type="button"
@@ -607,64 +617,11 @@ export function ShopGachaPanel({
                 className="btn-gold-cta min-h-[48px] px-7 py-2.5 rounded-xl text-sm font-extrabold text-[#0c2019] disabled:opacity-45 cursor-pointer whitespace-nowrap"
               >
                 {probabilities.isComplete
-                  ? `全${probabilities.totalCount}種コンプリート済み！`
+                  ? '全ての景品を所持しています'
                   : !isSignedIn
                     ? 'ログインしてガチャを引く'
                     : `1回引く（${GACHA_PULL_COST}pt）`}
               </button>
-            </div>
-          </section>
-
-          {/* Live normalized probability disclosure table */}
-          <section data-testid="gacha-odds-table" className="game-panel-surface p-5 rounded-2xl border border-white/12 space-y-4">
-            <div className="flex items-center justify-between gap-2">
-              <h4 className="text-sm font-bold text-white">現在のリアルタイム提供割合（合計100%）</h4>
-              <span className="text-[11px] font-mono-num text-[#83e3b4]">
-                所持 {probabilities.totalCount - probabilities.remainingCount} / {probabilities.totalCount}
-              </span>
-            </div>
-
-            {/* Rarity row */}
-            <div className="grid grid-cols-3 gap-2.5">
-              {(['normal', 'rare', 'jackpot'] as const).map(r => {
-                const info = probabilities.rarityRates[r];
-                return (
-                  <div key={r} className="p-3 rounded-xl bg-[#071813] border border-white/10 text-center">
-                    <span className={`inline-block px-2 py-0.5 rounded border text-[10px] font-bold ${RARITY_BADGE_STYLES[r]}`}>
-                      {GACHA_RARITY_LABELS[r]}
-                    </span>
-                    <div className="font-mono-num text-lg font-bold text-white mt-1.5">
-                      {info.probabilityPct.toFixed(2)}%
-                    </div>
-                    <div className="text-[10px] font-mono-num text-[#9eb2a7]">
-                      残 {info.remaining} / {info.total}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-
-            {/* 7 Categories */}
-            <div className="space-y-2 pt-2 border-t border-white/10">
-              {(Object.keys(GACHA_CATEGORY_LABELS) as GachaCategory[]).map(cat => {
-                const c = probabilities.categoryRates[cat];
-                return (
-                  <div
-                    key={cat}
-                    className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-[#071510]/90 border border-white/8 text-xs"
-                  >
-                    <span className="font-bold text-[#eef4ee] truncate">{GACHA_CATEGORY_LABELS[cat]}</span>
-                    <div className="flex items-center gap-3 font-mono-num shrink-0">
-                      <span className="text-[11px] text-[#9eb2a7]">
-                        残 {c.remaining}/{c.total}
-                      </span>
-                      <span className="font-bold text-[#f4d78e] w-16 text-right">
-                        {c.probabilityPct.toFixed(2)}%
-                      </span>
-                    </div>
-                  </div>
-                );
-              })}
             </div>
           </section>
         </div>
@@ -718,6 +675,21 @@ export function ShopGachaPanel({
             ) : wardrobeSlot === 'card_back' ? (
               <div className="flex items-center gap-3 shrink-0">
                 <PlayingCard card={{ suit: '♠', rank: 'A' }} faceDown size="lg" />
+              </div>
+            ) : wardrobeSlot === 'role_card' ? (
+              <div className="flex items-center gap-4 shrink-0">
+                <div className="relative inline-flex">
+                  <PlayingCard card={{ suit: '♠', rank: 'A' }} size="sm" />
+                  {previewRoleCard && <RoleCardEffectOverlay payload={previewRoleCard} />}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => triggerCosmeticPreview(wardrobeSlot, getEquippedIdForSlot(wardrobeSlot))}
+                  className="btn-gold-cta min-h-[42px] px-4 py-2 rounded-xl text-xs font-extrabold text-[#0c2019] inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  現在の演出を再生
+                </button>
               </div>
             ) : (
               <button
@@ -835,7 +807,7 @@ export function ShopGachaPanel({
             <p className="text-xs text-[#dce7e1] leading-relaxed">
               <strong className="font-mono-num text-[#f4d78e]">{GACHA_PULL_COST} pt</strong> を消費して1回引きますか？
               <br />
-              重複排出なし（残り {probabilities.remainingCount} / {GACHA_CATALOG.length} 種）
+              所持済みの景品は排出されません。
             </p>
             <div className="flex gap-2 justify-center">
               <button

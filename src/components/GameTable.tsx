@@ -95,7 +95,14 @@ import type { RematchPublicView } from '../game/rematch.ts';
 import { PlayingCard } from './PlayingCard.tsx';
 import { StampArtwork } from './stampImages.tsx';
 import { VictoryMotion, type VictoryMotionPayload } from './VictoryMotion.tsx';
-import { EffectCutIn, type TableEffectCutInPayload } from './EffectCutIn.tsx';
+import {
+  EffectCutIn,
+  ROLE_CARD_EFFECT_DURATION_MS,
+  RoleCardEffectOverlay,
+  type RoleCardEffectPayload,
+  type TableEffectCutInPayload,
+} from './EffectCutIn.tsx';
+import type { PublicPlayerCosmetics } from '../utils/onlineCosmetics.ts';
 import { PeakRankingView } from './PeakRankingView.tsx';
 import { MatchRatingDetailPanel } from './MatchRatingDetailPanel.tsx';
 import { soundFX } from '../utils/sound.ts';
@@ -254,8 +261,9 @@ export function GameTable({
   const [peakRankingOpen, setPeakRankingOpen] = useState(false);
   const [stampMenuOpen, setStampMenuOpen] = useState(false);
   const [confirmLeaveOpen, setConfirmLeaveOpen] = useState(false);
-  const [seatStamps, setSeatStamps] = useState<Record<number, { stamp: BankaraStamp; name: string; at: number }>>({});
+  const [seatStamps, setSeatStamps] = useState<Record<number, { stampId: string; stamp: BankaraStamp; name: string; at: number }>>({});
   const [activeStampCutIn, setActiveStampCutIn] = useState<{
+    stampId: string;
     stamp: BankaraStamp;
     seat: number;
     name: string;
@@ -264,16 +272,30 @@ export function GameTable({
   const [stampCooldownUntil, setStampCooldownUntil] = useState<number>(0);
   const [activeVictoryMotion, setActiveVictoryMotion] = useState<VictoryMotionPayload | null>(null);
   const [activeEffectCutIn, setActiveEffectCutIn] = useState<TableEffectCutInPayload | null>(null);
+  const [activeRoleCardEffect, setActiveRoleCardEffect] = useState<RoleCardEffectPayload | null>(null);
 
   const skipVictoryMotion = useCallback(() => setActiveVictoryMotion(null), []);
   const skipEffectCutIn = useCallback(() => setActiveEffectCutIn(null), []);
+
+  const triggerRoleCardEffect = useCallback((payload: RoleCardEffectPayload) => {
+    setActiveRoleCardEffect(payload);
+    window.setTimeout(() => {
+      setActiveRoleCardEffect(prev => (prev && prev.key === payload.key ? null : prev));
+    }, ROLE_CARD_EFFECT_DURATION_MS);
+  }, []);
 
   const effectiveLoadoutIds = useMemo(
     () => (stampLoadoutIds !== undefined ? stampLoadoutIds : FREE_STAMP_IDS).slice(0, 4),
     [stampLoadoutIds],
   );
-  const loadoutStamps = useMemo(
-    () => effectiveLoadoutIds.map(id => findBankaraStamp(id)).filter((s): s is BankaraStamp => s !== null),
+  const loadoutEntries = useMemo(
+    () =>
+      effectiveLoadoutIds
+        .map(rawId => {
+          const stamp = findBankaraStamp(rawId);
+          return stamp ? { rawId, stamp } : null;
+        })
+        .filter((entry): entry is { rawId: string; stamp: BankaraStamp } => entry !== null),
     [effectiveLoadoutIds],
   );
 
@@ -310,10 +332,10 @@ export function GameTable({
     });
   };
 
-  const triggerStampDisplay = useCallback((seat: number, name: string, stamp: BankaraStamp, stampAt: number) => {
+  const triggerStampDisplay = useCallback((seat: number, name: string, stampId: string, stamp: BankaraStamp, stampAt: number) => {
     soundFX.playBankaraStamp(stamp);
-    setSeatStamps(prev => ({ ...prev, [seat]: { stamp, name, at: stampAt } }));
-    setActiveStampCutIn({ stamp, seat, name, at: stampAt });
+    setSeatStamps(prev => ({ ...prev, [seat]: { stampId, stamp, name, at: stampAt } }));
+    setActiveStampCutIn({ stampId, stamp, seat, name, at: stampAt });
     setTimeout(() => {
       setSeatStamps(prev => {
         if (prev[seat]?.at !== stampAt) return prev;
@@ -322,7 +344,7 @@ export function GameTable({
         return next;
       });
       setActiveStampCutIn(prev => (prev && prev.at === stampAt ? null : prev));
-    }, 3400);
+    }, 1450);
   }, []);
 
   // Receive online table stamps broadcast via WebSocket
@@ -330,11 +352,13 @@ export function GameTable({
     const onStamp = (e: Event) => {
       const d = (e as CustomEvent).detail;
       if (!d || typeof d.seat !== 'number') return;
-      const stamp = findBankaraStamp(d.stampId ?? d.text);
+      const rawId = typeof d.stampId === 'string' && d.stampId ? d.stampId : d.text;
+      const stamp = findBankaraStamp(rawId);
       if (!stamp) return;
+      const resolvedId = typeof d.stampId === 'string' && d.stampId ? d.stampId : stamp.id;
       const stampAt = Number(d.at) || Date.now();
       const senderName = typeof d.name === 'string' && d.name ? d.name : `P${d.seat + 1}`;
-      triggerStampDisplay(d.seat, senderName, stamp, stampAt);
+      triggerStampDisplay(d.seat, senderName, resolvedId, stamp, stampAt);
     };
     window.addEventListener('nap-ws-stamp', onStamp);
     return () => window.removeEventListener('nap-ws-stamp', onStamp);
@@ -648,6 +672,7 @@ export function GameTable({
           approved: !!p.approved,
           role: String(p.role || ''),
           takenFaceCards: sortFaceCards((p.takenFaceCards || []) as Card[]),
+          cosmetics: (p.cosmetics ?? null) as PublicPlayerCosmetics | null,
         })) as Array<{
           seat: number;
           name: string;
@@ -661,6 +686,7 @@ export function GameTable({
           approved: boolean;
           role: string;
           takenFaceCards: Card[];
+          cosmetics: PublicPlayerCosmetics | null;
         }>,
         playedCards: (s.playedCards || []) as Array<{ id: string; suit: Suit; rank: Rank }>,
         kitty: (s.kitty || []) as Card[],
@@ -721,6 +747,7 @@ export function GameTable({
           approved: boolean;
           role: string;
           takenFaceCards: Card[];
+          cosmetics: PublicPlayerCosmetics | null;
         }>,
         playedCards: [] as Array<{ id: string; suit: Suit; rank: Rank }>,
         kitty: [] as Card[],
@@ -782,6 +809,7 @@ export function GameTable({
             : (!c.revealedCall ? (idx === 0 && viewerHoldsCall ? '副官(秘密)' : '') : (c.deputy === idx ? '副官' : '連合軍')))
           : '',
         takenFaceCards: sortFaceCards(p.takenFaceCards),
+        cosmetics: null as PublicPlayerCosmetics | null,
       })),
       playedCards: comState.playedCards.map(pc => ({ id: pc.id, suit: pc.suit, rank: pc.rank })),
       kitty: ['auction', 'appeal-offer', 'appeal-response'].includes(comState.phase) ? comState.kitty : [],
@@ -1730,10 +1758,9 @@ export function GameTable({
           const selfActor = viewState.players[mySeat];
           const roleKind = getCanonicalRoleCardKind(ev.card, viewState.contract?.suit);
           if (roleKind && selfActor && !selfActor.bot) {
-            setActiveEffectCutIn({
-              kind: 'role_card',
+            triggerRoleCardEffect({
               key: Date.now() + Math.random(),
-              actorName: selfActor.name,
+              cardId: ev.card.id,
               roleKind,
               cardLabel: `${ev.card.suit}${ev.card.rank}`,
               equippedItemId: equippedCosmetics?.roleCardEffectId ?? null,
@@ -1746,13 +1773,12 @@ export function GameTable({
           const oppActor = viewState.players[ev.seat];
           const roleKind = getCanonicalRoleCardKind(ev.card, viewState.contract?.suit);
           if (roleKind && oppActor && !oppActor.bot) {
-            setActiveEffectCutIn({
-              kind: 'role_card',
+            triggerRoleCardEffect({
               key: Date.now() + Math.random(),
-              actorName: oppActor.name,
+              cardId: ev.card.id,
               roleKind,
               cardLabel: `${ev.card.suit}${ev.card.rank}`,
-              equippedItemId: null,
+              equippedItemId: oppActor.cosmetics?.roleCardEffectId ?? null,
             });
           }
         }
@@ -1767,7 +1793,10 @@ export function GameTable({
               key: Date.now() + Math.random(),
               actorName: depPlayer.name,
               callCardId: viewState.contract.call?.id || '',
-              equippedItemId: depSeat === mySeat ? (equippedCosmetics?.deputyRevealId ?? null) : null,
+              equippedItemId:
+                depSeat === mySeat
+                  ? (equippedCosmetics?.deputyRevealId ?? null)
+                  : (viewState.contract.deputyRevealId ?? null),
             });
           }
         }
@@ -1796,6 +1825,7 @@ export function GameTable({
     isPreviewMode,
     equippedCosmetics?.roleCardEffectId,
     equippedCosmetics?.deputyRevealId,
+    triggerRoleCardEffect,
   ]);
 
   // Cosmetic Effect: 17+ Bid Cut-in (only on live new bid for human player; COM skipped; skips initial load/reconnect)
@@ -1825,7 +1855,10 @@ export function GameTable({
             bidNum: h.num,
             bidSuit: h.suit,
             solo: Boolean(h.solo),
-            equippedItemId: h.player === mySeat ? (equippedCosmetics?.bidCutinId ?? null) : null,
+            equippedItemId:
+              h.player === mySeat
+                ? (equippedCosmetics?.bidCutinId ?? null)
+                : (bidder.cosmetics?.bidCutinId ?? null),
           });
         }
       }
@@ -1869,7 +1902,10 @@ export function GameTable({
         winnerName: napPlayer.name,
         suitLabel: `20${r.suit || ''}`,
         solo: Boolean(r.solo),
-        equippedVictoryMotionId: napSeat === mySeat ? (equippedCosmetics?.victoryMotionId ?? null) : null,
+        equippedVictoryMotionId:
+          napSeat === mySeat
+            ? (equippedCosmetics?.victoryMotionId ?? null)
+            : (napPlayer.cosmetics?.victoryMotionId ?? null),
       });
     }
   }, [
@@ -2342,8 +2378,8 @@ export function GameTable({
     onLeave();
   };
 
-  const handleSendStamp = (stamp: BankaraStamp) => {
-    if (!effectiveLoadoutIds.includes(stamp.id)) return;
+  const handleSendStamp = (rawId: string, stamp: BankaraStamp) => {
+    if (!effectiveLoadoutIds.includes(rawId)) return;
     const now = Date.now();
     if (now < stampCooldownUntil) return;
     setStampCooldownUntil(now + STAMP_COOLDOWN_MS);
@@ -2351,12 +2387,12 @@ export function GameTable({
     if (mode === 'online') {
       window.dispatchEvent(
         new CustomEvent('nap-ws-stamp-send', {
-          detail: { stampId: stamp.id, text: stamp.text },
+          detail: { stampId: rawId, text: stamp.text },
         }),
       );
     } else {
       const myName = viewState.players[mySeat]?.name || profile?.id || 'あなた';
-      triggerStampDisplay(mySeat, myName, stamp, now);
+      triggerStampDisplay(mySeat, myName, rawId, stamp, now);
     }
   };
 
@@ -2372,27 +2408,19 @@ export function GameTable({
       <VictoryMotion payload={activeVictoryMotion} onSkip={skipVictoryMotion} />
       <EffectCutIn payload={activeEffectCutIn} onSkip={skipEffectCutIn} />
 
-      {/* Non-blocking Bankara Voiced Stamp Cut-In Banner */}
+      {/* Non-blocking Stamp Cut-In (Image-only with sender name, <= 1.5s) */}
       {activeStampCutIn && (
         <div
           key={`${activeStampCutIn.seat}-${activeStampCutIn.at}`}
           role="status"
           aria-live="polite"
           data-testid="bankara-stamp-cutin"
-          className="bankara-cutin-banner fixed left-1/2 top-12 sm:top-14 z-50 pointer-events-none flex items-center gap-3 px-3.5 py-2 rounded-xl border-2 bg-gradient-to-r from-[#071813]/96 via-[#102e24]/96 to-[#071813]/96 shadow-[0_18px_40px_rgba(0,0,0,0.72)] max-w-[min(92vw,360px)]"
+          className="bankara-cutin-banner fixed left-1/2 top-12 sm:top-14 z-50 pointer-events-none flex items-center gap-2.5 px-3 py-1.5 rounded-xl border bg-[#071813]/92 shadow-[0_12px_28px_rgba(0,0,0,0.58)]"
           style={{ borderColor: activeStampCutIn.stamp.accentHex }}
         >
-          <StampArtwork stampId={activeStampCutIn.stamp.id} size="md" />
-          <div className="min-w-0 pr-1">
-            <div className="text-[10px] font-bold text-[#c7d7cf] leading-none truncate">
-              {activeStampCutIn.name}
-            </div>
-            <div
-              className="text-sm sm:text-base font-black tracking-wide leading-tight mt-0.5 truncate"
-              style={{ color: activeStampCutIn.stamp.accentHex }}
-            >
-              {activeStampCutIn.stamp.text}
-            </div>
+          <StampArtwork stampId={activeStampCutIn.stampId} size="lg" />
+          <div className="text-[11px] font-bold text-[#dce7e1] leading-tight pr-1 max-w-[110px] truncate">
+            {activeStampCutIn.name}
           </div>
         </div>
       )}
@@ -2597,7 +2625,7 @@ export function GameTable({
               </span>
             )}
             <span className="font-mono-num">
-              NAP軍 <strong className="text-[#83e3b4]">{napPointsTotal}</strong>/{viewState.contract.num}点
+              ナポレオン側 <strong className="text-[#83e3b4]">{napPointsTotal}</strong>/{viewState.contract.num}点
             </span>
             {viewState.revealedKitty.length > 0 && (
               <span className="inline-flex items-center gap-1">
@@ -2650,7 +2678,7 @@ export function GameTable({
             return (
               <div
                 key={idx}
-                className={`absolute z-10 ${seatWidthClass} px-2 sm:px-3 py-1.5 sm:py-2 rounded-lg border text-center transition-colors ${getSeatPositionClass(relSeat, isPlayLayout)} ${
+                className={`absolute ${seatStamps[idx] ? 'z-40' : 'z-10'} ${seatWidthClass} px-2 sm:px-3 py-1.5 sm:py-2 rounded-lg border text-center transition-colors ${getSeatPositionClass(relSeat, isPlayLayout)} ${
                   isAuctionHigh
                     ? 'bg-[#211d0f]/95 border-[#f4d78e] shadow-[0_0_18px_rgba(244,215,142,0.35)]'
                     : isActive
@@ -2681,14 +2709,9 @@ export function GameTable({
                     key={`${idx}-${seatStamps[idx].at}`}
                     role="status"
                     data-testid={`seat-stamp-${idx}`}
-                    className={`bankara-stamp-seat bankara-stamp-${seatStamps[idx].stamp.effect} absolute -top-11 left-1/2 z-40 flex items-center gap-1.5 px-2 py-1 rounded-lg border-2 bg-[#081d17]/95 text-[11px] font-black whitespace-nowrap shadow-[0_10px_24px_rgba(0,0,0,0.65)] pointer-events-none`}
-                    style={{
-                      borderColor: seatStamps[idx].stamp.accentHex,
-                      color: seatStamps[idx].stamp.accentHex,
-                    }}
+                    className={`bankara-stamp-seat bankara-stamp-${seatStamps[idx].stamp.effect} absolute -top-16 left-1/2 z-40 pointer-events-none`}
                   >
-                    <StampArtwork stampId={seatStamps[idx].stamp.id} size="xs" />
-                    <span>{seatStamps[idx].stamp.text}</span>
+                    <StampArtwork stampId={seatStamps[idx].stampId} size="lg" />
                   </div>
                 )}
                 {pl.takenFaceCards.length > 0 && (
@@ -2775,7 +2798,7 @@ export function GameTable({
                   )}
                 </div>
                 <div
-                  className={`rounded-[8px] transition-shadow ${
+                  className={`relative rounded-[8px] transition-shadow ${
                     isCurrentWin
                       ? 'ring-2 ring-[#f4d78e] shadow-[0_0_16px_rgba(244,215,142,0.45)]'
                       : 'ring-1'
@@ -2783,6 +2806,9 @@ export function GameTable({
                   style={!isCurrentWin ? { boxShadow: `0 0 0 1px ${seatColor}88` } : undefined}
                 >
                   <PlayingCard card={entry.card} size="sm" />
+                  {activeRoleCardEffect && activeRoleCardEffect.cardId === entry.card.id && (
+                    <RoleCardEffectOverlay payload={activeRoleCardEffect} />
+                  )}
                 </div>
               </div>
             );
@@ -3936,10 +3962,10 @@ export function GameTable({
                   </div>
                   <h2 className="font-display text-2xl font-bold text-white mt-0.5">
                     {viewState.result.allTakeLoss
-                      ? '全部取り負け'
+                      ? '20点全取り負け'
                       : viewState.result.made
-                        ? 'ナポレオン軍の勝利'
-                        : '連合軍の勝利'}
+                        ? 'ナポレオン側の勝ち'
+                        : '連合側の勝ち'}
                   </h2>
                   <p className="text-xs text-[#b5c7bd] mt-1">
                     {viewState.result.bid}{viewState.result.suit}
@@ -3972,7 +3998,7 @@ export function GameTable({
                     const napBonus = -3 * allyPenalty;
                     return (
                       <p className="mt-1.5 text-[11px] font-bold text-[#83e3b4] font-mono-num tabular-nums">
-                        高宣言ボーナス（{viewState.result.bid}勝）：ナポレオン +{napBonus}R / 連合軍 各{allyPenalty}R
+                        高宣言ボーナス（{viewState.result.bid}勝）：ナポレオン +{napBonus}R / 連合側 各{allyPenalty}R
                       </p>
                     );
                   })()}
@@ -4518,7 +4544,7 @@ export function GameTable({
             data-testid="bankara-stamp-menu"
             className="absolute bottom-full left-1 mb-2 z-40 w-[min(420px,94vw)] p-2.5 rounded-xl border border-[#e1bc70]/50 bg-[#071813]/98 shadow-[0_20px_50px_rgba(0,0,0,0.75)] backdrop-blur-md"
           >
-            {loadoutStamps.length === 0 ? (
+            {loadoutEntries.length === 0 ? (
               <div
                 data-testid="bankara-stamp-empty"
                 className="px-3 py-3 text-center text-xs text-[#b5c7bd] leading-relaxed"
@@ -4527,24 +4553,20 @@ export function GameTable({
               </div>
             ) : (
               <div className="grid grid-cols-2 gap-2" data-testid="bankara-stamp-grid">
-                {loadoutStamps.map(stamp => {
+                {loadoutEntries.map(({ rawId, stamp }) => {
                   const onCooldown = stampCooldownUntil > 0;
                   return (
                     <button
-                      key={stamp.id}
+                      key={rawId}
                       type="button"
                       disabled={onCooldown}
+                      aria-label={stamp.text}
+                      title={stamp.text}
                       data-testid={`bankara-stamp-option-${stamp.id}`}
-                      onClick={() => handleSendStamp(stamp)}
-                      className="group min-h-[48px] px-2 py-1.5 rounded-lg border border-white/12 bg-[#0e2a22] hover:border-[#e1bc70]/70 hover:bg-[#14392e] disabled:opacity-45 text-left flex items-center gap-2 transition-colors cursor-pointer min-w-0"
+                      onClick={() => handleSendStamp(rawId, stamp)}
+                      className="group min-h-[84px] p-1.5 rounded-xl border border-white/12 bg-[#0e2a22] hover:border-[#e1bc70]/70 hover:bg-[#14392e] disabled:opacity-45 flex items-center justify-center transition-colors cursor-pointer"
                     >
-                      <StampArtwork stampId={stamp.id} size="sm" />
-                      <span
-                        className="text-[11px] font-extrabold leading-snug break-words min-w-0"
-                        style={{ color: stamp.accentHex }}
-                      >
-                        {stamp.text}
-                      </span>
+                      <StampArtwork stampId={rawId} size="xl" />
                     </button>
                   );
                 })}

@@ -20,7 +20,7 @@ export function MatchRatingDetailPanel({
   currentRating,
 }: MatchRatingDetailPanelProps) {
   const myRow = rows.find(r => r.seat === mySeat) ?? rows[0] ?? null;
-  const hasAnyAbandon = rows.some(r => r.abandonPenalty !== 0);
+  const hasAnyAbandon = !isFriendMode && rows.some(r => r.abandonPenalty !== 0);
   const hasAnyCap = rows.some(r => r.capAdjustment !== 0);
 
   return (
@@ -85,7 +85,7 @@ export function MatchRatingDetailPanel({
                 {formatSignedInt(myRow.peakDelta)}
               </strong>
             </span>
-            {myRow.abandonPenalty !== 0 && (
+            {!isFriendMode && myRow.abandonPenalty !== 0 && (
               <>
                 <span className="text-[#6c867a]" aria-hidden="true">+</span>
                 <span>
