@@ -58,15 +58,20 @@ test('pastGames eliteTrophies validates bounded list <= 15 and declaration == 20
   assert.match(rulesText, /isValidElitePeakTrophy\(data\.eliteTrophies\[0\]\)/);
 });
 
-test('stampWallet enforces owner-only access, max +100pt reward delta, gacha-only -100pt pulls (no direct buy), and 4-slot loadout cap', () => {
+test('stampWallet enforces owner-only access, max +300pt reward delta, gacha-only -100pt pulls (no direct buy), and 4-slot loadout cap', () => {
   assert.ok(blueprint.firestore['/users/{uid}/stampWallet/{walletId}']);
+  const walletSection = rulesText.slice(rulesText.indexOf('match /stampWallet/{walletId}'));
   assert.match(rulesText, /match \/stampWallet\/\{walletId\}/);
-  assert.match(rulesText, /walletId == 'wallet'/);
+  assert.match(walletSection, /allow get: if isOwner\(uid\)/);
+  assert.match(walletSection, /allow list: if false;/);
+  assert.match(walletSection, /walletId == 'wallet'/);
   assert.match(rulesText, /function isValidStampWallet\(data, uid\)/);
   assert.match(rulesText, /data\.stampLoadoutIds\.size\(\) <= 4/);
   assert.match(rulesText, /data\.ownedItemIds\.size\(\) <= 331/);
   assert.match(rulesText, /data\.ownedStampIds\.hasAll\(\['hello', 'thanks', 'yoroshiku', 'otsukare'\]\)/);
-  assert.match(rulesText, /incoming\(\)\.points <= existing\(\)\.points \+ 100/);
+  assert.match(rulesText, /incoming\(\)\.points <= existing\(\)\.points \+ 300/);
+  assert.doesNotMatch(rulesText, /incoming\(\)\.points <= existing\(\)\.points \+ 100\b/);
+  assert.doesNotMatch(rulesText, /incoming\(\)\.points <= existing\(\)\.points \+ 301\b/);
   assert.doesNotMatch(rulesText, /incoming\(\)\.points == existing\(\)\.points - 300/);
   assert.match(rulesText, /incoming\(\)\.points == existing\(\)\.points - 100/);
 });

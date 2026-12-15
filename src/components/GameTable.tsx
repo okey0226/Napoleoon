@@ -97,11 +97,15 @@ import { StampArtwork } from './stampImages.tsx';
 import { VictoryMotion, type VictoryMotionPayload } from './VictoryMotion.tsx';
 import {
   EffectCutIn,
-  ROLE_CARD_EFFECT_DURATION_MS,
-  RoleCardEffectOverlay,
-  type RoleCardEffectPayload,
   type TableEffectCutInPayload,
 } from './EffectCutIn.tsx';
+import { RoleCardEffect } from './RoleCardEffect.tsx';
+import {
+  ROLE_CARD_EFFECT_DURATION_MS,
+  diffRoleCardEffect,
+  type RoleCardEffectTrigger,
+  type RoleCardTableSnapshot,
+} from '../utils/roleCardEffect.ts';
 import type { PublicPlayerCosmetics } from '../utils/onlineCosmetics.ts';
 import { PeakRankingView } from './PeakRankingView.tsx';
 import { MatchRatingDetailPanel } from './MatchRatingDetailPanel.tsx';
@@ -112,7 +116,6 @@ import {
   STAMP_COOLDOWN_MS,
   computePublicFaceTracker,
   findBankaraStamp,
-  getCanonicalRoleCardKind,
   type BankaraStamp,
 } from '../utils/rankedHelpers.ts';
 import {
@@ -272,16 +275,37 @@ export function GameTable({
   const [stampCooldownUntil, setStampCooldownUntil] = useState<number>(0);
   const [activeVictoryMotion, setActiveVictoryMotion] = useState<VictoryMotionPayload | null>(null);
   const [activeEffectCutIn, setActiveEffectCutIn] = useState<TableEffectCutInPayload | null>(null);
-  const [activeRoleCardEffect, setActiveRoleCardEffect] = useState<RoleCardEffectPayload | null>(null);
+  const [activeRoleCardEffect, setActiveRoleCardEffect] = useState<RoleCardEffectTrigger | null>(null);
+  const roleCardTimerRef = useRef<number | null>(null);
 
   const skipVictoryMotion = useCallback(() => setActiveVictoryMotion(null), []);
   const skipEffectCutIn = useCallback(() => setActiveEffectCutIn(null), []);
 
-  const triggerRoleCardEffect = useCallback((payload: RoleCardEffectPayload) => {
+  const clearRoleCardEffect = useCallback(() => {
+    if (roleCardTimerRef.current !== null) {
+      window.clearTimeout(roleCardTimerRef.current);
+      roleCardTimerRef.current = null;
+    }
+    setActiveRoleCardEffect(null);
+  }, []);
+
+  const triggerRoleCardEffect = useCallback((payload: RoleCardEffectTrigger) => {
+    if (roleCardTimerRef.current !== null) {
+      window.clearTimeout(roleCardTimerRef.current);
+      roleCardTimerRef.current = null;
+    }
     setActiveRoleCardEffect(payload);
-    window.setTimeout(() => {
+    roleCardTimerRef.current = window.setTimeout(() => {
+      roleCardTimerRef.current = null;
       setActiveRoleCardEffect(prev => (prev && prev.key === payload.key ? null : prev));
     }, ROLE_CARD_EFFECT_DURATION_MS);
+  }, []);
+
+  useEffect(() => () => {
+    if (roleCardTimerRef.current !== null) {
+      window.clearTimeout(roleCardTimerRef.current);
+      roleCardTimerRef.current = null;
+    }
   }, []);
 
   const effectiveLoadoutIds = useMemo(
@@ -1754,34 +1778,8 @@ export function GameTable({
         if (!alreadySnapped) {
           soundFX.playCardSnap();
         }
-        if (!isPreviewMode) {
-          const selfActor = viewState.players[mySeat];
-          const roleKind = getCanonicalRoleCardKind(ev.card, viewState.contract?.suit);
-          if (roleKind && selfActor && !selfActor.bot) {
-            triggerRoleCardEffect({
-              key: Date.now() + Math.random(),
-              cardId: ev.card.id,
-              roleKind,
-              cardLabel: `${ev.card.suit}${ev.card.rank}`,
-              equippedItemId: equippedCosmetics?.roleCardEffectId ?? null,
-            });
-          }
-        }
       } else if (ev.type === 'opponent-card-play') {
         soundFX.playOpponentCardPlay(ev.options);
-        if (!isPreviewMode) {
-          const oppActor = viewState.players[ev.seat];
-          const roleKind = getCanonicalRoleCardKind(ev.card, viewState.contract?.suit);
-          if (roleKind && oppActor && !oppActor.bot) {
-            triggerRoleCardEffect({
-              key: Date.now() + Math.random(),
-              cardId: ev.card.id,
-              roleKind,
-              cardLabel: `${ev.card.suit}${ev.card.rank}`,
-              equippedItemId: oppActor.cosmetics?.roleCardEffectId ?? null,
-            });
-          }
-        }
       } else if (ev.type === 'deputy-reveal') {
         soundFX.playRevealDeputy();
         if (!isPreviewMode && viewState.contract && !viewState.contract.solo && viewState.contract.revealedCall) {
@@ -1823,9 +1821,69 @@ export function GameTable({
     viewState.players,
     viewState.myHand,
     isPreviewMode,
-    equippedCosmetics?.roleCardEffectId,
     equippedCosmetics?.deputyRevealId,
+  ]);
+
+  // Decoupled visual Role Card Effect detector (uses ONLY public trick & seat info; skips COM & reconnect replays)
+  const prevRoleEffectSnapshotRef = useRef<RoleCardTableSnapshot | null>(null);
+  const emittedRoleCardKeysRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (isPreviewMode) return;
+    if (mode === 'online' && !onlineSession?.state) return;
+    const sessionKey = mode === 'online' ? `online:${onlineSession?.matchId || 'none'}` : `com:${comMatchIdRef.current}`;
+    const prevSnap = prevRoleEffectSnapshotRef.current;
+    if (
+      !prevSnap ||
+      prevSnap.sessionKey !== sessionKey ||
+      prevSnap.round !== viewState.round ||
+      prevSnap.dealSeq !== viewState.dealSeq
+    ) {
+      emittedRoleCardKeysRef.current.clear();
+    }
+
+    const nextRoleSnapshot: RoleCardTableSnapshot = {
+      sessionKey,
+      round: viewState.round,
+      dealSeq: viewState.dealSeq,
+      phase: viewState.phase,
+      trickNo: viewState.trickNo,
+      trick: viewState.trick,
+      contractSuit: viewState.contract?.suit,
+      players: viewState.players.map(p => ({
+        seat: p.seat,
+        bot: p.bot,
+        abandoned: p.abandoned,
+        cosmetics: p.cosmetics ? { roleCardEffectId: p.cosmetics.roleCardEffectId } : null,
+      })),
+      mySeat,
+      myEquippedRoleCardId: equippedCosmetics?.roleCardEffectId ?? null,
+    };
+
+    const outcome = diffRoleCardEffect(prevSnap, nextRoleSnapshot, emittedRoleCardKeysRef.current);
+    prevRoleEffectSnapshotRef.current = nextRoleSnapshot;
+
+    if (outcome.trigger) {
+      emittedRoleCardKeysRef.current.add(outcome.trigger.key);
+      triggerRoleCardEffect(outcome.trigger);
+    } else if (outcome.shouldClear) {
+      clearRoleCardEffect();
+    }
+  }, [
+    isPreviewMode,
+    mode,
+    onlineSession?.state,
+    onlineSession?.matchId,
+    viewState.round,
+    viewState.dealSeq,
+    viewState.phase,
+    viewState.trickNo,
+    viewState.trick,
+    viewState.contract?.suit,
+    viewState.players,
+    mySeat,
+    equippedCosmetics?.roleCardEffectId,
     triggerRoleCardEffect,
+    clearRoleCardEffect,
   ]);
 
   // Cosmetic Effect: 17+ Bid Cut-in (only on live new bid for human player; COM skipped; skips initial load/reconnect)
@@ -2773,6 +2831,18 @@ export function GameTable({
           });
         })()}
 
+        {/* Centered Non-blocking Role Card Effect (strictly below trick cards z-20, above felt) */}
+        {activeRoleCardEffect && (
+          <div className="pointer-events-none absolute left-1/2 top-[47%] sm:top-[48%] -translate-x-1/2 -translate-y-1/2 z-[15]">
+            <RoleCardEffect
+              roleKind={activeRoleCardEffect.roleKind}
+              suit={activeRoleCardEffect.suit}
+              equippedItemId={activeRoleCardEffect.equippedItemId}
+              effectKey={activeRoleCardEffect.key}
+            />
+          </div>
+        )}
+
         {/* Center Trick Cards — Each card labeled with seat color, player name, lead & current winner state */}
         <div className="absolute inset-0 pointer-events-none z-20">
           {viewState.trick.map((entry, trickIdx) => {
@@ -2806,9 +2876,6 @@ export function GameTable({
                   style={!isCurrentWin ? { boxShadow: `0 0 0 1px ${seatColor}88` } : undefined}
                 >
                   <PlayingCard card={entry.card} size="sm" />
-                  {activeRoleCardEffect && activeRoleCardEffect.cardId === entry.card.id && (
-                    <RoleCardEffectOverlay payload={activeRoleCardEffect} />
-                  )}
                 </div>
               </div>
             );
@@ -3894,7 +3961,7 @@ export function GameTable({
                             data-testid="match-reward-points"
                             className="inline-block px-2 py-0.5 rounded-md border border-[#83e3b4]/55 bg-[#0f3529] text-[11px] font-extrabold text-[#9cf0c5]"
                           >
-                            +{lastEarnedRewardPoints.points}ポイント獲得！
+                            +{lastEarnedRewardPoints.points}ポイント
                           </div>
                         )}
                     </div>

@@ -7,41 +7,50 @@ import {
   canSendStamp,
   computeMatchPointReward,
   createInitialStampWallet,
+  enqueuePendingPointClaim,
   equipCosmetic,
   getEffectiveOwnedGachaIds,
   isStampIdOwnedByWallet,
   normalizeStampWallet,
+  removePendingPointClaim,
   updateStampLoadout,
 } from './stampWallet.ts';
 
-test('computeMatchPointReward respects ranked/friend/com placements, guests, and abandons', () => {
-  assert.equal(computeMatchPointReward({ mode: 'ranked', myPlacement: 1 }), 100);
-  assert.equal(computeMatchPointReward({ mode: 'ranked', myPlacement: 2 }), 50);
-  assert.equal(computeMatchPointReward({ mode: 'ranked', myPlacement: 3 }), 0);
+test('computeMatchPointReward respects ranked (300/200/100/0), friend (100/0), com (100/0), ties, guests, and abandons', () => {
+  assert.equal(computeMatchPointReward({ mode: 'ranked', myPlacement: 1 }), 300);
+  assert.equal(computeMatchPointReward({ mode: 'ranked', myPlacement: 2 }), 200);
+  assert.equal(computeMatchPointReward({ mode: 'ranked', myPlacement: 3 }), 100);
+  assert.equal(computeMatchPointReward({ mode: 'ranked', myPlacement: 4 }), 0);
   assert.equal(computeMatchPointReward({ mode: 'ranked', myPlacement: 5 }), 0);
 
-  assert.equal(computeMatchPointReward({ mode: 'com', myPlacement: 1 }), 50);
+  // Shared tied placements receive full placement tier (no splitting)
+  assert.equal(computeMatchPointReward({ mode: 'ranked', myPlacement: 1 }), 300);
+  assert.equal(computeMatchPointReward({ mode: 'ranked', myPlacement: 3 }), 100);
+
+  assert.equal(computeMatchPointReward({ mode: 'com', myPlacement: 1 }), 100);
   assert.equal(computeMatchPointReward({ mode: 'com', myPlacement: 2 }), 0);
 
-  assert.equal(computeMatchPointReward({ mode: 'friend', myPlacement: 1 }), 50);
+  assert.equal(computeMatchPointReward({ mode: 'friend', myPlacement: 1 }), 100);
   assert.equal(computeMatchPointReward({ mode: 'friend', myPlacement: 2 }), 0);
 
   assert.equal(computeMatchPointReward({ mode: 'ranked', myPlacement: 1, abandoned: true }), 0);
   assert.equal(computeMatchPointReward({ mode: 'com', myPlacement: 1, abandoned: true }), 0);
+  assert.equal(computeMatchPointReward({ mode: 'friend', myPlacement: 1, abandoned: true }), 0);
   assert.equal(computeMatchPointReward({ mode: 'ranked', myPlacement: 1, isGuest: true }), 0);
   assert.equal(computeMatchPointReward({ mode: 'friend', myPlacement: 1, isGuest: true }), 0);
+  assert.equal(computeMatchPointReward({ mode: 'com', myPlacement: 1, isGuest: true }), 0);
 });
 
-test('applyMatchReward is idempotent per matchKey', () => {
+test('applyMatchReward is idempotent per matchKey and pending point claims deduplicate cleanly', () => {
   const w0 = createInitialStampWallet('user-1');
   const r1 = applyMatchReward(w0, {
     matchKey: 'online-match-abc',
     mode: 'ranked',
     myPlacement: 1,
   });
-  assert.equal(r1.grantedPoints, 100);
+  assert.equal(r1.grantedPoints, 300);
   assert.equal(r1.alreadyClaimed, false);
-  assert.equal(r1.nextWallet.points, 100);
+  assert.equal(r1.nextWallet.points, 300);
 
   const r2 = applyMatchReward(r1.nextWallet, {
     matchKey: 'online-match-abc',
@@ -50,7 +59,33 @@ test('applyMatchReward is idempotent per matchKey', () => {
   });
   assert.equal(r2.grantedPoints, 0);
   assert.equal(r2.alreadyClaimed, true);
-  assert.equal(r2.nextWallet.points, 100);
+  assert.equal(r2.nextWallet.points, 300);
+
+  const r3 = applyMatchReward(r2.nextWallet, {
+    matchKey: 'online-match-def',
+    mode: 'ranked',
+    myPlacement: 3,
+  });
+  assert.equal(r3.grantedPoints, 100);
+  assert.equal(r3.nextWallet.points, 400);
+
+  let q = enqueuePendingPointClaim([], {
+    uid: 'user-1',
+    matchKey: 'online-match-abc',
+    mode: 'ranked',
+    myPlacement: 1,
+    createdAt: 1000,
+  });
+  q = enqueuePendingPointClaim(q, {
+    uid: 'user-1',
+    matchKey: 'online-match-abc',
+    mode: 'ranked',
+    myPlacement: 1,
+    createdAt: 2000,
+  });
+  assert.equal(q.length, 1);
+  q = removePendingPointClaim(q, 'user-1', 'online-match-abc');
+  assert.equal(q.length, 0);
 });
 
 test('non-starter stamps unlock via gacha ownedItemIds and respect legacy ownedStampIds without duplicates', () => {

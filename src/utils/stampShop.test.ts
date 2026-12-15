@@ -13,16 +13,18 @@ import {
   GACHA_TOTAL_ITEMS,
   RANKED_FIRST_POINTS,
   RANKED_SECOND_POINTS,
+  RANKED_THIRD_POINTS,
   SHOP_STAMPS,
   STAMP_LOADOUT_MAX,
   findGachaItemById,
 } from './stampShop.ts';
 
 test('economy constants enforce gacha-only distribution with 331 total items', () => {
-  assert.equal(RANKED_FIRST_POINTS, 100);
-  assert.equal(RANKED_SECOND_POINTS, 50);
-  assert.equal(COM_WIN_POINTS, 50);
-  assert.equal(FRIEND_WIN_POINTS, 50);
+  assert.equal(RANKED_FIRST_POINTS, 300);
+  assert.equal(RANKED_SECOND_POINTS, 200);
+  assert.equal(RANKED_THIRD_POINTS, 100);
+  assert.equal(COM_WIN_POINTS, 100);
+  assert.equal(FRIEND_WIN_POINTS, 100);
   assert.equal(GACHA_PULL_COST, 100);
   assert.equal(STAMP_LOADOUT_MAX, 4);
   assert.equal(GACHA_TOTAL_ITEMS, 331);

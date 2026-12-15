@@ -6,7 +6,8 @@ import {
   sanitizeEquippedCosmetics,
   toPublicPlayerCosmetics,
 } from './onlineCosmetics.ts';
-import { EFFECT_CUTIN_DURATION_MS, ROLE_CARD_EFFECT_DURATION_MS } from '../components/EffectCutIn.tsx';
+import { EFFECT_CUTIN_DURATION_MS } from '../components/EffectCutIn.tsx';
+import { ROLE_CARD_EFFECT_DURATION_MS } from './roleCardEffect.ts';
 import { VICTORY_MOTION_DURATION_MS } from '../components/VictoryMotion.tsx';
 
 test('friend matches exclude all seats from abandon penalty even if disconnected or abandoned', () => {

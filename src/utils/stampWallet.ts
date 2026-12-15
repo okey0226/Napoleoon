@@ -5,6 +5,7 @@ import {
   GACHA_PULL_COST,
   RANKED_FIRST_POINTS,
   RANKED_SECOND_POINTS,
+  RANKED_THIRD_POINTS,
   STAMP_LOADOUT_MAX,
   findGachaItemById,
   getShopStampEntry,
@@ -178,6 +179,7 @@ export function computeMatchPointReward(input: ComputeMatchRewardInput): number 
   if (input.mode === 'ranked') {
     if (input.myPlacement === 1) return RANKED_FIRST_POINTS;
     if (input.myPlacement === 2) return RANKED_SECOND_POINTS;
+    if (input.myPlacement === 3) return RANKED_THIRD_POINTS;
     return 0;
   }
   if (input.mode === 'com') {
@@ -315,3 +317,77 @@ export function equipCosmetic(
   }
   return { ok: true, nextWallet: next };
 }
+
+export interface PendingPointClaim {
+  uid: string;
+  matchKey: string;
+  mode: 'com' | 'ranked' | 'friend';
+  myPlacement: number;
+  createdAt: number;
+}
+
+export const PENDING_POINT_CLAIMS_STORAGE_KEY = 'nap_pending_point_claims_v1';
+const MAX_PENDING_POINT_CLAIMS = 50;
+
+export function enqueuePendingPointClaim(
+  queue: readonly PendingPointClaim[],
+  item: PendingPointClaim,
+): PendingPointClaim[] {
+  const uid = (item.uid || '').trim();
+  const matchKey = (item.matchKey || '').trim();
+  if (!uid || !matchKey) return [...queue];
+  const exists = queue.some(entry => entry.uid === uid && entry.matchKey === matchKey);
+  if (exists) return [...queue];
+  return [...queue, { ...item, uid, matchKey }].slice(-MAX_PENDING_POINT_CLAIMS);
+}
+
+export function removePendingPointClaim(
+  queue: readonly PendingPointClaim[],
+  uid: string,
+  matchKey: string,
+): PendingPointClaim[] {
+  return queue.filter(entry => !(entry.uid === uid && entry.matchKey === matchKey));
+}
+
+export function loadPendingPointClaims(storage?: Storage | null): PendingPointClaim[] {
+  const target = storage !== undefined ? storage : (typeof localStorage !== 'undefined' ? localStorage : null);
+  if (!target) return [];
+  try {
+    const raw = target.getItem(PENDING_POINT_CLAIMS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (x): x is PendingPointClaim =>
+          Boolean(x) &&
+          typeof x.uid === 'string' &&
+          x.uid.length > 0 &&
+          typeof x.matchKey === 'string' &&
+          x.matchKey.length > 0 &&
+          (x.mode === 'com' || x.mode === 'ranked' || x.mode === 'friend') &&
+          Number.isInteger(x.myPlacement) &&
+          x.myPlacement >= 1 &&
+          x.myPlacement <= 5,
+      )
+      .slice(-MAX_PENDING_POINT_CLAIMS);
+  } catch {
+    return [];
+  }
+}
+
+export function savePendingPointClaims(
+  queue: readonly PendingPointClaim[],
+  storage?: Storage | null,
+): void {
+  const target = storage !== undefined ? storage : (typeof localStorage !== 'undefined' ? localStorage : null);
+  if (!target) return;
+  try {
+    if (queue.length === 0) {
+      target.removeItem(PENDING_POINT_CLAIMS_STORAGE_KEY);
+    } else {
+      target.setItem(PENDING_POINT_CLAIMS_STORAGE_KEY, JSON.stringify(queue.slice(-MAX_PENDING_POINT_CLAIMS)));
+    }
+  } catch {}
+}
+

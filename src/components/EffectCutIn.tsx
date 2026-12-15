@@ -1,9 +1,7 @@
 import { useEffect } from 'react';
 import { findGachaItemById } from '../utils/stampShop.ts';
-import type { RoleCardVisualKind } from '../utils/rankedHelpers.ts';
 
 export const EFFECT_CUTIN_DURATION_MS = 1150;
-export const ROLE_CARD_EFFECT_DURATION_MS = 750;
 
 export type TableEffectCutInPayload =
   | {
@@ -22,14 +20,6 @@ export type TableEffectCutInPayload =
       callCardId: string;
       equippedItemId: string | null;
     };
-
-export interface RoleCardEffectPayload {
-  key: number;
-  cardId: string;
-  roleKind: RoleCardVisualKind;
-  cardLabel: string;
-  equippedItemId: string | null;
-}
 
 export function EffectCutIn({
   payload,
@@ -92,39 +82,6 @@ export function EffectCutIn({
           </div>
         </div>
       </div>
-    </div>
-  );
-}
-
-const ROLE_CARD_LABELS: Record<RoleCardVisualKind, string> = {
-  mighty: 'マイティ',
-  seij: '正J',
-  uraj: '裏J',
-};
-
-export function RoleCardEffectOverlay({ payload }: { payload: RoleCardEffectPayload }) {
-  const item = payload.equippedItemId ? findGachaItemById(payload.equippedItemId) : null;
-  const accent = item?.accentHex || '#ffe078';
-  const label = `${ROLE_CARD_LABELS[payload.roleKind]} ${payload.cardLabel}`;
-
-  return (
-    <div
-      key={payload.key}
-      role="status"
-      aria-live="polite"
-      data-testid="effect-cutin-role_card"
-      className="pointer-events-none absolute -inset-2.5 z-30 rounded-xl flex items-end justify-center"
-      style={{
-        boxShadow: `0 0 0 2px ${accent}cc, 0 0 14px ${accent}80`,
-        background: `radial-gradient(circle, ${accent}22 0%, transparent 72%)`,
-      }}
-    >
-      <span
-        className="translate-y-2 px-1.5 py-[2px] rounded bg-[#071813]/95 border text-[9px] font-bold whitespace-nowrap shadow"
-        style={{ borderColor: accent, color: accent }}
-      >
-        {label}
-      </span>
     </div>
   );
 }

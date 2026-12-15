@@ -34,7 +34,12 @@ import { FREE_STAMP_IDS } from './utils/rankedHelpers.ts';
 import {
   computeMatchPointReward,
   createInitialStampWallet,
+  enqueuePendingPointClaim,
+  loadPendingPointClaims,
+  removePendingPointClaim,
+  savePendingPointClaims,
   updateStampLoadout,
+  type PendingPointClaim,
   type StampWallet,
 } from './utils/stampWallet.ts';
 import type { CosmeticSlot, GachaCatalogItem } from './utils/stampShop.ts';
@@ -217,6 +222,7 @@ export default function App() {
   pastGamesRef.current = pastGames;
   const pendingPastGamesRef = useRef<PendingPastGameRecord[]>([]);
   const pendingOutcomesRef = useRef<PendingOutcomeRecord[]>([]);
+  const pendingPointClaimsRef = useRef<PendingPointClaim[]>([]);
   const flushingSyncRef = useRef(false);
   const [logs, setLogs] = useState<GameLogItem[]>([]);
   const [muted, setMuted] = useState<boolean>(() => soundFX.isMuted());
@@ -402,6 +408,29 @@ export default function App() {
           break;
         }
       }
+
+      let pendingClaims = pendingPointClaimsRef.current.length > 0
+        ? pendingPointClaimsRef.current
+        : loadPendingPointClaims();
+      for (const claim of pendingClaims.filter(c => c.uid === uid)) {
+        try {
+          const res = await claimMatchPointsTx(uid, {
+            matchKey: claim.matchKey,
+            mode: claim.mode,
+            myPlacement: claim.myPlacement,
+            isGuest: false,
+          });
+          setStampWallet(res.wallet);
+          if (res.grantedPoints > 0) {
+            setLastMatchReward({ matchKey: claim.matchKey, points: res.grantedPoints });
+          }
+          pendingClaims = removePendingPointClaim(pendingClaims, uid, claim.matchKey);
+          pendingPointClaimsRef.current = pendingClaims;
+          savePendingPointClaims(pendingClaims);
+        } catch {
+          break;
+        }
+      }
     } finally {
       flushingSyncRef.current = false;
     }
@@ -410,6 +439,7 @@ export default function App() {
   // Hydrate durable IndexedDB stats & match history on mount
   useEffect(() => {
     let cancelled = false;
+    pendingPointClaimsRef.current = loadPendingPointClaims();
     void Promise.all([
       loadDurablePastGames(),
       loadDurableGuestComStats(),
@@ -477,6 +507,9 @@ export default function App() {
       if (!user) {
         setProfile(null);
         setStampWallet(null);
+        setLastMatchReward(null);
+        pendingPointClaimsRef.current = [];
+        savePendingPointClaims([]);
         setNotificationSettings(null);
         setAuthLoading(false);
         return;
@@ -1305,12 +1338,28 @@ export default function App() {
           })
             .then(res => {
               setStampWallet(res.wallet);
+              pendingPointClaimsRef.current = removePendingPointClaim(
+                pendingPointClaimsRef.current,
+                uid,
+                enrichedRec.id,
+              );
+              savePendingPointClaims(pendingPointClaimsRef.current);
               if (res.grantedPoints > 0) {
                 setLastMatchReward({ matchKey: enrichedRec.id, points: res.grantedPoints });
-                showToast(`+${res.grantedPoints}ポイント獲得！`);
+                showToast(`+${res.grantedPoints}ポイント`);
               }
             })
-            .catch(() => {});
+            .catch(() => {
+              pendingPointClaimsRef.current = enqueuePendingPointClaim(pendingPointClaimsRef.current, {
+                uid,
+                matchKey: enrichedRec.id,
+                mode: enrichedRec.mode,
+                myPlacement: enrichedRec.myPlacement,
+                createdAt: Date.now(),
+              });
+              savePendingPointClaims(pendingPointClaimsRef.current);
+              showToast('ポイント付与の通信に失敗しました（接続復帰後に再試行します）');
+            });
         }
       }
     } else if (enrichedRec.mode === 'com') {
@@ -1722,6 +1771,9 @@ export default function App() {
             onLogout={() => {
               setProfile(null);
               setStampWallet(null);
+              setLastMatchReward(null);
+              pendingPointClaimsRef.current = [];
+              savePendingPointClaims([]);
               setNotificationSettings(null);
               showToast('ログアウトしました');
             }}

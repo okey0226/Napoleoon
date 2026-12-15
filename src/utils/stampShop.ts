@@ -1,9 +1,10 @@
 import { BANKARA_STAMPS, FREE_STAMP_IDS, type BankaraStamp } from './rankedHelpers.ts';
 
-export const RANKED_FIRST_POINTS = 100;
-export const RANKED_SECOND_POINTS = 50;
-export const COM_WIN_POINTS = 50;
-export const FRIEND_WIN_POINTS = 50;
+export const RANKED_FIRST_POINTS = 300;
+export const RANKED_SECOND_POINTS = 200;
+export const RANKED_THIRD_POINTS = 100;
+export const COM_WIN_POINTS = 100;
+export const FRIEND_WIN_POINTS = 100;
 
 export const GACHA_PULL_COST = 100;
 export const STAMP_LOADOUT_MAX = 4;

@@ -347,13 +347,13 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (
-            // Action 1: Record completed match point reward (max +100pt per update)
+            // Action 1: Record completed match point reward (max +300pt per update)
             (
               incoming().diff(existing()).affectedKeys().hasOnly([
                 'points', 'totalEarnedPoints', 'claimedMatchIds', 'updatedAt'
               ])
               && incoming().points > existing().points
-              && incoming().points <= existing().points + 100
+              && incoming().points <= existing().points + 300
               && incoming().totalEarnedPoints == existing().totalEarnedPoints + (incoming().points - existing().points)
               && incoming().claimedMatchIds.size() >= existing().claimedMatchIds.size()
             )

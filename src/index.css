@@ -534,6 +534,44 @@
   overflow: hidden;
 }
 
+@keyframes role-card-enter-subtle {
+  0% {
+    opacity: 0;
+    transform: scale(0.94);
+  }
+  18% {
+    opacity: 1;
+    transform: scale(1.04);
+  }
+  78% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(0.98);
+  }
+}
+
+@keyframes role-card-reduced-fade {
+  0% {
+    opacity: 0;
+  }
+  16% {
+    opacity: 1;
+  }
+  82% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+.role-card-effect-enter {
+  animation: role-card-enter-subtle 750ms ease-out both;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .ace-float,
   .card-enter,
@@ -550,6 +588,10 @@
   .bankara-cutin-banner,
   .bankara-cutin-banner::after {
     animation: none !important;
+  }
+  .role-card-effect-enter {
+    animation: role-card-reduced-fade 750ms linear both !important;
+    transform: none !important;
   }
   .btn-gold-cta,
   .btn-gold-cta::after,

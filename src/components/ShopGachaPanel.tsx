@@ -40,11 +40,14 @@ import { StampArtwork } from './stampImages.tsx';
 import { PlayingCard } from './PlayingCard.tsx';
 import {
   EffectCutIn,
-  ROLE_CARD_EFFECT_DURATION_MS,
-  RoleCardEffectOverlay,
-  type RoleCardEffectPayload,
   type TableEffectCutInPayload,
 } from './EffectCutIn.tsx';
+import { RoleCardEffect } from './RoleCardEffect.tsx';
+import {
+  ROLE_CARD_EFFECT_DURATION_MS,
+  type RoleCardVisualKind,
+} from '../utils/roleCardEffect.ts';
+import type { Suit } from '../game/constants.ts';
 import { VictoryMotion, type VictoryMotionPayload } from './VictoryMotion.tsx';
 
 export type ShopSubTab = 'shop' | 'gacha' | 'wardrobe';
@@ -108,7 +111,13 @@ export function ShopGachaPanel({
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [previewVictory, setPreviewVictory] = useState<VictoryMotionPayload | null>(null);
   const [previewCutin, setPreviewCutin] = useState<TableEffectCutInPayload | null>(null);
-  const [previewRoleCard, setPreviewRoleCard] = useState<RoleCardEffectPayload | null>(null);
+  const [previewRoleCard, setPreviewRoleCard] = useState<{
+    key: number;
+    roleKind: RoleCardVisualKind;
+    suit: Suit;
+    equippedItemId: string | null;
+  } | null>(null);
+  const [previewRoleSample, setPreviewRoleSample] = useState<'mighty' | 'seij'>('mighty');
 
   const effectiveOwnedGachaIds = useMemo(
     () => getEffectiveOwnedGachaIds(effectiveWallet),
@@ -241,14 +250,12 @@ export function ShopGachaPanel({
         equippedItemId: itemId,
       });
     } else if (slot === 'role_card') {
-      const payload: RoleCardEffectPayload = {
+      setPreviewRoleCard({
         key,
-        cardId: '♠A',
-        roleKind: 'mighty',
-        cardLabel: '♠A',
+        roleKind: previewRoleSample,
+        suit: previewRoleSample === 'mighty' ? '♠' : '♥',
         equippedItemId: itemId,
-      };
-      setPreviewRoleCard(payload);
+      });
       window.setTimeout(() => {
         setPreviewRoleCard(prev => (prev && prev.key === key ? null : prev));
       }, ROLE_CARD_EFFECT_DURATION_MS);
@@ -586,7 +593,7 @@ export function ShopGachaPanel({
                 <li>・1回 <strong className="text-[#f4d78e] font-mono-num">{GACHA_PULL_COST}pt</strong></li>
                 <li>・所持済みの景品は排出されません</li>
                 <li>・天井はありません</li>
-                <li className="text-[#9eb2a7]">・ポイント獲得：レート戦 1位100pt / 2位50pt・COM戦 1位50pt・友人戦 1位50pt</li>
+                <li className="text-[#9eb2a7]">・ポイント獲得：レート戦 1位300pt / 2位200pt / 3位100pt・COM戦 1位100pt・友人戦 1位100pt</li>
               </ul>
             </div>
 
@@ -677,10 +684,38 @@ export function ShopGachaPanel({
                 <PlayingCard card={{ suit: '♠', rank: 'A' }} faceDown size="lg" />
               </div>
             ) : wardrobeSlot === 'role_card' ? (
-              <div className="flex items-center gap-4 shrink-0">
-                <div className="relative inline-flex">
-                  <PlayingCard card={{ suit: '♠', rank: 'A' }} size="sm" />
-                  {previewRoleCard && <RoleCardEffectOverlay payload={previewRoleCard} />}
+              <div className="flex flex-wrap items-center gap-3 shrink-0">
+                <div className="flex rounded-lg border border-white/15 bg-[#061511] p-0.5 text-[11px] font-bold">
+                  <button
+                    type="button"
+                    onClick={() => setPreviewRoleSample('mighty')}
+                    className={`px-2 py-1 rounded-md cursor-pointer ${
+                      previewRoleSample === 'mighty' ? 'bg-[#e1bc70] text-[#0c2019]' : 'text-[#b5c7bd]'
+                    }`}
+                  >
+                    ♠A
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewRoleSample('seij')}
+                    className={`px-2 py-1 rounded-md cursor-pointer ${
+                      previewRoleSample === 'seij' ? 'bg-[#e1bc70] text-[#0c2019]' : 'text-[#b5c7bd]'
+                    }`}
+                  >
+                    ♥J
+                  </button>
+                </div>
+                <div className="relative w-24 h-28 rounded-xl border border-[#d7ebd9]/20 bg-[#0b4836] flex items-center justify-center">
+                  {previewRoleCard ? (
+                    <RoleCardEffect
+                      roleKind={previewRoleCard.roleKind}
+                      suit={previewRoleCard.suit}
+                      equippedItemId={previewRoleCard.equippedItemId}
+                      effectKey={previewRoleCard.key}
+                    />
+                  ) : (
+                    <span className="text-[10px] text-[#9eb2a7]">場中央</span>
+                  )}
                 </div>
                 <button
                   type="button"
