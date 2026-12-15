@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { findGachaItemById } from '../utils/stampShop.ts';
+import { findGachaItemById, isCosmeticSlotItem } from '../utils/stampShop.ts';
 
 export const EFFECT_CUTIN_DURATION_MS = 1150;
 
@@ -36,9 +36,14 @@ export function EffectCutIn({
 
   if (!payload) return null;
 
-  const item = payload.equippedItemId ? findGachaItemById(payload.equippedItemId) : null;
-  const accent = item?.accentHex || (payload.kind === 'deputy_reveal' ? '#83e3b4' : '#70b8ff');
-  const secondary = item?.secondaryHex || '#0f2035';
+  const expectedSlot = payload.kind === 'bid_cutin' ? 'bid_cutin' : 'deputy_reveal';
+  const item =
+    payload.equippedItemId && isCosmeticSlotItem(payload.equippedItemId, expectedSlot)
+      ? findGachaItemById(payload.equippedItemId)
+      : null;
+  if (!item) return null;
+  const accent = item.accentHex || (payload.kind === 'deputy_reveal' ? '#83e3b4' : '#70b8ff');
+  const secondary = item.secondaryHex || '#0f2035';
   const reducedMotion =
     typeof window !== 'undefined' &&
     typeof window.matchMedia === 'function' &&

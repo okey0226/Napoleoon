@@ -363,7 +363,15 @@ export const GACHA_CATALOG: readonly GachaCatalogItem[] = [
   ...buildSequentialItems('vm', 'victory_motion', { normal: 18, rare: 9, jackpot: 3 }, VICTORY_PRESETS, VICTORY_VARIANTS), // 30
   ...buildSequentialItems('bc', 'bid_cutin', { normal: 18, rare: 9, jackpot: 3 }, CUTIN_PRESETS, CUTIN_VARIANTS), // 30
   ...buildSequentialItems('dr', 'deputy_reveal', { normal: 15, rare: 7, jackpot: 3 }, DEPUTY_PRESETS, DEPUTY_VARIANTS), // 25
-  ...buildSequentialItems('rc', 'role_card', { normal: 12, rare: 6, jackpot: 2 }, ROLE_CARD_PRESETS, ROLE_CARD_VARIANTS), // 20
+  ...buildSequentialItems('rc', 'role_card', { normal: 12, rare: 6, jackpot: 2 }, ROLE_CARD_PRESETS, ROLE_CARD_VARIANTS).map((item, idx) =>
+    idx === 0
+      ? {
+          ...item,
+          name: '基本（♠・王子）',
+          description: 'マイティの♠と役Jの王子の基本演出',
+        }
+      : item,
+  ), // 20
 ];
 
 const CATALOG_BY_ID = new Map<string, GachaCatalogItem>(GACHA_CATALOG.map(item => [item.id, item]));

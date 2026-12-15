@@ -164,3 +164,21 @@ test('gacha pull + cosmetic equip + normalization enforce ownership & category s
   const equipWrongSlot = equipCosmetic(testW, 'card_back', 'cs_01');
   assert.equal(equipWrongSlot.ok, false);
 });
+
+test('initial wallet owns only 4 starter stamps, 0 gacha items (including rc_01), and all equipped IDs are null', () => {
+  const init = createInitialStampWallet('fresh-user');
+  assert.equal(init.points, 0);
+  assert.deepEqual(init.ownedStampIds, [...FREE_STAMP_IDS]);
+  assert.deepEqual(init.stampLoadoutIds, [...FREE_STAMP_IDS]);
+  assert.deepEqual(init.ownedItemIds, []);
+  assert.equal(init.equippedCardSurfaceId, null);
+  assert.equal(init.equippedCardBackId, null);
+  assert.equal(init.equippedVictoryMotionId, null);
+  assert.equal(init.equippedBidCutinId, null);
+  assert.equal(init.equippedDeputyRevealId, null);
+  assert.equal(init.equippedRoleCardEffectId, null);
+
+  // Equipping unowned basic role_card motif rc_01 is rejected until unlocked via gacha
+  const unownedEquip = equipCosmetic(init, 'role_card', 'rc_01');
+  assert.equal(unownedEquip.ok, false);
+});

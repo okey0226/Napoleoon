@@ -658,96 +658,110 @@ export function ShopGachaPanel({
           </div>
 
           {/* Interactive preview stage */}
-          <section className="game-panel-surface p-5 rounded-2xl border border-[#e1bc70]/35 flex flex-col sm:flex-row items-center justify-between gap-4">
-            <div>
-              <h4 className="text-sm font-bold text-white">
-                {COSMETIC_SLOTS.find(s => s.slot === wardrobeSlot)?.label} のプレビュー
-              </h4>
-              <p className="text-xs text-[#9eb2a7] mt-1">
-                装備中の演出:{' '}
-                <strong className="text-[#f4d78e]">
-                  {(() => {
-                    const eq = getEquippedIdForSlot(wardrobeSlot);
-                    return eq ? (findGachaItemById(eq)?.name || eq) : '標準（デフォルト）';
-                  })()}
-                </strong>
-              </p>
-            </div>
+          {(() => {
+            const isEffectSlot =
+              wardrobeSlot !== 'card_surface' && wardrobeSlot !== 'card_back';
+            const equippedForStage = getEquippedIdForSlot(wardrobeSlot);
+            return (
+              <section className="game-panel-surface p-5 rounded-2xl border border-[#e1bc70]/35 flex flex-col sm:flex-row items-center justify-between gap-4">
+                <div className="min-w-0">
+                  <h4 className="text-sm font-bold text-white whitespace-nowrap">
+                    {COSMETIC_SLOTS.find(s => s.slot === wardrobeSlot)?.label} プレビュー
+                  </h4>
+                  <p className="text-xs text-[#9eb2a7] mt-1">
+                    装備中の演出:{' '}
+                    <strong className="text-[#f4d78e]" data-testid={`equipped-label-${wardrobeSlot}`}>
+                      {equippedForStage
+                        ? (findGachaItemById(equippedForStage)?.name || equippedForStage)
+                        : isEffectSlot
+                          ? '未装備（再生なし）'
+                          : '未装備（標準札）'}
+                    </strong>
+                  </p>
+                </div>
 
-            {wardrobeSlot === 'card_surface' ? (
-              <div className="flex items-center gap-3 shrink-0">
-                <PlayingCard card={{ suit: '♠', rank: 'A' }} size="lg" />
-                <PlayingCard card={{ suit: '♥', rank: 'J' }} size="lg" />
-              </div>
-            ) : wardrobeSlot === 'card_back' ? (
-              <div className="flex items-center gap-3 shrink-0">
-                <PlayingCard card={{ suit: '♠', rank: 'A' }} faceDown size="lg" />
-              </div>
-            ) : wardrobeSlot === 'role_card' ? (
-              <div className="flex flex-wrap items-center gap-3 shrink-0">
-                <div className="flex rounded-lg border border-white/15 bg-[#061511] p-0.5 text-[11px] font-bold">
+                {wardrobeSlot === 'card_surface' ? (
+                  <div className="flex items-center gap-3 shrink-0">
+                    <PlayingCard card={{ suit: '♠', rank: 'A' }} size="lg" />
+                    <PlayingCard card={{ suit: '♥', rank: 'J' }} size="lg" />
+                  </div>
+                ) : wardrobeSlot === 'card_back' ? (
+                  <div className="flex items-center gap-3 shrink-0">
+                    <PlayingCard card={{ suit: '♠', rank: 'A' }} faceDown size="lg" />
+                  </div>
+                ) : wardrobeSlot === 'role_card' ? (
+                  <div className="flex flex-wrap items-center gap-3 shrink-0">
+                    <div className="flex rounded-lg border border-white/15 bg-[#061511] p-0.5 text-[11px] font-bold">
+                      <button
+                        type="button"
+                        onClick={() => setPreviewRoleSample('mighty')}
+                        className={`px-2 py-1 rounded-md cursor-pointer ${
+                          previewRoleSample === 'mighty' ? 'bg-[#e1bc70] text-[#0c2019]' : 'text-[#b5c7bd]'
+                        }`}
+                      >
+                        ♠A
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPreviewRoleSample('seij')}
+                        className={`px-2 py-1 rounded-md cursor-pointer ${
+                          previewRoleSample === 'seij' ? 'bg-[#e1bc70] text-[#0c2019]' : 'text-[#b5c7bd]'
+                        }`}
+                      >
+                        ♥J
+                      </button>
+                    </div>
+                    <div className="relative w-24 h-28 rounded-xl border border-[#d7ebd9]/20 bg-[#0b4836] flex items-center justify-center">
+                      {previewRoleCard ? (
+                        <RoleCardEffect
+                          roleKind={previewRoleCard.roleKind}
+                          suit={previewRoleCard.suit}
+                          equippedItemId={previewRoleCard.equippedItemId}
+                          effectKey={previewRoleCard.key}
+                        />
+                      ) : (
+                        <span className="text-[10px] text-[#9eb2a7] text-center px-1">
+                          {equippedForStage ? '場中央' : '未装備'}
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={!equippedForStage}
+                      onClick={() => equippedForStage && triggerCosmeticPreview(wardrobeSlot, equippedForStage)}
+                      className="btn-gold-cta min-h-[42px] px-4 py-2 rounded-xl text-xs font-extrabold text-[#0c2019] inline-flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                    >
+                      <Play className="w-3.5 h-3.5" />
+                      {equippedForStage ? '現在の演出を再生' : '未装備（再生なし）'}
+                    </button>
+                  </div>
+                ) : (
                   <button
                     type="button"
-                    onClick={() => setPreviewRoleSample('mighty')}
-                    className={`px-2 py-1 rounded-md cursor-pointer ${
-                      previewRoleSample === 'mighty' ? 'bg-[#e1bc70] text-[#0c2019]' : 'text-[#b5c7bd]'
-                    }`}
+                    disabled={!equippedForStage}
+                    onClick={() => equippedForStage && triggerCosmeticPreview(wardrobeSlot, equippedForStage)}
+                    className="btn-gold-cta min-h-[42px] px-4 py-2 rounded-xl text-xs font-extrabold text-[#0c2019] inline-flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                   >
-                    ♠A
+                    <Play className="w-3.5 h-3.5" />
+                    {equippedForStage ? '現在の演出を再生' : '未装備（再生なし）'}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => setPreviewRoleSample('seij')}
-                    className={`px-2 py-1 rounded-md cursor-pointer ${
-                      previewRoleSample === 'seij' ? 'bg-[#e1bc70] text-[#0c2019]' : 'text-[#b5c7bd]'
-                    }`}
-                  >
-                    ♥J
-                  </button>
-                </div>
-                <div className="relative w-24 h-28 rounded-xl border border-[#d7ebd9]/20 bg-[#0b4836] flex items-center justify-center">
-                  {previewRoleCard ? (
-                    <RoleCardEffect
-                      roleKind={previewRoleCard.roleKind}
-                      suit={previewRoleCard.suit}
-                      equippedItemId={previewRoleCard.equippedItemId}
-                      effectKey={previewRoleCard.key}
-                    />
-                  ) : (
-                    <span className="text-[10px] text-[#9eb2a7]">場中央</span>
-                  )}
-                </div>
-                <button
-                  type="button"
-                  onClick={() => triggerCosmeticPreview(wardrobeSlot, getEquippedIdForSlot(wardrobeSlot))}
-                  className="btn-gold-cta min-h-[42px] px-4 py-2 rounded-xl text-xs font-extrabold text-[#0c2019] inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
-                >
-                  <Play className="w-3.5 h-3.5" />
-                  現在の演出を再生
-                </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                onClick={() => triggerCosmeticPreview(wardrobeSlot, getEquippedIdForSlot(wardrobeSlot))}
-                className="btn-gold-cta min-h-[42px] px-4 py-2 rounded-xl text-xs font-extrabold text-[#0c2019] inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
-              >
-                <Play className="w-3.5 h-3.5" />
-                現在の演出を再生
-              </button>
-            )}
-          </section>
+                )}
+              </section>
+            );
+          })()}
 
           {/* Items list for selected slot */}
           {(() => {
             const allSlotItems = getGachaItemsByCategory(wardrobeSlot);
             const ownedItems = allSlotItems.filter(it => effectiveWallet.ownedItemIds.includes(it.id));
+            const unownedItems = allSlotItems.filter(it => !effectiveWallet.ownedItemIds.includes(it.id));
             const equippedId = getEquippedIdForSlot(wardrobeSlot);
+            const isEffectSlot = wardrobeSlot !== 'card_surface' && wardrobeSlot !== 'card_back';
             return (
-              <section className="game-panel-surface p-5 rounded-2xl border border-white/12 space-y-3">
+              <section className="game-panel-surface p-5 rounded-2xl border border-white/12 space-y-4">
                 <div className="flex items-center justify-between text-xs">
-                  <span className="font-bold text-white">
-                    所持中 {ownedItems.length} / {allSlotItems.length} 種
+                  <span className="font-bold text-white" data-testid={`owned-count-${wardrobeSlot}`}>
+                    所持中 {ownedItems.length} / {allSlotItems.length} 種（未所持 {unownedItems.length} 種）
                   </span>
                   {equippedId !== null && (
                     <button
@@ -756,16 +770,18 @@ export function ShopGachaPanel({
                       onClick={() => void onEquipCosmetic(wardrobeSlot, null)}
                       className="text-xs font-bold text-[#ff9e82] hover:underline cursor-pointer"
                     >
-                      標準へ戻す
+                      {isEffectSlot ? '装備を外す' : '標準へ戻す'}
                     </button>
                   )}
                 </div>
 
-                {ownedItems.length === 0 ? (
-                  <p className="py-6 text-center text-xs text-[#9eb2a7]">
+                {ownedItems.length === 0 && (
+                  <p className="py-3 text-center text-xs text-[#9eb2a7]">
                     このカテゴリのアイテムはまだ所持していません（ポイントガチャから獲得できます）。
                   </p>
-                ) : (
+                )}
+
+                {ownedItems.length > 0 && (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     {ownedItems.map(item => {
                       const isEq = equippedId === item.id;
@@ -805,7 +821,7 @@ export function ShopGachaPanel({
                             >
                               {isEq ? '装備中' : '装備'}
                             </button>
-                            {wardrobeSlot !== 'card_surface' && wardrobeSlot !== 'card_back' && (
+                            {isEffectSlot && (
                               <button
                                 type="button"
                                 onClick={() => triggerCosmeticPreview(wardrobeSlot, item.id)}
@@ -818,6 +834,33 @@ export function ShopGachaPanel({
                         </div>
                       );
                     })}
+                  </div>
+                )}
+
+                {unownedItems.length > 0 && (
+                  <div className="pt-2 border-t border-white/10 space-y-2">
+                    <div className="text-[11px] font-bold text-[#9eb2a7]">未所持アイテム</div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {unownedItems.map(item => (
+                        <div
+                          key={item.id}
+                          data-testid={`unowned-item-${item.id}`}
+                          className="p-3 rounded-xl border border-white/8 bg-[#05110d] flex items-center justify-between gap-2 opacity-80"
+                        >
+                          <div className="min-w-0">
+                            <span className={`inline-block px-1.5 py-0.5 rounded border text-[9px] font-bold mb-1 ${RARITY_BADGE_STYLES[item.rarity]}`}>
+                              {GACHA_RARITY_LABELS[item.rarity]}
+                            </span>
+                            <div className="text-xs font-bold text-[#dce7e1] truncate">{item.name}</div>
+                            <div className="text-[10px] text-[#7f968b] line-clamp-1">{item.description}</div>
+                          </div>
+                          <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-white/10 bg-white/5 text-[10px] font-bold text-[#8ea59a] shrink-0">
+                            <Lock className="w-3 h-3" />
+                            未所持
+                          </span>
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 )}
               </section>

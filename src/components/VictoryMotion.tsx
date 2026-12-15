@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { findGachaItemById } from '../utils/stampShop.ts';
+import { findGachaItemById, isCosmeticSlotItem } from '../utils/stampShop.ts';
 
 export const VICTORY_MOTION_DURATION_MS = 1800;
 
@@ -26,9 +26,13 @@ export function VictoryMotion({
 
   if (!payload) return null;
 
-  const item = payload.equippedVictoryMotionId ? findGachaItemById(payload.equippedVictoryMotionId) : null;
-  const accent = item?.accentHex || '#ffd978';
-  const secondary = item?.secondaryHex || '#14382c';
+  const item =
+    payload.equippedVictoryMotionId && isCosmeticSlotItem(payload.equippedVictoryMotionId, 'victory_motion')
+      ? findGachaItemById(payload.equippedVictoryMotionId)
+      : null;
+  if (!item) return null;
+  const accent = item.accentHex || '#ffd978';
+  const secondary = item.secondaryHex || '#14382c';
   const reducedMotion =
     typeof window !== 'undefined' &&
     typeof window.matchMedia === 'function' &&

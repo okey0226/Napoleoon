@@ -1,6 +1,6 @@
 import type { Suit } from '../game/constants.ts';
 import type { RoleCardVisualKind } from '../utils/roleCardEffect.ts';
-import { findGachaItemById } from '../utils/stampShop.ts';
+import { findGachaItemById, isCosmeticSlotItem } from '../utils/stampShop.ts';
 
 export interface RoleCardEffectViewProps {
   roleKind: RoleCardVisualKind;
@@ -218,10 +218,15 @@ export function RoleCardEffect({
   equippedItemId = null,
   effectKey,
 }: RoleCardEffectViewProps) {
-  const catalogItem = equippedItemId ? findGachaItemById(equippedItemId) : null;
-  const validCosmetic = catalogItem && catalogItem.category === 'role_card' ? catalogItem : null;
-  const accentHex = validCosmetic?.accentHex ?? null;
-  const motionKind = validCosmetic?.motionKind ?? 'default';
+  const validCosmetic =
+    equippedItemId && isCosmeticSlotItem(equippedItemId, 'role_card')
+      ? findGachaItemById(equippedItemId)
+      : null;
+  if (!validCosmetic) return null;
+
+  const isBaseMotif = validCosmetic.id === 'rc_01';
+  const accentHex = isBaseMotif ? null : validCosmetic.accentHex;
+  const motionKind = validCosmetic.motionKind ?? 'default';
   const sizeClass =
     roleKind === 'mighty'
       ? 'w-[min(68px,18vw)] h-[min(68px,15dvh)] rounded-full'

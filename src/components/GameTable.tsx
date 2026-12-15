@@ -107,6 +107,7 @@ import {
   type RoleCardTableSnapshot,
 } from '../utils/roleCardEffect.ts';
 import type { PublicPlayerCosmetics } from '../utils/onlineCosmetics.ts';
+import { isCosmeticSlotItem } from '../utils/stampShop.ts';
 import { PeakRankingView } from './PeakRankingView.tsx';
 import { MatchRatingDetailPanel } from './MatchRatingDetailPanel.tsx';
 import { soundFX } from '../utils/sound.ts';
@@ -1785,16 +1786,17 @@ export function GameTable({
         if (!isPreviewMode && viewState.contract && !viewState.contract.solo && viewState.contract.revealedCall) {
           const depSeat = viewState.contract.deputy;
           const depPlayer = depSeat >= 0 ? viewState.players[depSeat] : null;
-          if (depPlayer && !depPlayer.bot) {
+          const depEquippedId =
+            depSeat === mySeat
+              ? (equippedCosmetics?.deputyRevealId ?? null)
+              : (viewState.contract.deputyRevealId ?? null);
+          if (depPlayer && !depPlayer.bot && !depPlayer.abandoned && isCosmeticSlotItem(depEquippedId, 'deputy_reveal')) {
             setActiveEffectCutIn({
               kind: 'deputy_reveal',
               key: Date.now() + Math.random(),
               actorName: depPlayer.name,
               callCardId: viewState.contract.call?.id || '',
-              equippedItemId:
-                depSeat === mySeat
-                  ? (equippedCosmetics?.deputyRevealId ?? null)
-                  : (viewState.contract.deputyRevealId ?? null),
+              equippedItemId: depEquippedId,
             });
           }
         }
@@ -1905,7 +1907,11 @@ export function GameTable({
       prevCutinBidRef.current = { dealKey, num: h.num, suit: h.suit, player: h.player };
       if (h.num >= 17 && h.player >= 0) {
         const bidder = viewState.players[h.player];
-        if (bidder && !bidder.bot) {
+        const bidEquippedId =
+          h.player === mySeat
+            ? (equippedCosmetics?.bidCutinId ?? null)
+            : (bidder?.cosmetics?.bidCutinId ?? null);
+        if (bidder && !bidder.bot && !bidder.abandoned && isCosmeticSlotItem(bidEquippedId, 'bid_cutin')) {
           setActiveEffectCutIn({
             kind: 'bid_cutin',
             key: Date.now() + Math.random(),
@@ -1913,10 +1919,7 @@ export function GameTable({
             bidNum: h.num,
             bidSuit: h.suit,
             solo: Boolean(h.solo),
-            equippedItemId:
-              h.player === mySeat
-                ? (equippedCosmetics?.bidCutinId ?? null)
-                : (bidder.cosmetics?.bidCutinId ?? null),
+            equippedItemId: bidEquippedId,
           });
         }
       }
@@ -1953,17 +1956,26 @@ export function GameTable({
     const napSeat = typeof r.nap === 'number' ? r.nap : (viewState.contract?.nap ?? -1);
     const napPlayer = napSeat >= 0 ? viewState.players[napSeat] : null;
     const key = `${mode}:${onlineSession?.matchId || comMatchIdRef.current}:${viewState.round}:${viewState.dealSeq}:${r.round}`;
-    if (bidNum === 20 && made && napPlayer && !napPlayer.bot && lastVictoryMotionKeyRef.current !== key) {
+    const vmEquippedId =
+      napSeat === mySeat
+        ? (equippedCosmetics?.victoryMotionId ?? null)
+        : (napPlayer?.cosmetics?.victoryMotionId ?? null);
+    if (
+      bidNum === 20 &&
+      made &&
+      napPlayer &&
+      !napPlayer.bot &&
+      !napPlayer.abandoned &&
+      isCosmeticSlotItem(vmEquippedId, 'victory_motion') &&
+      lastVictoryMotionKeyRef.current !== key
+    ) {
       lastVictoryMotionKeyRef.current = key;
       setActiveVictoryMotion({
         key: Date.now(),
         winnerName: napPlayer.name,
         suitLabel: `20${r.suit || ''}`,
         solo: Boolean(r.solo),
-        equippedVictoryMotionId:
-          napSeat === mySeat
-            ? (equippedCosmetics?.victoryMotionId ?? null)
-            : (napPlayer.cosmetics?.victoryMotionId ?? null),
+        equippedVictoryMotionId: vmEquippedId,
       });
     }
   }, [

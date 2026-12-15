@@ -91,6 +91,34 @@ test('diffRoleCardEffect skips initial/reconnect hydration and fires once for hu
     emitted,
   );
   assert.equal(duplicateCheck.trigger, null);
+
+  // Unequipped human (seat 4), guest (null), unknown ID, and wrong-slot ID MUST NEVER trigger
+  const unequippedPlay = makeSnapshot({
+    trick: [{ seat: 4, card: { id: '♠A', suit: '♠', rank: 'A' } }],
+  });
+  assert.equal(diffRoleCardEffect(prev, unequippedPlay).trigger, null);
+
+  const guestPlay = makeSnapshot({
+    myEquippedRoleCardId: null,
+    players: [
+      { seat: 0, bot: false, abandoned: false, cosmetics: null },
+      ...prev.players.slice(1),
+    ],
+    trick: [{ seat: 0, card: { id: '♠A', suit: '♠', rank: 'A' } }],
+  });
+  assert.equal(diffRoleCardEffect(prev, guestPlay).trigger, null);
+
+  const unknownIdPlay = makeSnapshot({
+    myEquippedRoleCardId: 'unknown_rc_999',
+    trick: [{ seat: 0, card: { id: '♠A', suit: '♠', rank: 'A' } }],
+  });
+  assert.equal(diffRoleCardEffect(prev, unknownIdPlay).trigger, null);
+
+  const wrongSlotIdPlay = makeSnapshot({
+    myEquippedRoleCardId: 'vm_01',
+    trick: [{ seat: 0, card: { id: '♠A', suit: '♠', rank: 'A' } }],
+  });
+  assert.equal(diffRoleCardEffect(prev, wrongSlotIdPlay).trigger, null);
 });
 
 test('diffRoleCardEffect suppresses COM and abandoned COM takeover even if equipped', () => {

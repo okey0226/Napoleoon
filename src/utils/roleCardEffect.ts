@@ -1,4 +1,5 @@
 import { sameColorSuitOf, type BidSuit, type Card, type Suit, type TrickEntry } from '../game/constants.ts';
+import { isCosmeticSlotItem } from './stampShop.ts';
 
 export const ROLE_CARD_EFFECT_DURATION_MS = 750;
 
@@ -108,10 +109,14 @@ export function diffRoleCardEffect(
     const dedupKey = `${next.sessionKey}:${next.round}:${next.dealSeq}:${next.trickNo}:${entry.seat}:${entry.card.id}`;
     if (emittedKeys && emittedKeys.has(dedupKey)) continue;
 
-    const equippedItemId =
+    const rawEquippedId =
       entry.seat === next.mySeat
         ? (next.myEquippedRoleCardId ?? actor.cosmetics?.roleCardEffectId ?? null)
         : (actor.cosmetics?.roleCardEffectId ?? null);
+    if (!isCosmeticSlotItem(rawEquippedId, 'role_card')) {
+      continue;
+    }
+    const equippedItemId = rawEquippedId as string;
 
     return {
       trigger: {
@@ -123,7 +128,7 @@ export function diffRoleCardEffect(
         cardId: entry.card.id,
         suit: entry.card.suit,
         roleKind,
-        equippedItemId: typeof equippedItemId === 'string' && equippedItemId ? equippedItemId : null,
+        equippedItemId,
       },
       shouldClear: true,
     };
