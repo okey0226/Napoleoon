@@ -6687,6 +6687,7 @@ export function chooseDeputyCall(
   context?: { seat?: number; bidHistory?: any[]; rolloutBudgetMs?: number },
 ): Card {
   const bidNum = _num ?? 14;
+  const guardYoromekiCall = (globalThis as any).__CALL_EXPECTATION_GUARD !== false;
   try {
     const deputyEval = evaluateDeputyCallForBid(hand, trump, {
       num: bidNum,
@@ -6700,7 +6701,15 @@ export function chooseDeputyCall(
       c.type === 'MIGHTY' || c.type === 'TRUMP_J' || c.type === 'SAME_COLOR_J',
     );
     // When missing core role cards (♠A, 正J, 裏J), calling anything else (♥Q / '2' / K / Side-A) has negligible upside.
-    const candPool = missingCoreRoleCands.length > 0 ? missingCoreRoleCands : rawCands;
+    let candPool = missingCoreRoleCands.length > 0 ? missingCoreRoleCands : rawCands;
+    // ♥Q（よろめき）指名の除外（既定有効）: ♥Qはマイティにしか勝てず、その
+    // マイティはナポレオン自身が持つため副官の勝ち札にならない。宣言17/18で
+    // 評価が跳ね上がり60〜92%選ばれていたが、副官が♥Qで勝つのは約24%のみ。
+    // ♠K指名の除外は測定で棄却済み（代替比+0.94枚）なので対象にしない。
+    if (guardYoromekiCall && missingCoreRoleCands.length === 0) {
+      const filtered = candPool.filter((c: any) => (c.id || `${c.suit}${c.rank}`) !== '♥Q');
+      if (filtered.length > 0) candPool = filtered;
+    }
     if (missingCoreRoleCands.length === 1) {
       const onlyCore = missingCoreRoleCands[0];
       return { suit: onlyCore.suit, rank: onlyCore.rank, id: onlyCore.id };
@@ -6744,7 +6753,11 @@ export function chooseDeputyCall(
     if (candPool[0]) {
       return { suit: candPool[0].suit, rank: candPool[0].rank, id: candPool[0].id };
     }
-    if (deputyEval.best && deputyEval.best.type !== 'FALLBACK') {
+    if (
+      deputyEval.best &&
+      deputyEval.best.type !== 'FALLBACK' &&
+      (!guardYoromekiCall || (deputyEval.best.id || `${deputyEval.best.suit}${deputyEval.best.rank}`) !== '♥Q')
+    ) {
       return { suit: deputyEval.best.suit, rank: deputyEval.best.rank, id: deputyEval.best.id };
     }
   } catch (e) {
@@ -6770,7 +6783,20 @@ export function chooseDeputyCall(
   for (const s of weakSuits) if (!isIn(`${s}2`) && !inKitty(`${s}2`)) return { suit: s, rank: '2', id: `${s}2` };
   for (const s of SUITS) {
     if (s === trump) continue;
-    for (const r of RANKS) { const id = `${s}${r}`; if (!isIn(id) && !inKitty(id)) return { suit: s, rank: r, id }; }
+    for (const r of RANKS) {
+      const id = `${s}${r}`;
+      if (guardYoromekiCall && id === '♥Q') continue;
+      if (!isIn(id) && !inKitty(id)) return { suit: s, rank: r, id };
+    }
+  }
+  if (guardYoromekiCall && isTrumpSuit) {
+    for (const r of RANKS) {
+      const id = `${trump}${r}`;
+      if (!isIn(id) && !inKitty(id)) return { suit: trump as Suit, rank: r, id };
+    }
+  }
+  if (guardYoromekiCall && !isIn('♥Q') && !inKitty('♥Q')) {
+    return { suit: '♥', rank: 'Q', id: '♥Q' };
   }
   return { suit: '♠', rank: '2', id: '♠2' };
 }

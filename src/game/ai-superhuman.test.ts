@@ -3222,17 +3222,22 @@ test('COM Audit Regression: Kitty secrecy, blunder thresholds, 17+ reveal safety
   });
   assert.equal(heartPullPlay?.id, '♥9', `Trick-0 ♥ Nap calling ♥J holding ♦J+♥9 must pull with ♥9 rather than ♦J (got ${heartPullPlay?.id})`);
 
-  // 5) chooseDeputyCall forwards bidNum (18♠ missing ♥Q while holding ♠A+♠J+♣J picks ♥Q)
+  // 5) chooseDeputyCall at 18♠ missing ♥Q while holding ♠A+♠J+♣J excludes ♥Q yoromeki call and picks another valid unseen card
   const call18Hand = cards(['♠A', '♠J', '♣J', '♠K', '♠Q', '♠9', '♦A', '♦K', '♣A', '♥K']);
+  const call18Kitty = cards(['♣3', '♦4']);
   const chosen18Call = chooseDeputyCall(
     call18Hand,
-    cards(['♣3', '♦4']),
+    call18Kitty,
     '♠',
     3,
     18,
     { ...defaultStrategy(), disableCallRollout: true } as any,
   );
-  assert.equal(chosen18Call.id, '♥Q', `chooseDeputyCall at 18♠ must forward bidNum=18 and prioritize ♥Q (got ${chosen18Call.id})`);
+  assert.notEqual(chosen18Call.id, '♥Q', `chooseDeputyCall at 18♠ must exclude ♥Q yoromeki call (got ${chosen18Call.id})`);
+  assert.ok(
+    !call18Hand.some(c => c.id === chosen18Call.id) && !call18Kitty.some(c => c.id === chosen18Call.id),
+    `chooseDeputyCall at 18♠ must return a valid unseen card outside hand and kitty (got ${chosen18Call.id})`,
+  );
 
   // 6) Auction intent & signal scoping:
   //    13♣ -> 15NT and 13♣ -> 15♣ must be C2 competition, not S4/S1 partner signals
