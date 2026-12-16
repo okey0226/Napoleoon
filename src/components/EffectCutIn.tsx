@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { findGachaItemById, isCosmeticSlotItem } from '../utils/stampShop.ts';
 import { getEffectImageUrl } from './effectImages.ts';
 
@@ -29,21 +29,25 @@ export function EffectCutIn({
   payload: TableEffectCutInPayload | null;
   onSkip: () => void;
 }) {
+  const expectedSlot = payload?.kind === 'bid_cutin' ? 'bid_cutin' : 'deputy_reveal';
+  const item =
+    payload?.equippedItemId && isCosmeticSlotItem(payload.equippedItemId, expectedSlot)
+      ? findGachaItemById(payload.equippedItemId)
+      : null;
+  const effectImgUrl = item ? getEffectImageUrl(item.artKey) : null;
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [payload?.key, effectImgUrl]);
+
   useEffect(() => {
     if (!payload) return;
     const timer = window.setTimeout(onSkip, EFFECT_CUTIN_DURATION_MS);
     return () => window.clearTimeout(timer);
   }, [payload, onSkip]);
 
-  if (!payload) return null;
-
-  const expectedSlot = payload.kind === 'bid_cutin' ? 'bid_cutin' : 'deputy_reveal';
-  const item =
-    payload.equippedItemId && isCosmeticSlotItem(payload.equippedItemId, expectedSlot)
-      ? findGachaItemById(payload.equippedItemId)
-      : null;
-  if (!item) return null;
-  const effectImgUrl = getEffectImageUrl(item.artKey);
+  if (!payload || !item) return null;
   const accent = item.accentHex || (payload.kind === 'deputy_reveal' ? '#83e3b4' : '#70b8ff');
   const secondary = item.secondaryHex || '#0f2035';
   const reducedMotion =
@@ -68,7 +72,17 @@ export function EffectCutIn({
       className="pointer-events-none fixed top-14 sm:top-16 left-1/2 -translate-x-1/2 z-[46] w-[min(320px,88vw)]"
     >
       <div
-        className={`relative rounded-xl overflow-hidden shadow-[0_10px_24px_rgba(0,0,0,0.55)] ${
+        role="button"
+        tabIndex={0}
+        aria-label="演出をスキップ"
+        onClick={onSkip}
+        onKeyDown={e => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            onSkip();
+          }
+        }}
+        className={`pointer-events-auto cursor-pointer relative rounded-xl overflow-hidden shadow-[0_10px_24px_rgba(0,0,0,0.55)] ${
           isTwin ? 'border-y-2 border-x' : 'border'
         } ${reducedMotion ? '' : 'animate-[fade-in_0.16s_ease-out]'}`}
         style={{
@@ -77,11 +91,12 @@ export function EffectCutIn({
         }}
       >
         <div className="flex items-center gap-2.5 px-3.5 py-2">
-          {effectImgUrl ? (
+          {effectImgUrl && !imgFailed ? (
             <img
               src={effectImgUrl}
               alt=""
               aria-hidden="true"
+              onError={() => setImgFailed(true)}
               className="w-9 h-9 rounded-lg shrink-0 object-contain"
             />
           ) : (

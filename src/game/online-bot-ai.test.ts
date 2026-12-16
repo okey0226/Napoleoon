@@ -4,9 +4,18 @@ import assert from 'node:assert/strict';
 import { buildDeck, cardById, defaultStrategy, legalCardsFor } from './constants.ts';
 import type { TrickEntry } from './constants.ts';
 import { normalizeBotStrategy } from './ai-self-learn.ts';
-import { evaluateOnlinePlayMultiShard, isOnlineSoloForced } from './online-bot-ai.ts';
+import {
+  evaluateOnlineBidAsync,
+  evaluateOnlineCallAsync,
+  evaluateOnlineDiscardAsync,
+  evaluateOnlinePlayMultiShard,
+  getOnlineBotPoolStats,
+  isOnlineSoloForced,
+  shutdownOnlineBotPool,
+  warmupOnlineBotPool,
+} from './online-bot-ai.ts';
 import type { RoundTrickLog } from './stats.ts';
-import { chooseDeputyCall, chooseDiscard } from './ai-tactics.ts';
+import { chooseDeputyCall, chooseDiscard, determineRole } from './ai-tactics.ts';
 import {
   createMatchState,
   applyGreenRedraw,
@@ -335,3 +344,89 @@ test('online friend-match bot enforces 17+ 1st-round called-suit reveal and near
   );
   assert.equal(stopNear?.id, '♠J', `Online bot Deputy on near-critical trick must step in solidly with ♠J (got ${stopNear?.id})`);
 });
+
+test('worker_threads pool keeps event loop responsive, respects maxTotalMs, supports async bid/discard/call, and sequential fallback works', async () => {
+  const ready = await warmupOnlineBotPool();
+  const stats = getOnlineBotPoolStats();
+  assert.ok(ready >= 1 && !stats.workersDisabled && stats.poolSize >= 1, `Expected active worker pool, got ${JSON.stringify(stats)}`);
+
+  const hand = ['♠A', '♠K', '♠9', '♠4', '♥A', '♥8', '♦Q', '♦6', '♣K'].map(cardById);
+  const midCtx = {
+    hand,
+    legal: hand,
+    trick: [],
+    trickNo: 1,
+    contract: { nap: 0, suit: '♠', num: 14, call: cardById('♣J'), solo: false, deputy: -1, revealedCall: false },
+    playedCards: [],
+    discardedKitty: [],
+    voids: [{}, {}, {}, {}, {}],
+    bidHistory: [{ seat: 0, num: 14, suit: '♠' }],
+    seat: 1,
+    deputy: -1,
+    openKitty: [],
+    isMySideNap: false,
+    isCurrentNapWinning: false,
+    isRevealed: false,
+    isNapLeading: false,
+    lastSeat: false,
+    params: defaultStrategy(),
+    call: cardById('♣J'),
+    points: [0, 0, 0, 0, 0],
+    allianceKittyPoints: 0,
+    currentNapPoints: 0,
+    players: Array(5).fill({ handCount: 9 }),
+    round: 1,
+    matchScores: [0, 0, 0, 0, 0],
+  };
+
+  // Measure main-thread event-loop block while 4 parallel worker shards run
+  let maxGapMs = 0;
+  let lastTick = performance.now();
+  const probe = setInterval(() => {
+    const now = performance.now();
+    const gap = now - lastTick - 10;
+    if (gap > maxGapMs) maxGapMs = gap;
+    lastTick = now;
+  }, 10);
+
+  const t0 = Date.now();
+  const chosenWorker = await evaluateOnlinePlayMultiShard(midCtx, {
+    shards: 4,
+    perShardMs: 350,
+    maxTotalMs: 1200,
+    yieldBetweenShards: true,
+    useWorkers: true,
+  });
+  const wallMs = Date.now() - t0;
+  clearInterval(probe);
+
+  assert.ok(chosenWorker && hand.some(c => c.id === chosenWorker.id));
+  assert.ok(wallMs <= 1350, `Expected parallel wall-clock <= 1350ms, got ${wallMs}ms`);
+  assert.ok(maxGapMs < 180, `Expected non-blocking event loop (maxGap < 180ms vs 350ms/shard sync), got ${maxGapMs.toFixed(1)}ms`);
+
+  // Verify async bid/discard/call off-thread helpers produce valid choices
+  const hand12 = ['♠A', '♠J', '♣J', '♠K', '♠Q', '♠8', '♥A', '♥4', '♦K', '♦5', '♣7', '♣3'].map(cardById);
+  const hand10 = hand12.slice(0, 10);
+  const role = determineRole(hand10, defaultStrategy(), []);
+  const [discarded, called, bidDec] = await Promise.all([
+    evaluateOnlineDiscardAsync(hand12, '♠', { num: 15, params: defaultStrategy(), seat: 0, rolloutBudgetMs: 180 }),
+    evaluateOnlineCallAsync(hand10, hand12.slice(10), '♠', 15, defaultStrategy(), [], { seat: 0, rolloutBudgetMs: 150 }),
+    evaluateOnlineBidAsync(hand10, { num: 12, suit: '', player: -1, solo: false }, role, defaultStrategy(), [], { bidHistory: [], mySeat: 0, round: 1, minBid: 13 }),
+  ]);
+  assert.equal(discarded.length, 2);
+  assert.ok(called && called.id);
+  assert.ok(bidDec && (bidDec.type === 'BID' || bidDec.type === 'PASS'));
+
+  // Verify sequential fallback (useWorkers: false) respects maxTotalMs & returns legal card
+  const seqChosen = await evaluateOnlinePlayMultiShard(midCtx, {
+    shards: 4,
+    perShardMs: 120,
+    maxTotalMs: 300,
+    yieldBetweenShards: true,
+    useWorkers: false,
+  });
+  assert.ok(seqChosen && hand.some(c => c.id === seqChosen.id));
+
+  await shutdownOnlineBotPool();
+});
+

@@ -71,6 +71,7 @@ import {
   type AuctionConditioningInput,
   type EndgameCandidateStats,
 } from './ai-precision.ts';
+import { resolveBooleanSwitch } from './post-reveal-spend.ts';
 
 export interface ExtraPlayContext {
   playedCards?: Card[];
@@ -1699,6 +1700,251 @@ export function filterDominatedBlunders(ctx: any, candidates: Card[]): Card[] {
   }
 
   return filtered.length > 0 ? filtered : candidates;
+}
+
+export interface CheapestGuaranteedGuardResult {
+  candidates: Card[];
+  triggered: boolean;
+  removedIds: string[];
+  cheapestGuaranteedIds: string[];
+}
+
+/**
+ * Additional countermeasure for Candidate Preservation ("A最大被覆形"):
+ * On Napoleon-side critical follow tricks where >= 2 strictly-ordered guaranteed winners
+ * remain in restored candidates (and the cheapest guaranteed winner is neither ♠A nor
+ * an unrevealed called card), strip only the more expensive guaranteed winners so
+ * Double-Dummy / PIMC never wastes a higher role card or higher honor when a cheaper
+ * guaranteed winner already locks the trick!
+ */
+export function applyCheapestGuaranteedFollowGuard(
+  ctx: any,
+  candidates: Card[],
+): CheapestGuaranteedGuardResult {
+  const noop: CheapestGuaranteedGuardResult = {
+    candidates,
+    triggered: false,
+    removedIds: [],
+    cheapestGuaranteedIds: [],
+  };
+  if (!resolveBooleanSwitch(ctx, '__CHEAPEST_GUARANTEED_GUARD', true)) return noop;
+  if (!candidates || candidates.length <= 1) return noop;
+  const contract: Contract | null | undefined = ctx?.contract;
+  const trick: TrickEntry[] = ctx?.trick || [];
+  if (!contract || trick.length === 0) return noop;
+
+  const seat: number = ctx.seat ?? 0;
+  const hand: Card[] = ctx.hand || candidates;
+  const trickNo: number = ctx.trickNo ?? 0;
+  const points: number[] = ctx.points || [0, 0, 0, 0, 0];
+  const allianceKittyPoints: number = ctx.allianceKittyPoints || 0;
+  const voids: Array<Record<string, boolean>> = ctx.voids || [{}, {}, {}, {}, {}];
+
+  const isNap = seat === contract.nap;
+  const isDeputy = !contract.solo && (
+    (contract.revealedCall && seat === contract.deputy) ||
+    (!!contract.call && hand.some(c => c.id === contract.call!.id))
+  );
+  const onNapSide = isNap || isDeputy;
+  if (!onNapSide) return noop;
+
+  const deputyKnown = !contract.solo && (contract.revealedCall || isDeputy) && contract.deputy >= 0;
+  const napPts = (points[contract.nap] || 0) + (deputyKnown ? (points[contract.deputy] || 0) : 0);
+  const allyPts = points.reduce((s, p, i) => s + (i !== contract.nap && (!deputyKnown || i !== contract.deputy) ? (p || 0) : 0), 0) + allianceKittyPoints;
+
+  const avoidAllTake = contract.num < 20 && allyPts === 0 && napPts >= contract.num;
+  const tryTrapAllTake = !onNapSide && contract.num < 20 && allyPts === 0 && napPts >= contract.num - 2 && trickNo >= 5;
+  if (avoidAllTake || tryTrapAllTake) return noop;
+
+  const seenIds = new Set<string>();
+  for (const c of (ctx.playedCards || []) as Card[]) if (c?.id) seenIds.add(c.id);
+  for (const c of visibleDiscardedKitty(ctx)) if (c?.id) seenIds.add(c.id);
+  for (const t of trick) if (t?.card?.id) seenIds.add(t.card.id);
+  const mightySeen = seenIds.has('♠A') || hand.some(c => c.id === '♠A');
+
+  const ledSuit = trick[0].card.suit;
+  const hasLed = candidates.some(c => c.suit === ledSuit);
+  const curW = winningEntryFast(contract, trickNo, trick, !hasLed);
+  if (!curW) return noop;
+
+  const isConfirmedAlly = (other: number): boolean => {
+    if (other === seat) return true;
+    if (other === contract.nap) return true;
+    return !contract.solo && (contract.revealedCall || isDeputy) && other === contract.deputy;
+  };
+
+  const isLast = trick.length === 4;
+  const isVoid = candidates.every(c => c.suit !== ledSuit);
+  let trickHasLedTwo = false;
+  if (trickNo > 0 && isVoid) {
+    for (let i = 0; i < trick.length; i++) {
+      if (trick[i].card.suit === ledSuit && trick[i].card.rank === '2') {
+        trickHasLedTwo = true;
+        break;
+      }
+    }
+  }
+  const sameTwoSelfCheck = trickHasLedTwo
+    ? analyzeSameTwoVoidInteraction({
+        seat,
+        pool: candidates,
+        trick,
+        trickNo,
+        contract,
+        isTeammateSeat: isConfirmedAlly,
+        isLast,
+        allEnemiesPlayed: false,
+        avoidAllTake,
+        tryTrapAllTake: false,
+        mightyOut: mightySeen,
+        followSuitCounts: { '♣': 0, '♦': 0, '♥': 0, '♠': 0 },
+        myTrumpCount: 0,
+      })
+    : {
+        enemySameTwoActive: false,
+        recommendedEnemyBreakCard: null,
+        allySameTwoSelfDestruct: false,
+        postBreakWinnerSeat: -1,
+        resurrectsEnemyWinner: false,
+      };
+  const effCurW = (sameTwoSelfCheck.allySameTwoSelfDestruct && sameTwoSelfCheck.postBreakWinnerSeat >= 0)
+    ? (trick.find(t => t.seat === sameTwoSelfCheck.postBreakWinnerSeat) || curW)
+    : curW;
+
+  const allyWinCritical = isConfirmedAlly(effCurW.seat) && !sameTwoSelfCheck.resurrectsEnemyWinner;
+  if (allyWinCritical) return noop;
+
+  const trickHasShadowCrit = trick.some(t => t.card.id === '♥Q');
+  const mightySaveGuard = (isDeputy && trickHasShadowCrit && candidates.some(c => c.id === '♠A'))
+    ? evaluateDeputyMightyOnNapShadow({
+        seat,
+        hand,
+        legal: candidates,
+        trick,
+        trickNo,
+        contract,
+        points: ctx.points,
+        allianceKittyPoints: ctx.allianceKittyPoints,
+        voids,
+        playedCards: ctx.playedCards,
+        discardedKitty: ctx.discardedKitty,
+        seenIds,
+      })
+    : null;
+
+  const winningCrit = candidates.filter(c => {
+    if (trickHasShadowCrit && c.id === '♠A' && !mightySaveGuard?.allowCandidate && candidates.length > 1) return false;
+    const w = winningEntryFast(contract, trickNo, [...trick, { seat, card: c }], trick.length < 4);
+    return w?.seat === seat || (c.id === '♠A' && !!mightySaveGuard?.allowCandidate && w?.seat === contract.nap);
+  });
+  if (winningCrit.length === 0) return noop;
+
+  const nonWinCrit = candidates.filter(c => !winningCrit.some(w => w.id === c.id));
+  const nonWinIsFaceCrit =
+    nonWinCrit.length === 0 ||
+    nonWinCrit.every(c => isFaceFast(c) || isRoleCardFast(c, contract));
+  let trickPtsCrit = 0;
+  for (let i = 0; i < trick.length; i++) if (isFaceFast(trick[i].card)) trickPtsCrit++;
+  const nearCrit = computeNearCriticalTrailingFaces({
+    contract,
+    seat,
+    points: ctx.points,
+    allianceKittyPoints: ctx.allianceKittyPoints,
+    trickPts: trickPtsCrit,
+    seatsBehindCount: Math.max(0, 4 - trick.length),
+    nonWinMustDonateFace: nonWinIsFaceCrit,
+    trickNo,
+  });
+  if (!nearCrit.mustWinCritical) return noop;
+
+  const enemiesBehindCritList: number[] = [];
+  for (let k = trick.length + 1; k < 5; k++) {
+    const bs = (trick[0].seat + k) % 5;
+    if (!isConfirmedAlly(bs)) enemiesBehindCritList.push(bs);
+  }
+  if (enemiesBehindCritList.length === 0) return noop;
+
+  const isNT = contract.suit === 'NT';
+  const trump = contract.suit;
+  const sameColor = isNT ? '' : sameColorSuitOf(trump);
+  const trickHasMightyCrit = trick.some(t => t.card.id === '♠A');
+  const trickAllSameLedCrit = trick.every(t => t.card.suit === ledSuit);
+  const trumpJAccounted = !isNT && (hand.some(h => isTrumpJFast(h, contract)) || seenIds.has(`${trump}J`));
+  const sameColorJAccounted = !isNT && !!sameColor && (hand.some(h => isSameColorJFast(h, contract)) || seenIds.has(`${sameColor}J`));
+  const allTrumpsAccountedCrit = isNT || (sameColorJAccounted && (
+    countUnseenTrumpsFast(trump, hand, seenIds) === 0 ||
+    enemiesBehindCritList.every(s => !!voids[s]?.[trump])
+  ));
+  const hqSafeCrit = !trickHasShadowCrit && (
+    trick.length === 4 ||
+    seenIds.has('♥Q') ||
+    hand.some(h => h.id === '♥Q') ||
+    enemiesBehindCritList.every(s => !!voids[s]?.['♥'])
+  );
+  const sameTwoSafeCrit = (c: Card): boolean => {
+    if (trickNo === 0 || !trickAllSameLedCrit || c.suit !== ledSuit || c.rank === '2') return true;
+    if (hand.some(h => h.id === `${c.suit}2`) || seenIds.has(`${c.suit}2`)) return true;
+    return enemiesBehindCritList.every(s => !!voids[s]?.[c.suit]);
+  };
+  const evalCandPowCrit = (c: Card): number =>
+    cardPowerFast(contract, trickNo, c, [...trick, { seat, card: c }], trick.length < 4);
+
+  const winningSet = new Set(winningCrit.map(c => c.id));
+  const guaranteedCrit = candidates.filter(c => {
+    if (!winningSet.has(c.id)) return false;
+    if (trickHasMightyCrit && c.id === '♥Q') return !trickHasShadowCrit;
+    if (c.id === '♠A') return !!mightySaveGuard?.allowCandidate || (!trickHasShadowCrit && hqSafeCrit);
+    if (!isNT && c.rank === 'J' && c.suit === trump) return true;
+    if (!isNT && c.rank === 'J' && c.suit === sameColor) return trumpJAccounted;
+    if (!isNT && c.suit === trump) {
+      return trumpJAccounted && sameColorJAccounted && isHighestUnseenInSuitFast(c, hand, seenIds) && sameTwoSafeCrit(c);
+    }
+    if (c.suit === ledSuit && c.rank !== '2' && c.id !== '♥Q') {
+      return (isNT || allTrumpsAccountedCrit) && isHighestUnseenInSuitFast(c, hand, seenIds) && sameTwoSafeCrit(c);
+    }
+    return false;
+  });
+
+  if (guaranteedCrit.length === 0) return noop;
+
+  let minGuarPow = Infinity;
+  const powMap = new Map<string, number>();
+  for (const c of winningCrit) {
+    powMap.set(c.id, evalCandPowCrit(c));
+  }
+  for (const c of guaranteedCrit) {
+    const p = powMap.get(c.id)!;
+    if (p < minGuarPow) minGuarPow = p;
+  }
+
+  const cheapestGuaranteed = guaranteedCrit.filter(c => powMap.get(c.id) === minGuarPow);
+  if (
+    cheapestGuaranteed.some(c => c.id === '♠A') ||
+    (!contract.solo && !contract.revealedCall && !!contract.call && cheapestGuaranteed.some(c => c.id === contract.call!.id))
+  ) {
+    return noop;
+  }
+
+  const guarIds = new Set(guaranteedCrit.map(c => c.id));
+  const removableUpperIds = new Set<string>();
+  for (const w of winningCrit) {
+    const p = powMap.get(w.id)!;
+    if (p > minGuarPow && (guarIds.has(w.id) || w.id === '♠A')) {
+      removableUpperIds.add(w.id);
+    }
+  }
+  if (removableUpperIds.size === 0) return noop;
+
+  const nextCandidates = candidates.filter(c => !removableUpperIds.has(c.id));
+  const removedIds = candidates.filter(c => removableUpperIds.has(c.id)).map(c => c.id);
+  if (removedIds.length === 0 || nextCandidates.length === 0) return noop;
+
+  return {
+    candidates: nextCandidates,
+    triggered: true,
+    removedIds,
+    cheapestGuaranteedIds: cheapestGuaranteed.map(c => c.id),
+  };
 }
 
 const FR_SUIT_CNT = new Int8Array(4);
@@ -5513,21 +5759,47 @@ export function solveEndgamePIMC(
   const seenWorldKeys = new Set<string>();
   let solvedWorlds = 0;
 
-  // Pillar 4 Combinatorics: In the true endgame (<= 15 cards / <= 12 opponent cards = last ~3 tricks),
-  // enumerate exact void-consistent, deduplicated, likelihood-weighted worlds instead of noisy random sampling!
-  const enumeratedWorlds = (totalRemainingCards <= 15 && totalOthers <= 12)
-    ? enumerateEndgameWorlds(belief, targetWorlds, deepEndgame ? 18000 : 8000)
-    : null;
-  const maxIter = enumeratedWorlds ? enumeratedWorlds.length : targetWorlds * 3;
+  const shardCount = Math.max(1, Math.round(ctx._shardCount ?? (ctx._workerIndex !== undefined ? 4 : 1)));
+  const rawWorkerIdx = Number(ctx._workerIndex) || 0;
+  const shardIndex = ((rawWorkerIdx % shardCount) + shardCount) % shardCount;
+  const enumPerShardWorlds = targetWorlds;
+  const enumTotalWorlds = shardCount > 1 ? enumPerShardWorlds * shardCount : enumPerShardWorlds;
+  const enumBaseNodes = deepEndgame ? 18000 : 8000;
+  const enumMaxNodes = shardCount > 1 ? enumBaseNodes * Math.min(shardCount, 4) : enumBaseNodes;
 
-  for (let w = 0; w < maxIter && solvedWorlds < targetWorlds; w++) {
-    if (Date.now() >= deadlineMs) break;
+  // Pillar 4 Combinatorics: In the true endgame (<= 15 cards / <= 12 opponent cards = last ~3 tricks),
+  // enumerate exact void-consistent, deduplicated, likelihood-weighted worlds split cleanly across shards!
+  const enumeratedWorlds = (totalRemainingCards <= 15 && totalOthers <= 12)
+    ? enumerateEndgameWorlds(
+        belief,
+        enumTotalWorlds,
+        enumMaxNodes,
+        shardCount > 1 ? { shardIndex, shardCount } : undefined,
+      )
+    : null;
+  if (enumeratedWorlds !== null && enumeratedWorlds.length === 0) {
+    return { bestCard: orderedCandidates[0], evMap: {}, solvedWorlds: 0 };
+  }
+
+  const effectiveTargetWorlds = enumeratedWorlds ? enumeratedWorlds.length : targetWorlds;
+  const maxIter = enumeratedWorlds ? enumeratedWorlds.length : targetWorlds * 3;
+  const diag = ctx?._diag && typeof ctx._diag === 'object' ? ctx._diag : null;
+  if (diag && !Array.isArray(diag.solvedWorldKeys)) diag.solvedWorldKeys = [];
+
+  for (let w = 0; w < maxIter && solvedWorlds < effectiveTargetWorlds; w++) {
+    const nowStartW = Date.now();
+    if (nowStartW >= deadlineMs) break;
+    const remBudgetBeforeW = deadlineMs - nowStartW;
+    if (solvedWorlds > 0 && remBudgetBeforeW <= 4) break;
+
     const hands = enumeratedWorlds ? enumeratedWorlds[w].hands : sampleConstrainedWorld(belief, rng, ctx.contract);
     const comboPriorWeight = enumeratedWorlds ? (enumeratedWorlds[w].weight * enumeratedWorlds.length) : 1.0;
+    const worldKey = (!enumeratedWorlds || diag)
+      ? hands.map(h => h.map(c => c.id).sort().join(',')).join('|')
+      : '';
     if (!enumeratedWorlds) {
-      const key = hands.map(h => h.map(c => c.id).sort().join(',')).join('|');
-      if (seenWorldKeys.has(key) && w < targetWorlds) continue;
-      seenWorldKeys.add(key);
+      if (seenWorldKeys.has(worldKey) && w < targetWorlds) continue;
+      seenWorldKeys.add(worldKey);
     }
 
     // Resolve world's true deputy for double-dummy solve
@@ -5569,12 +5841,30 @@ export function solveEndgamePIMC(
     const tt = new Map<string, TTEntry>();
     const killers = new Array<string>(55);
 
-    const remBudget = Math.max(24, deadlineMs - Date.now());
-    const worldsLeft = Math.max(1, targetWorlds - solvedWorlds);
-    const perWorldMs = Math.max(36, Math.min(totalBudgetMs >= 1500 ? 450 : 260, Math.floor(remBudget / worldsLeft)));
-    const perCandMs = Math.max(18, Math.floor(perWorldMs / orderedCandidates.length));
+    const worldsLeft = Math.max(1, effectiveTargetWorlds - solvedWorlds);
+    const perWorldCap = totalBudgetMs >= 1500 ? 450 : 260;
+    const worldTargetMs = Math.min(
+      remBudgetBeforeW,
+      Math.max(Math.min(remBudgetBeforeW, orderedCandidates.length * 4), Math.min(perWorldCap, Math.floor(remBudgetBeforeW / worldsLeft))),
+    );
+    const worldDeadlineMs = Math.min(deadlineMs, nowStartW + worldTargetMs);
 
-    for (const card of orderedCandidates) {
+    interface CandWorldOutcome {
+      cardId: string;
+      val: number;
+      timedOut: boolean;
+    }
+    const worldOutcomes: CandWorldOutcome[] = [];
+    let abortedMidWorld = false;
+
+    for (let ci = 0; ci < orderedCandidates.length; ci++) {
+      const nowCand = Date.now();
+      if (solvedWorlds > 0 && nowCand >= deadlineMs) {
+        abortedMidWorld = true;
+        break;
+      }
+      const card = orderedCandidates[ci];
+      const candsLeft = orderedCandidates.length - ci;
       const bit = cardBitIndex(card);
       const nextLo = bit < 26 ? (initLo & ~(1 << bit)) : initLo;
       const nextHi = bit >= 26 ? (initHi & ~(1 << (bit - 26))) : initHi;
@@ -5604,8 +5894,16 @@ export function solveEndgamePIMC(
         resolvedTrick = [];
       }
 
+      // Dynamic remaining-budget allocation: reclaimed fast-candidate savings pass to remaining candidates
+      // while capping moveDeadline strictly <= deadlineMs so tail candidates never starve or overshoot deadlineMs.
+      const remWorldBudget = Math.max(1, Math.min(worldDeadlineMs, deadlineMs) - nowCand);
+      const remGlobalBudget = Math.max(1, deadlineMs - nowCand);
+      const dynamicSlice = Math.floor(remWorldBudget / candsLeft);
+      const fairGlobalSlice = Math.min(Math.floor(remGlobalBudget / candsLeft), 8);
+      const candBudgetMs = Math.max(1, Math.min(remGlobalBudget, Math.max(dynamicSlice, fairGlobalSlice)));
+      const moveDeadline = Math.min(deadlineMs, nowCand + candBudgetMs);
+
       const nodesRef = { count: 0, timedOut: false };
-      const moveDeadline = Math.min(deadlineMs + 10, Date.now() + perCandMs);
       // Zero-Window Binary Win/Loss Search (alpha=0, beta=1): proves WIN (>0) vs LOSS (<=0) 5-15x faster!
       const val = solveWorldAlphaBetaTT(
         simHands,
@@ -5629,20 +5927,32 @@ export function solveEndgamePIMC(
         belief.voids,
         killers,
       );
-      const weight = (nodesRef.timedOut ? 0.65 : 1.0) * comboPriorWeight;
-      const worldWinScore = (val > 0 ? 1.0 : 0.0) + Math.max(-0.04, Math.min(0.04, val * 0.0003));
-      evMap[card.id].wins += worldWinScore * weight;
-      evMap[card.id].total += weight;
+      if (diag) {
+        diag.endgameCandCount = (diag.endgameCandCount || 0) + 1;
+        if (nodesRef.timedOut) diag.endgameTimedOutCount = (diag.endgameTimedOutCount || 0) + 1;
+      }
+      worldOutcomes.push({ cardId: card.id, val, timedOut: nodesRef.timedOut });
+    }
 
-      const st = statsMap[card.id];
+    if (abortedMidWorld) break;
+
+    for (let oi = 0; oi < worldOutcomes.length; oi++) {
+      const out = worldOutcomes[oi];
+      const weight = (out.timedOut ? 0.65 : 1.0) * comboPriorWeight;
+      const worldWinScore = (out.val > 0 ? 1.0 : 0.0) + Math.max(-0.04, Math.min(0.04, out.val * 0.0003));
+      evMap[out.cardId].wins += worldWinScore * weight;
+      evMap[out.cardId].total += weight;
+
+      const st = statsMap[out.cardId];
       st.wins += worldWinScore * weight;
       st.total += weight;
       st.worldScores.push(worldWinScore);
-      if (!nodesRef.timedOut) {
-        if (val > 0) st.exactWins++;
+      if (!out.timedOut) {
+        if (out.val > 0) st.exactWins++;
         else st.exactLosses++;
       }
     }
+    if (diag && worldKey) diag.solvedWorldKeys.push(worldKey);
     solvedWorlds++;
   }
 

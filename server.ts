@@ -61,8 +61,13 @@ import {
   parseRoundLearningSample,
 } from './src/game/ai-self-learn.ts';
 import {
+  evaluateOnlineBidAsync,
+  evaluateOnlineCallAsync,
+  evaluateOnlineDiscardAsync,
   evaluateOnlinePlayMultiShard,
   isOnlineSoloForced,
+  shutdownOnlineBotPool,
+  warmupOnlineBotPool,
 } from './src/game/online-bot-ai.ts';
 import {
   buildMatchAnalysisPrompt,
@@ -97,10 +102,12 @@ import {
 } from './src/game/timers.ts';
 import {
   AUCTION_BID_COOLDOWN_MS,
+  buildFriendLobbyPayload,
   buildOnlineAllLastForcedNotice,
   classifyAuctionBid,
   findCompletedMatchSeat,
   isAuctionBidLocked,
+  joinOrCreateFriendRoom,
   markConnDisconnectedInFriendRooms,
   pruneCompletedMatches,
   pruneExpiredFriendRooms,
@@ -108,6 +115,7 @@ import {
   removeConnFromRooms,
   resolveOnlineAllLastForcedSeat,
   shouldAutoConfirmDisconnectedSeat,
+  shouldAutoStartFriendRoom,
   shouldBotTakeoverOnDisconnect,
   validateOnlineDeputyCall,
   type CompletedMatchEntry,
@@ -1100,7 +1108,6 @@ const queues = { ranked: [] as RankedQueueEntry[] };
 const friendRooms = new Map<string, any>();
 const rematchGroups = new Map<string, RematchGroup>();
 const completedMatches = new Map<string, CompletedMatchEntry<any>>();
-const recentChats: Array<{ from: string; text: string; at: number }> = [];
 
 function sanitizeClientId(raw: unknown): string | null {
   return typeof raw === 'string' && /^[a-zA-Z0-9_-]{4,64}$/.test(raw) ? raw : null;
@@ -1113,12 +1120,7 @@ function notifyAffectedFriendRooms(
     if (item.deleted || !item.room) continue;
     for (const x of item.room.players) {
       if (x.disconnectedAt) continue;
-      sendSafe(conns.get(x.id), {
-        type: 'friend-lobby',
-        code: item.code,
-        count: item.room.players.length,
-        host: x.id === item.room.host,
-      });
+      sendSafe(conns.get(x.id), buildFriendLobbyPayload(item.room, x.id));
     }
   }
 }
@@ -2231,31 +2233,91 @@ function onlineFinishRound(m: any) {
 function runOnlineBotAuctionSeat(m: any, seat: number) {
   if (m.phase !== 'auction' || !m.auction || m.auction.needsHumanConfirm) return;
   if (!m.seats[seat]?.bot || !m.auction.active.includes(seat) || m.auction.approved[seat]) return;
-  m.auction.botSeen[seat] = m.auction.version;
+  if (!m.auction.botPending) m.auction.botPending = [false, false, false, false, false];
+  if (m.auction.botPending[seat]) return;
+
+  const auctionRef = m.auction;
+  const expectedRound = m.round;
+  const expectedDealSeq = m.dealSeq;
+  const expectedVersion = auctionRef.version;
+
+  auctionRef.botSeen[seat] = expectedVersion;
+  auctionRef.botPending[seat] = true;
+
+  const hand = m.seats[seat].hand;
   const params = normalizeBotStrategy(m.botStrategy);
-  const role = determineRole(m.seats[seat].hand, params, m.kitty || []);
+  const role = determineRole(hand, params, m.kitty || []);
   const receivedSignals = extractReceivedSignals(m.bidHistory || [], seat, m.round, params);
-  const dec = decideNextBid(m.seats[seat].hand, m.auction.high, role, params, receivedSignals, {
+  const highSnap = { ...auctionRef.high };
+  const bidCtx = {
     bidHistory: m.bidHistory,
     mySeat: seat,
     openKitty: m.kitty,
     matchScores: m.matchScores,
     round: m.round,
-    minBid: m.auction.minBid,
+    minBid: auctionRef.minBid,
     mult: m.mult,
     matchRatingRounds: m.matchRatingRounds || [],
-  });
-  const myRoundBids = (m.bidHistory || []).filter((b: any) => b.round === m.round && b.seat === seat && Number(b.num) >= 13);
-  const lastMyBid = myRoundBids.length > 0 ? myRoundBids[myRoundBids.length - 1] : null;
-  if (dec.type === 'BID' && classifyAuctionBid(m.auction, seat, dec.num, dec.suit as BidSuit, lastMyBid) !== 'invalid') {
-    onlineDoBid(m, seat, dec.num, dec.suit as BidSuit, false, dec.intent);
-  } else if (m.auction.requiredBidSeat === seat && m.auction.high.num < 13) {
-    const forcedNum = m.auction.minBid || 13;
-    const forcedSuit = strongestSuit(m.seats[seat].hand) as BidSuit;
-    onlineDoBid(m, seat, forcedNum, forcedSuit, false, 'forced-stand');
-  } else {
-    onlineDoApprove(m, seat);
-  }
+  };
+
+  void evaluateOnlineBidAsync(hand, highSnap, role, params, receivedSignals, bidCtx)
+    .then(dec => {
+      if (
+        m.phase !== 'auction' ||
+        m.round !== expectedRound ||
+        m.dealSeq !== expectedDealSeq ||
+        m.auction !== auctionRef ||
+        auctionRef.needsHumanConfirm ||
+        auctionRef.version !== expectedVersion ||
+        !m.seats[seat]?.bot ||
+        !auctionRef.active.includes(seat) ||
+        auctionRef.approved[seat]
+      ) {
+        return;
+      }
+      const myRoundBids = (m.bidHistory || []).filter((b: any) => b.round === m.round && b.seat === seat && Number(b.num) >= 13);
+      const lastMyBid = myRoundBids.length > 0 ? myRoundBids[myRoundBids.length - 1] : null;
+      if (dec.type === 'BID' && classifyAuctionBid(auctionRef, seat, dec.num, dec.suit as BidSuit, lastMyBid) !== 'invalid') {
+        onlineDoBid(m, seat, dec.num, dec.suit as BidSuit, false, dec.intent);
+      } else if (auctionRef.requiredBidSeat === seat && auctionRef.high.num < 13) {
+        const forcedNum = auctionRef.minBid || 13;
+        const forcedSuit = strongestSuit(m.seats[seat].hand) as BidSuit;
+        onlineDoBid(m, seat, forcedNum, forcedSuit, false, 'forced-stand');
+      } else {
+        onlineDoApprove(m, seat);
+      }
+    })
+    .catch(err => {
+      console.warn('[online-bot-ai] bid error:', (err as Error)?.message || err);
+      if (
+        m.phase !== 'auction' ||
+        m.round !== expectedRound ||
+        m.dealSeq !== expectedDealSeq ||
+        m.auction !== auctionRef ||
+        auctionRef.needsHumanConfirm ||
+        auctionRef.version !== expectedVersion ||
+        !m.seats[seat]?.bot ||
+        !auctionRef.active.includes(seat) ||
+        auctionRef.approved[seat]
+      ) {
+        return;
+      }
+      const dec = decideNextBid(hand, highSnap, role, params, receivedSignals, bidCtx);
+      const myRoundBids = (m.bidHistory || []).filter((b: any) => b.round === m.round && b.seat === seat && Number(b.num) >= 13);
+      const lastMyBid = myRoundBids.length > 0 ? myRoundBids[myRoundBids.length - 1] : null;
+      if (dec.type === 'BID' && classifyAuctionBid(auctionRef, seat, dec.num, dec.suit as BidSuit, lastMyBid) !== 'invalid') {
+        onlineDoBid(m, seat, dec.num, dec.suit as BidSuit, false, dec.intent);
+      } else if (auctionRef.requiredBidSeat === seat && auctionRef.high.num < 13) {
+        const forcedNum = auctionRef.minBid || 13;
+        const forcedSuit = strongestSuit(m.seats[seat].hand) as BidSuit;
+        onlineDoBid(m, seat, forcedNum, forcedSuit, false, 'forced-stand');
+      } else {
+        onlineDoApprove(m, seat);
+      }
+    })
+    .finally(() => {
+      if (auctionRef.botPending) auctionRef.botPending[seat] = false;
+    });
 }
 
 function buildOnlinePlayCtx(m: any, seat: number, params: StrategyParams) {
@@ -2287,7 +2349,7 @@ function buildOnlinePlayCtx(m: any, seat: number, params: StrategyParams) {
     isRevealed: !!c.revealedCall,
     isNapLeading: m.trick.length > 0 && m.trick[0].seat === c.nap,
     lastSeat: m.trick.length === 4,
-    params: { ...normalizeBotStrategy(params), maxThinkTimeMs: m.kind === 'friend' ? 800 : 650 },
+    params: { ...normalizeBotStrategy(params), maxThinkTimeMs: m.kind === 'friend' ? 750 : 650 },
     call: c.call,
     points: m.seats.map((s: any) => s.points),
     allianceKittyPoints: m.allianceKittyPoints,
@@ -2359,38 +2421,108 @@ function runOnlineBotStep(m: any, forceSeat?: number) {
     return;
   }
   if (m.phase === 'discard' && (isForced || m.seats[targetSeat]?.bot)) {
+    if (m.botThinking) return;
+    const expectedRound = m.round;
+    const expectedDealSeq = m.dealSeq;
+    const hand = m.seats[targetSeat].hand as Card[];
+    const suit = m.contract.suit;
     const receivedSignals = extractReceivedSignals(m.bidHistory || [], targetSeat, m.round, params);
     const rolloutBudgetMs = (m.kind === 'friend' && !isForced) ? 600 : 350;
-    const drop = chooseDiscard(m.seats[targetSeat].hand, m.contract.suit, {
+    const discardOpts = {
       num: m.contract.num, params, receivedSignals, seat: targetSeat, bidHistory: m.bidHistory, rolloutBudgetMs,
-    }).map(c => c.id);
-    onlineDiscard(m, targetSeat, drop);
+    };
+    m.botThinking = true;
+    void evaluateOnlineDiscardAsync(hand, suit, discardOpts)
+      .then(chosen => {
+        if (
+          m.phase !== 'discard' ||
+          m.round !== expectedRound ||
+          m.dealSeq !== expectedDealSeq ||
+          m.active !== targetSeat
+        ) {
+          return;
+        }
+        onlineDiscard(m, targetSeat, chosen.map(c => c.id));
+      })
+      .catch(err => {
+        console.warn('[online-bot-ai] discard error:', (err as Error)?.message || err);
+        if (
+          m.phase === 'discard' &&
+          m.round === expectedRound &&
+          m.dealSeq === expectedDealSeq &&
+          m.active === targetSeat
+        ) {
+          const drop = chooseDiscard(hand, suit, discardOpts).map(c => c.id);
+          onlineDiscard(m, targetSeat, drop);
+        }
+      })
+      .finally(() => {
+        m.botThinking = false;
+      });
     return;
   }
   if (m.phase === 'call' && (isForced || m.seats[targetSeat]?.bot)) {
+    if (m.botThinking) return;
+    const expectedRound = m.round;
+    const expectedDealSeq = m.dealSeq;
     const hand = m.seats[targetSeat].hand;
     const forceSolo = Boolean(m.contract.solo) || isOnlineSoloForced(m.matchScores, m.mult, m.round, targetSeat);
     const receivedSignals = extractReceivedSignals(m.bidHistory || [], targetSeat, m.round, params);
     const rolloutBudgetMs = (m.kind === 'friend' && !isForced) ? 600 : 350;
-    const call = chooseNapoleonCall(
+    const callCtx = {
+      seat: targetSeat,
+      bidHistory: m.bidHistory,
+      rolloutBudgetMs,
+      forceSolo,
+      round: m.round,
+      mult: m.mult,
+      matchScores: m.matchScores,
+      matchRatingRounds: m.matchRatingRounds || [],
+    };
+    m.botThinking = true;
+    void evaluateOnlineCallAsync(
       hand,
       m.discardedKitty,
       m.contract.suit,
       m.contract.num,
       params,
       receivedSignals,
-      {
-        seat: targetSeat,
-        bidHistory: m.bidHistory,
-        rolloutBudgetMs,
-        forceSolo,
-        round: m.round,
-        mult: m.mult,
-        matchScores: m.matchScores,
-        matchRatingRounds: m.matchRatingRounds || [],
-      },
-    );
-    onlineCallCard(m, targetSeat, call.suit, call.rank);
+      callCtx,
+    )
+      .then(call => {
+        if (
+          m.phase !== 'call' ||
+          m.round !== expectedRound ||
+          m.dealSeq !== expectedDealSeq ||
+          m.active !== targetSeat
+        ) {
+          return;
+        }
+        onlineCallCard(m, targetSeat, call.suit, call.rank as Rank);
+      })
+      .catch(err => {
+        console.warn('[online-bot-ai] call error:', (err as Error)?.message || err);
+        if (
+          m.phase === 'call' &&
+          m.round === expectedRound &&
+          m.dealSeq === expectedDealSeq &&
+          m.active === targetSeat
+        ) {
+          const call = chooseNapoleonCall(
+            hand,
+            m.discardedKitty,
+            m.contract.suit,
+            m.contract.num,
+            params,
+            receivedSignals,
+            callCtx,
+          );
+          onlineCallCard(m, targetSeat, call.suit, call.rank);
+        }
+      })
+      .finally(() => {
+        m.botThinking = false;
+      });
     return;
   }
   if (m.phase === 'play' && (isForced || m.seats[targetSeat]?.bot)) {
@@ -2407,7 +2539,7 @@ function runOnlineBotStep(m: any, forceSeat?: number) {
     void evaluateOnlinePlayMultiShard(ctx, {
       shards: isFriendDeep ? 6 : (isForced ? 3 : 4),
       perShardMs: isForced ? 350 : (isFriendDeep ? 750 : 650),
-      maxTotalMs: isForced ? 1100 : (isFriendDeep ? 4800 : 2600),
+      maxTotalMs: isForced ? 1100 : (isFriendDeep ? 3600 : 2200),
       yieldBetweenShards: true,
     })
       .then(chosen => {
@@ -2592,6 +2724,7 @@ const matchTickTimer = setInterval(() => {
         const readyBot = m.auction.active.find((s: number) =>
           m.seats[s]?.bot &&
           !m.auction.approved[s] &&
+          !m.auction.botPending?.[s] &&
           (m.auction.requiredBidSeat === null || m.auction.requiredBidSeat === s) &&
           (m.auction.botSeen?.[s] ?? -1) < m.auction.version &&
           !isAuctionBidLocked(m.auction, s, now) &&
@@ -2722,9 +2855,6 @@ wss.on('connection', (ws) => {
   conns.set(id, conn);
   ws.on('pong', () => { conn.isAlive = true; });
   sendSafe(conn, { type: 'connected' });
-  if (recentChats.length > 0) {
-    sendSafe(conn, { type: 'chat-history', messages: recentChats });
-  }
   broadcastPresence();
 
   ws.on('message', (raw) => {
@@ -2738,14 +2868,6 @@ wss.on('connection', (ws) => {
     }
 
     if (msg.type === 'chat') {
-      const text = String(msg.text || '').slice(0, 200).trim();
-      const name = String(msg.name || conn.username || 'ゲスト').trim().slice(0, 24) || 'ゲスト';
-      if (!text) return;
-      const entry = { from: name, text, at: Date.now() };
-      recentChats.push(entry);
-      if (recentChats.length > 30) recentChats.shift();
-      const chatMsg = { type: 'chat-message', ...entry };
-      for (const c of conns.values()) sendSafe(c, { ...chatMsg, self: c.id === conn.id });
       return;
     }
 
@@ -2828,64 +2950,50 @@ wss.on('connection', (ws) => {
         return;
       }
 
+      const clientId = sanitizeClientId(msg.clientId);
+      const normalizedCode = normalizeRoomCode(msg.code);
+      const intent =
+        msg.intent === 'create'
+          ? 'create'
+          : msg.intent === 'join'
+            ? 'join'
+            : normalizedCode
+              ? 'join'
+              : 'create';
+      const joinRes = joinOrCreateFriendRoom(
+        friendRooms,
+        {
+          intent,
+          code: normalizedCode || null,
+          connId: conn.id,
+          uid: conn.authUserId,
+          clientId,
+          username: conn.username,
+          rating: conn.rating,
+        },
+        makeCode,
+      );
+      if (!joinRes.ok) {
+        sendSafe(conn, { type: 'room-error', message: joinRes.message });
+        return;
+      }
+
       const removedRanked = removeRankedQueueEntry(queues.ranked, { connId: conn.id, uid: conn.authUserId });
       if (removedRanked) {
         broadcastRankedQueueStatus();
         broadcastPresence();
       }
-      const clientId = sanitizeClientId(msg.clientId);
-      const code = normalizeRoomCode(msg.code) || makeCode();
-      // Detach from any other friend room before creating/joining the target room
-      for (const [otherCode, otherRoom] of friendRooms.entries()) {
-        if (otherCode === code) continue;
-        const matchPlayer = otherRoom.players.find(
-          (p: any) =>
-            p.id === conn.id ||
-            (conn.authUserId && p.authUserId && p.authUserId === conn.authUserId) ||
-            (clientId && p.clientId && p.clientId === clientId),
-        );
-        if (matchPlayer) {
-          const single = new Map([[otherCode, otherRoom]]);
-          const affected = removeConnFromRooms(single, matchPlayer.id);
-          if (affected[0]?.deleted) friendRooms.delete(otherCode);
-          notifyAffectedFriendRooms(affected);
-        }
-      }
-      let room = friendRooms.get(code);
-      if (!room) {
-        room = { code, host: conn.id, players: [], updatedAt: Date.now() };
-        friendRooms.set(code, room);
-      }
-      const reattached = reattachFriendRoomMember(
-        new Map([[code, room]]),
-        {
-          newConnId: conn.id,
-          uid: conn.authUserId,
-          clientId,
-          username: conn.username,
-          rating: conn.rating,
-          code,
-        },
-      );
-      if (!reattached && !room.players.some((x: any) => x.id === conn.id) && room.players.length < 5) {
-        room.players.push({
-          id: conn.id,
-          authUserId: conn.authUserId,
-          clientId,
-          username: conn.username,
-          rating: conn.rating,
-          disconnectedAt: null,
-        });
-        room.updatedAt = Date.now();
-      }
+      notifyAffectedFriendRooms(joinRes.affectedOtherRooms);
+
+      const { code: targetCode, room } = joinRes;
       room.players.forEach((x: any) => {
         if (!x.disconnectedAt) {
-          sendSafe(conns.get(x.id), { type: 'friend-lobby', code, count: room.players.length, host: x.id === room.host });
+          sendSafe(conns.get(x.id), buildFriendLobbyPayload(room, x.id));
         }
       });
-      if (room.players.length >= 5) {
-        friendRooms.delete(code);
-        beginOnlineMatch('friend', code, room.players);
+      if (shouldAutoStartFriendRoom(room)) {
+        friendRooms.delete(targetCode);
+        beginOnlineMatch('friend', targetCode, room.players);
       }
       return;
     }
@@ -2918,13 +3026,12 @@ wss.on('connection', (ws) => {
       if (reattached) {
         for (const x of reattached.room.players) {
           if (!x.disconnectedAt) {
-            sendSafe(conns.get(x.id), {
-              type: 'friend-lobby',
-              code: reattached.code,
-              count: reattached.room.players.length,
-              host: x.id === reattached.room.host,
-            });
+            sendSafe(conns.get(x.id), buildFriendLobbyPayload(reattached.room, x.id));
           }
+        }
+        if (shouldAutoStartFriendRoom(reattached.room)) {
+          friendRooms.delete(reattached.code);
+          beginOnlineMatch('friend', reattached.code, reattached.room.players);
         }
         return;
       }
@@ -2947,7 +3054,10 @@ wss.on('connection', (ws) => {
       for (const [code, room] of friendRooms.entries()) {
         if (room.host === conn.id) {
           friendRooms.delete(code);
-          beginOnlineMatch('friend', code, room.players);
+          const connectedPlayers = room.players.filter((p: any) => !p.disconnectedAt);
+          if (connectedPlayers.length > 0) {
+            beginOnlineMatch('friend', code, connectedPlayers);
+          }
           break;
         }
       }
@@ -3448,6 +3558,8 @@ async function start() {
     await viteReadyPromise;
   }
 
+  void warmupOnlineBotPool().catch(() => {});
+
   // Idle-aware internal background COM self-play evolution
   let selfLearnInitialTimer: ReturnType<typeof setTimeout> | null = null;
   let selfLearnIntervalTimer: ReturnType<typeof setInterval> | null = null;
@@ -3503,6 +3615,7 @@ async function start() {
     clearInterval(matchTickTimer);
     clearInterval(queueSweeperTimer);
     clearInterval(wsHeartbeat);
+    void shutdownOnlineBotPool().catch(() => {});
     persistStore();
     for (const conn of conns.values()) {
       try { conn.ws.terminate(); } catch {}

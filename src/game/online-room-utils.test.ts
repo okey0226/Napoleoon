@@ -218,7 +218,13 @@ test('classifyAuctionBid allows 13-level appeal sub-bids while high.num === 13 a
   assert.equal(classifyAuctionBid(high14Diamond, 0, 14, '♥'), 'overtake');
 });
 
-test('friend room disconnect grace retains host and guest members until TTL expiration', () => {
+import {
+  buildFriendLobbyPayload,
+  joinOrCreateFriendRoom,
+  shouldAutoStartFriendRoom,
+} from './online-room-utils.ts';
+
+test('friend room disconnect grace retains members until TTL expiration and hands off host to earliest connected joiner', () => {
   const t0 = 1_000_000;
   const rooms = new Map<string, FriendRoomGraceLike>([
     [
@@ -235,37 +241,206 @@ test('friend room disconnect grace retains host and guest members until TTL expi
     ],
   ]);
 
-  // Brief disconnect marks host disconnected without destroying room or stealing host
+  // Host disconnects while Guest is connected -> host transfers to earliest connected joiner
   const marked = markConnDisconnectedInFriendRooms(rooms, 'conn-host-1', t0 + 1000);
   assert.equal(marked.length, 1);
   assert.equal(marked[0].deleted, false);
   assert.equal(rooms.get('あいしてる')?.players.length, 2);
-  assert.equal(rooms.get('あいしてる')?.host, 'conn-host-1');
+  assert.equal(rooms.get('あいしてる')?.host, 'conn-guest-1');
   assert.equal(rooms.get('あいしてる')?.players[0].disconnectedAt, t0 + 1000);
 
-  // Before TTL expiry, prune keeps disconnected host
+  // Before TTL expiry, prune keeps disconnected original host
   const notYetExpired = pruneExpiredFriendRooms(rooms, t0 + FRIEND_ROOM_DISCONNECT_GRACE_MS - 1000);
   assert.equal(notYetExpired.length, 0);
   assert.equal(rooms.get('あいしてる')?.players.length, 2);
 
-  // Host reconnects with new socket connId and matching clientId -> reclaims host & clears disconnectedAt
+  // Original host reconnects with new socket connId and matching clientId -> reattaches cleanly as connected member
   const reattached = reattachFriendRoomMember(
     rooms,
     { newConnId: 'conn-host-2', clientId: 'cli-host', username: 'Host', code: 'あいしてる' },
     t0 + 10_000,
   );
   assert.ok(reattached);
-  assert.equal(reattached.host, true);
-  assert.equal(rooms.get('あいしてる')?.host, 'conn-host-2');
+  assert.equal(rooms.get('あいしてる')?.players[0].id, 'conn-host-2');
   assert.equal(rooms.get('あいしてる')?.players[0].disconnectedAt, null);
 
-  // Guest disconnects and expires after TTL -> only expired guest is pruned
+  // Current host (Guest) disconnects and expires after TTL -> host transfers back to remaining connected member (Host)
   markConnDisconnectedInFriendRooms(rooms, 'conn-guest-1', t0 + 20_000);
+  assert.equal(rooms.get('あいしてる')?.host, 'conn-host-2');
   const pruned = pruneExpiredFriendRooms(rooms, t0 + 20_000 + FRIEND_ROOM_DISCONNECT_GRACE_MS + 1);
   assert.equal(pruned.length, 1);
   assert.equal(pruned[0].deleted, false);
   assert.deepEqual(rooms.get('あいしてる')?.players.map(p => p.id), ['conn-host-2']);
 });
 
+test('Change C TDD: full 5/5 room rejects 6th joiner without evicting prior room', () => {
+  const rooms = new Map<string, FriendRoomGraceLike>([
+    [
+      'FULL5',
+      {
+        code: 'FULL5',
+        host: 'p1',
+        players: [1, 2, 3, 4, 5].map(n => ({
+          id: `p${n}`,
+          clientId: `cli-${n}`,
+          username: `Player${n}`,
+          disconnectedAt: null,
+        })),
+      },
+    ],
+    [
+      'OTHER',
+      {
+        code: 'OTHER',
+        host: 'p6',
+        players: [{ id: 'p6', clientId: 'cli-6', username: 'Player6', disconnectedAt: null }],
+      },
+    ],
+  ]);
 
+  const res = joinOrCreateFriendRoom(
+    rooms,
+    {
+      intent: 'join',
+      code: 'FULL5',
+      connId: 'p6',
+      clientId: 'cli-6',
+      username: 'Player6',
+    },
+    () => 'NEW123',
+  );
+  assert.equal(res.ok, false);
+  if (!res.ok) {
+    assert.equal(res.reason, 'full');
+  }
+  assert.equal(rooms.get('FULL5')?.players.length, 5);
+  // Prior room OTHER must remain intact!
+  assert.deepEqual(rooms.get('OTHER')?.players.map(p => p.id), ['p6']);
+});
 
+test('Change C TDD: join intent to non-existent room fails with not-found and does not create phantom room or drop prior room', () => {
+  const rooms = new Map<string, FriendRoomGraceLike>([
+    [
+      'EXIST',
+      {
+        code: 'EXIST',
+        host: 'p1',
+        players: [{ id: 'p1', clientId: 'cli-1', username: 'Alice', disconnectedAt: null }],
+      },
+    ],
+  ]);
+
+  const res = joinOrCreateFriendRoom(
+    rooms,
+    {
+      intent: 'join',
+      code: 'NOPE99',
+      connId: 'p1',
+      clientId: 'cli-1',
+      username: 'Alice',
+    },
+    () => 'GEN999',
+  );
+  assert.equal(res.ok, false);
+  if (!res.ok) {
+    assert.equal(res.reason, 'not-found');
+  }
+  assert.equal(rooms.has('NOPE99'), false);
+  assert.equal(rooms.get('EXIST')?.players.length, 1);
+});
+
+test('Change C TDD: create intent fails cleanly if non-member targets an existing room code', () => {
+  const rooms = new Map<string, FriendRoomGraceLike>([
+    [
+      'DUP1',
+      {
+        code: 'DUP1',
+        host: 'p1',
+        players: [{ id: 'p1', clientId: 'cli-1', username: 'Host', disconnectedAt: null }],
+      },
+    ],
+  ]);
+
+  const res = joinOrCreateFriendRoom(
+    rooms,
+    {
+      intent: 'create',
+      code: 'DUP1',
+      connId: 'p2',
+      clientId: 'cli-2',
+      username: 'Intruder',
+    },
+    () => 'GEN999',
+  );
+  assert.equal(res.ok, false);
+  if (!res.ok) {
+    assert.equal(res.reason, 'already-exists');
+  }
+  assert.equal(rooms.get('DUP1')?.players.length, 1);
+});
+
+test('Change C TDD: 5/5 room with a disconnected member blocks auto-start, rejects 6th stranger, and auto-starts upon reconnect', () => {
+  const rooms = new Map<string, FriendRoomGraceLike>([
+    [
+      'GHOST5',
+      {
+        code: 'GHOST5',
+        host: 'p1',
+        players: [
+          { id: 'p1', clientId: 'c1', username: 'P1', disconnectedAt: null },
+          { id: 'p2', clientId: 'c2', username: 'P2', disconnectedAt: null },
+          { id: 'p3', clientId: 'c3', username: 'P3', disconnectedAt: null },
+          { id: 'p4', clientId: 'c4', username: 'P4', disconnectedAt: null },
+          { id: 'p5-old', clientId: 'c5', username: 'P5', disconnectedAt: 12345 },
+        ],
+      },
+    ],
+  ]);
+
+  assert.equal(shouldAutoStartFriendRoom(rooms.get('GHOST5')!), false);
+
+  const stranger = joinOrCreateFriendRoom(
+    rooms,
+    { intent: 'join', code: 'GHOST5', connId: 'p6', clientId: 'c6', username: 'P6' },
+    () => 'X',
+  );
+  assert.equal(stranger.ok, false);
+  if (!stranger.ok) {
+    assert.equal(stranger.reason, 'full-with-disconnected');
+  }
+
+  // Disconnected member P5 reconnects -> all 5 connected -> ready to auto-start!
+  const rejoined = joinOrCreateFriendRoom(
+    rooms,
+    { intent: 'join', code: 'GHOST5', connId: 'p5-new', clientId: 'c5', username: 'P5' },
+    () => 'X',
+  );
+  assert.equal(rejoined.ok, true);
+  assert.equal(shouldAutoStartFriendRoom(rooms.get('GHOST5')!), true);
+});
+
+test('Change C TDD: buildFriendLobbyPayload includes member connection status without leaking uid or clientId', () => {
+  const room: FriendRoomGraceLike = {
+    code: 'TEST1',
+    host: 'conn-1',
+    players: [
+      { id: 'conn-1', authUserId: 'secret-uid-1', clientId: 'cli-secret-1', username: 'HostSan', disconnectedAt: null },
+      { id: 'conn-2', authUserId: 'secret-uid-2', clientId: 'cli-secret-2', username: 'WaitSan', disconnectedAt: 5000 },
+    ],
+  };
+
+  const payload = buildFriendLobbyPayload(room, 'conn-1');
+  assert.equal(payload.type, 'friend-lobby');
+  assert.equal(payload.code, 'TEST1');
+  assert.equal(payload.count, 2);
+  assert.equal(payload.connectedCount, 1);
+  assert.equal(payload.host, true);
+  assert.deepEqual(payload.members, [
+    { name: 'HostSan', connected: true, host: true },
+    { name: 'WaitSan', connected: false, host: false },
+  ]);
+  const serialized = JSON.stringify(payload);
+  assert.equal(serialized.includes('secret-uid'), false);
+  assert.equal(serialized.includes('cli-secret'), false);
+  assert.equal(serialized.includes('conn-1'), false);
+});

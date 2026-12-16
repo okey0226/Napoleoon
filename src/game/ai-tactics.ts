@@ -66,9 +66,16 @@ import {
   evaluateIntentionalSoloWithRollout,
   grandmasterChooseCard,
   mergePlayShardResults,
+  applyCheapestGuaranteedFollowGuard,
   type PlayShardResult,
   type ExtraPlayContext,
 } from './ai-superhuman.ts';
+import {
+  resolveBooleanSwitch,
+  resolveMightyUraMode,
+  isMightyOrUraJackCard,
+  applyPostRevealSpendRestoration,
+} from './post-reveal-spend.ts';
 import {
   visibleDiscardedKitty,
   extractAuctionRoleAppeals,
@@ -5024,18 +5031,42 @@ export function evaluatePlayShard(ctx: any): PlayShardResult {
   if (!legal.length) return { mode: 'forced', playableIds: [] };
   if (legal.length === 1) return { mode: 'forced', cardId: legal[0].id, playableIds: [legal[0].id] };
 
-  const rawPlayableLegal = getPrunedLegalForMCTS({ ...ctx, legal: enforceLeadRule(ctx, legal) });
-  if (rawPlayableLegal.length <= 1) {
-    const id = rawPlayableLegal[0]?.id || legal[0].id;
-    return { mode: 'forced', cardId: id, playableIds: [id] };
-  }
+  const isFollow = Array.isArray(ctx.trick) && ctx.trick.length > 0 && legal.length > 1;
+  const followForcedSearch = isFollow && resolveBooleanSwitch(ctx, '__FOLLOW_FORCED_SEARCH', true);
+  const mightyUraMode = isFollow ? resolveMightyUraMode(ctx) : 'off';
+  const diag = ctx?._diag && typeof ctx._diag === 'object' ? ctx._diag : null;
 
-  // Zero-Blunder Hard Guard: strip mathematically dominated blunders BEFORE search!
-  const playableLegal = filterDominatedBlunders({ ...ctx, legal: rawPlayableLegal }, rawPlayableLegal);
-  const playableIds = playableLegal.map(c => c.id);
-  if (playableLegal.length <= 1) {
-    const id = playableLegal[0]?.id || rawPlayableLegal[0].id;
-    return { mode: 'forced', cardId: id, playableIds: [id] };
+  const baseLegal = enforceLeadRule(ctx, legal);
+  const rawPlayableLegal = getPrunedLegalForMCTS({ ...ctx, legal: baseLegal });
+  let sProtectedPruned: Card[] = rawPlayableLegal;
+  let playableLegal: Card[];
+  let followCollapsed = false;
+
+  if (rawPlayableLegal.length <= 1) {
+    if (!followForcedSearch) {
+      const id = rawPlayableLegal[0]?.id || legal[0].id;
+      if (diag) diag.collapseStage = 'stage1_forced';
+      return { mode: 'forced', cardId: id, playableIds: [id] };
+    }
+    followCollapsed = true;
+    playableLegal = baseLegal.slice();
+    if (diag) diag.followForcedRestored = 'stage1';
+  } else {
+    // Zero-Blunder Hard Guard: strip mathematically dominated blunders BEFORE search!
+    const afterBlunder = filterDominatedBlunders({ ...ctx, legal: rawPlayableLegal }, rawPlayableLegal);
+    sProtectedPruned = afterBlunder;
+    if (afterBlunder.length <= 1) {
+      if (!followForcedSearch) {
+        const id = afterBlunder[0]?.id || rawPlayableLegal[0].id;
+        if (diag) diag.collapseStage = 'stage2_forced';
+        return { mode: 'forced', cardId: id, playableIds: [id] };
+      }
+      followCollapsed = true;
+      playableLegal = baseLegal.slice();
+      if (diag) diag.followForcedRestored = 'stage2';
+    } else {
+      playableLegal = afterBlunder;
+    }
   }
 
   const isNapSide = isOnNapSide(ctx);
@@ -5044,10 +5075,72 @@ export function evaluatePlayShard(ctx: any): PlayShardResult {
     const mustFollow = playableLegal.every(c => c.suit === ledSuit);
     const canBeatSameTwo = playableLegal.some(c => cardPower(ctx.contract, ctx.trickNo ?? 0, c, [...ctx.trick, { seat: ctx.seat, card: c }]) > 6000);
     if (mustFollow && !canBeatSameTwo) {
-      const safe = chooseSafeFollowForSameTwo(ctx);
-      if (safe) return { mode: 'forced', cardId: safe.id, playableIds };
+      if (!followForcedSearch) {
+        const safe = chooseSafeFollowForSameTwo(ctx);
+        if (safe) {
+          if (diag) diag.collapseStage = 'same_two_forced';
+          return { mode: 'forced', cardId: safe.id, playableIds: playableLegal.map(c => c.id) };
+        }
+      } else {
+        followCollapsed = true;
+        playableLegal = baseLegal.slice();
+        if (diag) diag.followForcedRestored = 'same_two';
+      }
     }
   }
+
+  if (isFollow && mightyUraMode !== 'off' && playableLegal.length < baseLegal.length) {
+    const playableSet = new Set(playableLegal.map(c => c.id));
+    if (mightyUraMode === 'all') {
+      const restored = baseLegal.filter(c => !playableSet.has(c.id)).map(c => c.id);
+      playableLegal = baseLegal.slice();
+      if (diag) {
+        diag.mightyUraMode = 'all';
+        diag.mightyUraTriggered = restored.length > 0;
+        diag.mightyUraRestoredIds = restored;
+      }
+    } else if (mightyUraMode === 'on') {
+      const missingMightyUra = baseLegal.filter(c => isMightyOrUraJackCard(c, ctx.contract) && !playableSet.has(c.id));
+      if (missingMightyUra.length > 0) {
+        const restoreSet = new Set([...playableSet, ...missingMightyUra.map(c => c.id)]);
+        playableLegal = baseLegal.filter(c => restoreSet.has(c.id));
+        if (diag) {
+          diag.mightyUraMode = 'on';
+          diag.mightyUraTriggered = true;
+          diag.mightyUraRestoredIds = missingMightyUra.map(c => c.id);
+        }
+      }
+    }
+  }
+
+  if (isFollow) {
+    const spendRes = applyPostRevealSpendRestoration(ctx, baseLegal, sProtectedPruned, playableLegal);
+    playableLegal = spendRes.candidates;
+    if (diag) {
+      diag.followCollapsed = followCollapsed;
+      diag.postRevealConditionMet = spendRes.conditionMet;
+      diag.postRevealTriggered = spendRes.triggered;
+      diag.postRevealRestoredIds = spendRes.restoredIds;
+    }
+
+    if (playableLegal.length > 1) {
+      const guardRes = applyCheapestGuaranteedFollowGuard(ctx, playableLegal);
+      if (guardRes.triggered) {
+        playableLegal = guardRes.candidates;
+        if (diag) {
+          diag.cheapestGuardTriggered = true;
+          diag.cheapestGuardRemovedIds = guardRes.removedIds;
+          diag.cheapestGuaranteedIds = guardRes.cheapestGuaranteedIds;
+        }
+        if (playableLegal.length <= 1) {
+          const id = playableLegal[0]?.id || baseLegal[0].id;
+          return { mode: 'forced', cardId: id, playableIds: [id] };
+        }
+      }
+    }
+  }
+
+  const playableIds = playableLegal.map(c => c.id);
 
   const requestedMs = ctx.params?.maxThinkTimeMs ?? 900;
   const thinkBudget = isNapSide
@@ -5067,12 +5160,20 @@ export function evaluatePlayShard(ctx: any): PlayShardResult {
   if (useExactEndgame) {
     try {
       const solved = solveEndgamePIMC(mctsCtx, playableLegal, rng, Math.floor(thinkBudget * 0.90));
-      if (solved && solved.solvedWorlds > 0) {
+      if (solved) {
+        if (solved.solvedWorlds > 0) {
+          return {
+            mode: 'endgame',
+            cardId: solved.bestCard.id,
+            evMap: solved.evMap,
+            solvedWorlds: solved.solvedWorlds,
+            playableIds,
+          };
+        }
         return {
           mode: 'endgame',
-          cardId: solved.bestCard.id,
-          evMap: solved.evMap,
-          solvedWorlds: solved.solvedWorlds,
+          evMap: {},
+          solvedWorlds: 0,
           playableIds,
         };
       }

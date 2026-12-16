@@ -192,15 +192,3 @@ export function diffTableSoundEvents(
   return events;
 }
 
-/** Determines whether an incoming live chat message should trigger the chat notification sound. */
-export function shouldPlayChatReceiveSound(
-  msg: { from?: string; text?: string; self?: boolean },
-  myDisplayName?: string | null,
-): boolean {
-  if (!msg || !String(msg.text || '').trim()) return false;
-  if (typeof msg.self === 'boolean') return !msg.self;
-  const sender = String(msg.from || '').trim();
-  const mine = String(myDisplayName || '').trim();
-  if (!sender || !mine) return true;
-  return sender !== mine;
-}

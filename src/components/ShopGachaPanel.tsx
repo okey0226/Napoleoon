@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -8,11 +8,9 @@ import {
   Play,
   Plus,
   ShoppingBag,
-  Sparkles,
   Trash2,
 } from 'lucide-react';
 import {
-  BANKARA_STAMPS,
   FREE_STAMP_IDS,
   findBankaraStamp,
   parseStampVariantId,
@@ -55,6 +53,7 @@ export type ShopSubTab = 'shop' | 'gacha' | 'wardrobe';
 
 interface ShopGachaPanelProps {
   activeTab: ShopSubTab;
+  layout?: 'tabbed' | 'page';
   isSignedIn: boolean;
   wallet: StampWallet | null;
   guestLoadoutIds: string[];
@@ -65,6 +64,44 @@ interface ShopGachaPanelProps {
   onEquipCosmetic: (slot: CosmeticSlot, itemId: string | null) => Promise<void>;
   onOpenGacha?: () => void;
   onRequestSignIn?: () => void;
+}
+
+function EffectIconBadge({
+  artKey,
+  accentHex,
+  sizeClass = 'w-10 h-10 rounded-lg',
+}: {
+  artKey?: string;
+  accentHex?: string;
+  sizeClass?: string;
+}) {
+  const effectImgUrl = getEffectImageUrl(artKey);
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [effectImgUrl]);
+
+  if (effectImgUrl && !imgFailed) {
+    return (
+      <img
+        src={effectImgUrl}
+        alt=""
+        aria-hidden="true"
+        onError={() => setImgFailed(true)}
+        className={`${sizeClass} shrink-0 object-contain border border-[#e1bc70]/35 bg-[#061511]`}
+      />
+    );
+  }
+  return (
+    <span
+      aria-hidden="true"
+      className={`${sizeClass} shrink-0 flex items-center justify-center border border-[#e1bc70]/35 bg-[#061511] font-display text-sm font-black`}
+      style={{ color: accentHex || '#f4d78e' }}
+    >
+      ◆
+    </span>
+  );
 }
 
 const RARITY_BADGE_STYLES: Record<GachaRarity, string> = {
@@ -85,6 +122,7 @@ const COSMETIC_SLOTS: Array<{ slot: CosmeticSlot; label: string; shortLabel: str
 
 export function ShopGachaPanel({
   activeTab,
+  layout = 'tabbed',
   isSignedIn,
   wallet,
   guestLoadoutIds,
@@ -93,7 +131,7 @@ export function ShopGachaPanel({
   onUpdateLoadout,
   onPullGacha,
   onEquipCosmetic,
-  onOpenGacha,
+  onOpenGacha: _onOpenGacha,
   onRequestSignIn,
 }: ShopGachaPanelProps) {
   const effectiveWallet = useMemo(
@@ -133,13 +171,14 @@ export function ShopGachaPanel({
 
   const loadoutIds = isSignedIn ? effectiveWallet.stampLoadoutIds : guestLoadoutIds;
 
-  const ownedVariantIds = useMemo(
-    () =>
-      effectiveWallet.ownedItemIds.filter(id => {
-        const item = findGachaItemById(id);
-        return item?.category === 'stamp_variant';
-      }),
-    [effectiveWallet.ownedItemIds],
+  const allVariantItems = useMemo(() => getGachaItemsByCategory('stamp_variant'), []);
+  const ownedVariantItems = useMemo(
+    () => allVariantItems.filter(it => effectiveWallet.ownedItemIds.includes(it.id)),
+    [allVariantItems, effectiveWallet.ownedItemIds],
+  );
+  const unownedVariantItems = useMemo(
+    () => allVariantItems.filter(it => !effectiveWallet.ownedItemIds.includes(it.id)),
+    [allVariantItems, effectiveWallet.ownedItemIds],
   );
 
   const handleMoveSlot = async (idx: number, dir: -1 | 1) => {
@@ -264,13 +303,76 @@ export function ShopGachaPanel({
     }
   };
 
+  const isPageLayout = layout === 'page';
+  const showGacha = isPageLayout || activeTab === 'gacha';
+  const showStamps = isPageLayout || activeTab === 'shop';
+  const showWardrobe = isPageLayout || activeTab === 'wardrobe';
+
+  const gachaSection = showGacha ? (
+    <section
+      data-testid="gacha-pull-section"
+      aria-label="ポイントガチャ"
+      className="game-panel-surface p-5 sm:p-6 rounded-2xl border border-[#e1bc70]/45 space-y-4"
+    >
+      <div>
+        <h3 className="font-display text-xl sm:text-2xl font-bold text-white">
+          ポイントガチャ
+        </h3>
+        <ul className="mt-2 space-y-1 text-xs text-[#b5c7bd] leading-relaxed">
+          <li>・1回 <strong className="text-[#f4d78e] font-mono-num">{GACHA_PULL_COST}pt</strong></li>
+          <li>・所持済みの景品は排出されません</li>
+          <li>・天井はありません</li>
+          {isSignedIn && (
+            <li className="text-[#9eb2a7]">
+              ・ポイント獲得：レート戦 1位300pt / 2位200pt / 3位100pt・COM戦 1位100pt・友人戦 1位100pt
+            </li>
+          )}
+        </ul>
+      </div>
+
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-3 border-t border-white/10">
+        <div className="space-y-1">
+          <div className="text-xs text-[#dce7e1] flex items-center gap-2">
+            <Coins className="w-4 h-4 text-[#f4d78e]" />
+            <span>
+              所持ポイント: <strong className="font-mono-num text-base text-[#f4d78e]">{effectiveWallet.points} pt</strong>
+            </span>
+          </div>
+          {isSignedIn && !probabilities.isComplete && effectiveWallet.points < GACHA_PULL_COST && (
+            <p className="text-[11px] text-[#ffaf99] font-mono-num">
+              あと {GACHA_PULL_COST - effectiveWallet.points} pt で1回引けます
+            </p>
+          )}
+          {probabilities.isComplete && (
+            <p className="text-xs font-bold text-[#83e3b4]">
+              全ての景品を所持しています
+            </p>
+          )}
+        </div>
+        <button
+          type="button"
+          data-testid="gacha-pull-btn"
+          disabled={!isSignedIn || busy || probabilities.isComplete || effectiveWallet.points < GACHA_PULL_COST}
+          onClick={() => setConfirmGachaOpen(true)}
+          className="btn-gold-cta min-h-[48px] px-7 py-2.5 rounded-xl text-sm font-extrabold text-[#0c2019] disabled:opacity-45 cursor-pointer whitespace-nowrap"
+        >
+          {probabilities.isComplete
+            ? '全ての景品を所持しています'
+            : !isSignedIn
+              ? 'ログインしてガチャを引く'
+              : `1回引く（${GACHA_PULL_COST}pt）`}
+        </button>
+      </div>
+    </section>
+  ) : null;
+
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
       {!isSignedIn && (
         <div className="p-4 rounded-xl border border-[#e1bc70]/45 bg-[#12261f] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="text-xs text-[#dce7e1] leading-relaxed">
             <strong className="text-[#f4d78e] block mb-0.5">ゲスト利用中のご注意</strong>
-            ポイントの獲得・保存、ポイントガチャ（100pt）はGoogleログイン後に利用・保存されます。初期挨拶4種以外のスタンプや着せ替えはすべてガチャ限定排出（個別購入不可）です。ゲスト時は初期挨拶4種をこのセッション内でのみ入れ替えできます。
+            ポイントの獲得・保存、ポイントガチャ（100pt）はGoogleログイン後に利用・保存されます。ゲスト時は初期挨拶4種をこのセッション内でのみ入れ替えできます。
           </div>
           {onRequestSignIn && (
             <button
@@ -295,11 +397,13 @@ export function ShopGachaPanel({
         </div>
       )}
 
+      {isPageLayout && gachaSection}
+
       {/* ================================================================ */}
-      {/* TAB 1: STAMP SHOP & 4-SLOT LOADOUT                                */}
+      {/* STAMPS & 4-SLOT LOADOUT                                          */}
       {/* ================================================================ */}
-      {activeTab === 'shop' && (
-        <div className="space-y-5">
+      {showStamps && (
+        <div className="space-y-5" data-testid="gacha-stamps-section">
           {/* Active 4-slot loadout */}
           <section className="game-panel-surface p-5 rounded-2xl border border-[#e1bc70]/35 space-y-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -406,27 +510,27 @@ export function ShopGachaPanel({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 className="text-sm font-bold text-white">
-                  スタンプ一覧（全{BANKARA_STAMPS.length}種 + ガチャ差分）
+                  スタンプ一覧
                 </h3>
                 <p className="text-[11px] text-[#9eb2a7] mt-0.5">
-                  初期挨拶4種以外のスタンプ・差分はすべてポイントガチャ（100pt）限定排出です（個別購入不可）。
+                  初期挨拶4種以外のスタンプ・差分はポイントガチャ（100pt）から獲得できます。
                 </p>
               </div>
               <div className="flex flex-wrap gap-1.5 text-[11px]">
                 {(
                   [
-                    ['all', `すべて(${BANKARA_STAMPS.length})`],
+                    ['all', 'すべて'],
                     ['free', '初期無料(4)'],
                     ['owned', '所持中'],
                     ['unowned', '未所持'],
-                    ['variants', `差分(${ownedVariantIds.length})`],
+                    ['variants', '差分'],
                   ] as const
                 ).map(([key, label]) => (
                   <button
                     key={key}
                     type="button"
                     onClick={() => setStampFilter(key)}
-                    className={`min-h-[32px] px-2.5 py-1 rounded-lg border font-bold transition-colors cursor-pointer ${
+                    className={`min-h-[36px] px-2.5 py-1 rounded-lg border font-bold transition-colors cursor-pointer ${
                       stampFilter === key
                         ? 'border-[#e1bc70] bg-[#e1bc70]/20 text-[#f4d78e]'
                         : 'border-white/12 bg-white/5 text-[#b5c7bd] hover:text-white'
@@ -439,45 +543,46 @@ export function ShopGachaPanel({
             </div>
 
             {stampFilter === 'variants' ? (
-              ownedVariantIds.length === 0 ? (
-                <p className="py-6 text-center text-xs text-[#9eb2a7]">
-                  所持しているイラストスタンプ差分はまだありません（ポイントガチャから獲得できます）。
-                </p>
-              ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  {ownedVariantIds.map(vid => {
-                    const item = findGachaItemById(vid);
-                    if (!item) return null;
-                    const equipped = loadoutIds.includes(vid);
-                    return (
-                      <div key={vid} className="p-3.5 rounded-xl border border-[#e1bc70]/35 bg-[#081a15] flex items-center justify-between gap-3">
-                        <div className="flex items-center gap-3 min-w-0">
-                          <StampArtwork stampId={vid} size="md" />
-                          <div className="min-w-0">
-                            <span className={`inline-block px-1.5 py-0.5 rounded border text-[9px] font-bold mb-1 ${RARITY_BADGE_STYLES[item.rarity]}`}>
-                              {GACHA_RARITY_LABELS[item.rarity]}
-                            </span>
-                            <div className="text-xs font-bold text-white truncate">{item.name}</div>
-                            <div className="text-[10px] text-[#9eb2a7] truncate">{item.description}</div>
-                          </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {ownedVariantItems.map(item => {
+                  const equipped = loadoutIds.includes(item.id);
+                  return (
+                    <div key={item.id} className="p-3.5 rounded-xl border border-[#e1bc70]/35 bg-[#081a15] flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <StampArtwork stampId={item.id} size="md" />
+                        <div className="min-w-0">
+                          <span className={`inline-block px-1.5 py-0.5 rounded border text-[9px] font-bold mb-1 ${RARITY_BADGE_STYLES[item.rarity]}`}>
+                            {GACHA_RARITY_LABELS[item.rarity]}
+                          </span>
+                          <div className="text-xs font-bold text-white truncate">{item.name}</div>
+                          <div className="text-[10px] text-[#9eb2a7] truncate">{item.description}</div>
                         </div>
-                        <button
-                          type="button"
-                          disabled={loadoutLocked || busy || equipped}
-                          onClick={() => void handleAddToLoadout(vid)}
-                          className={`min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-bold shrink-0 cursor-pointer ${
-                            equipped
-                              ? 'border border-[#83e3b4]/40 bg-[#103328] text-[#83e3b4]'
-                              : 'bg-[#e1bc70] text-[#0c2019] hover:bg-[#edd08b] disabled:opacity-45'
-                          }`}
-                        >
-                          {equipped ? '装備中' : '枠に追加'}
-                        </button>
                       </div>
-                    );
-                  })}
-                </div>
-              )
+                      <button
+                        type="button"
+                        disabled={loadoutLocked || busy || equipped}
+                        onClick={() => void handleAddToLoadout(item.id)}
+                        className={`min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-bold shrink-0 cursor-pointer ${
+                          equipped
+                            ? 'border border-[#83e3b4]/40 bg-[#103328] text-[#83e3b4]'
+                            : 'bg-[#e1bc70] text-[#0c2019] hover:bg-[#edd08b] disabled:opacity-45'
+                        }`}
+                      >
+                        {equipped ? '装備中' : '枠に追加'}
+                      </button>
+                    </div>
+                  );
+                })}
+                {unownedVariantItems.map(item => (
+                  <div
+                    key={item.id}
+                    data-testid={`unowned-stamp-${item.id}`}
+                    className="p-3.5 rounded-xl border border-white/10 bg-[#071511]/85 flex items-center justify-center min-h-[72px]"
+                  >
+                    <span className="text-sm font-bold tracking-widest text-[#8ea59a]">？？？</span>
+                  </div>
+                ))}
+              </div>
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {SHOP_STAMPS.filter(entry => {
@@ -488,16 +593,24 @@ export function ShopGachaPanel({
                   return true;
                 }).map(entry => {
                   const { stamp, isStarterFree } = entry;
-                  const gachaMeta = !isStarterFree ? findGachaItemById(stamp.id) : null;
                   const owned = isStampIdOwnedByWallet(effectiveWallet, stamp.id);
+                  if (!owned) {
+                    return (
+                      <div
+                        key={stamp.id}
+                        data-testid={`unowned-stamp-${stamp.id}`}
+                        className="p-3.5 rounded-xl border border-white/10 bg-[#071511]/85 flex items-center justify-center min-h-[72px]"
+                      >
+                        <span className="text-sm font-bold tracking-widest text-[#8ea59a]">？？？</span>
+                      </div>
+                    );
+                  }
                   const equipped = loadoutIds.includes(stamp.id);
                   return (
                     <div
                       key={stamp.id}
                       data-testid={`shop-stamp-${stamp.id}`}
-                      className={`p-3.5 rounded-xl border flex items-center justify-between gap-3 ${
-                        owned ? 'border-[#83e3b4]/30 bg-[#081a15]/95' : 'border-white/12 bg-[#071511]/85'
-                      }`}
+                      className="p-3.5 rounded-xl border border-[#83e3b4]/30 bg-[#081a15]/95 flex items-center justify-between gap-3"
                     >
                       <div className="flex items-center gap-3 min-w-0">
                         <StampArtwork stampId={stamp.id} size="md" />
@@ -506,19 +619,8 @@ export function ShopGachaPanel({
                           <div className="flex flex-wrap items-center gap-1.5 mt-1 text-[10px]">
                             {isStarterFree ? (
                               <span className="px-1.5 py-0.5 rounded bg-[#143d2f] text-[#83e3b4] font-bold">初期無料</span>
-                            ) : owned ? (
-                              <span className="px-1.5 py-0.5 rounded bg-[#143d2f] text-[#83e3b4] font-bold">ガチャ獲得済み</span>
                             ) : (
-                              <>
-                                {gachaMeta && (
-                                  <span className={`px-1.5 py-0.5 rounded border font-bold ${RARITY_BADGE_STYLES[gachaMeta.rarity]}`}>
-                                    {GACHA_RARITY_LABELS[gachaMeta.rarity]}
-                                  </span>
-                                )}
-                                <span className="px-1.5 py-0.5 rounded bg-[#2a2112] text-[#f4d78e] font-bold">
-                                  ガチャ限定
-                                </span>
-                              </>
+                              <span className="px-1.5 py-0.5 rounded bg-[#143d2f] text-[#83e3b4] font-bold">ガチャ獲得済み</span>
                             )}
                             {stamp.isTaunt && (
                               <span className="text-[#ffaf99]">煽り系</span>
@@ -528,49 +630,29 @@ export function ShopGachaPanel({
                       </div>
 
                       <div className="shrink-0">
-                        {owned ? (
-                          <button
-                            type="button"
-                            disabled={loadoutLocked || busy || equipped}
-                            data-testid={`equip-stamp-${stamp.id}`}
-                            onClick={() => void handleAddToLoadout(stamp.id)}
-                            className={`min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-bold inline-flex items-center gap-1 cursor-pointer ${
-                              equipped
-                                ? 'border border-[#83e3b4]/45 bg-[#0f3428] text-[#83e3b4]'
-                                : 'border border-[#e1bc70]/50 bg-[#142d23] text-[#f4d78e] hover:bg-[#1b3d30] disabled:opacity-40'
-                            }`}
-                          >
-                            {equipped ? (
-                              <>
-                                <Check className="w-3.5 h-3.5" />
-                                装備中
-                              </>
-                            ) : (
-                              <>
-                                <Plus className="w-3.5 h-3.5" />
-                                枠に追加
-                              </>
-                            )}
-                          </button>
-                        ) : onOpenGacha ? (
-                          <button
-                            type="button"
-                            data-testid={`gacha-only-stamp-${stamp.id}`}
-                            onClick={onOpenGacha}
-                            className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#e1bc70]/40 bg-[#15241e] hover:bg-[#1e352b] text-[11px] font-bold text-[#f4d78e] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                          >
-                            <Sparkles className="w-3 h-3" />
-                            ガチャへ
-                          </button>
-                        ) : (
-                          <span
-                            data-testid={`gacha-only-stamp-${stamp.id}`}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-white/12 bg-white/5 text-[11px] font-bold text-[#9eb2a7] whitespace-nowrap"
-                          >
-                            <Lock className="w-3 h-3" />
-                            ガチャのみ
-                          </span>
-                        )}
+                        <button
+                          type="button"
+                          disabled={loadoutLocked || busy || equipped}
+                          data-testid={`equip-stamp-${stamp.id}`}
+                          onClick={() => void handleAddToLoadout(stamp.id)}
+                          className={`min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-bold inline-flex items-center gap-1 cursor-pointer ${
+                            equipped
+                              ? 'border border-[#83e3b4]/45 bg-[#0f3428] text-[#83e3b4]'
+                              : 'border border-[#e1bc70]/50 bg-[#142d23] text-[#f4d78e] hover:bg-[#1b3d30] disabled:opacity-40'
+                          }`}
+                        >
+                          {equipped ? (
+                            <>
+                              <Check className="w-3.5 h-3.5" />
+                              装備中
+                            </>
+                          ) : (
+                            <>
+                              <Plus className="w-3.5 h-3.5" />
+                              枠に追加
+                            </>
+                          )}
+                        </button>
                       </div>
                     </div>
                   );
@@ -582,65 +664,19 @@ export function ShopGachaPanel({
       )}
 
       {/* ================================================================ */}
-      {/* TAB 2: POINT GACHA (MINIMAL COPY, NO DUPLICATES, NO PITY)         */}
+      {/* POINT GACHA (MINIMAL COPY, NO DUPLICATES, NO PITY)               */}
       {/* ================================================================ */}
-      {activeTab === 'gacha' && (
+      {!isPageLayout && showGacha && (
         <div className="space-y-4">
-          <section className="game-panel-surface p-5 sm:p-6 rounded-2xl border border-[#e1bc70]/45 space-y-4">
-            <div>
-              <h3 className="font-display text-xl sm:text-2xl font-bold text-white">
-                ポイントガチャ
-              </h3>
-              <ul className="mt-2 space-y-1 text-xs text-[#b5c7bd] leading-relaxed">
-                <li>・1回 <strong className="text-[#f4d78e] font-mono-num">{GACHA_PULL_COST}pt</strong></li>
-                <li>・所持済みの景品は排出されません</li>
-                <li>・天井はありません</li>
-                <li className="text-[#9eb2a7]">・ポイント獲得：レート戦 1位300pt / 2位200pt / 3位100pt・COM戦 1位100pt・友人戦 1位100pt</li>
-              </ul>
-            </div>
-
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-3 border-t border-white/10">
-              <div className="space-y-1">
-                <div className="text-xs text-[#dce7e1] flex items-center gap-2">
-                  <Coins className="w-4 h-4 text-[#f4d78e]" />
-                  <span>
-                    所持ポイント: <strong className="font-mono-num text-base text-[#f4d78e]">{effectiveWallet.points} pt</strong>
-                  </span>
-                </div>
-                {isSignedIn && !probabilities.isComplete && effectiveWallet.points < GACHA_PULL_COST && (
-                  <p className="text-[11px] text-[#ffaf99] font-mono-num">
-                    あと {GACHA_PULL_COST - effectiveWallet.points} pt で1回引けます
-                  </p>
-                )}
-                {probabilities.isComplete && (
-                  <p className="text-xs font-bold text-[#83e3b4]">
-                    全ての景品を所持しています
-                  </p>
-                )}
-              </div>
-              <button
-                type="button"
-                data-testid="gacha-pull-btn"
-                disabled={!isSignedIn || busy || probabilities.isComplete || effectiveWallet.points < GACHA_PULL_COST}
-                onClick={() => setConfirmGachaOpen(true)}
-                className="btn-gold-cta min-h-[48px] px-7 py-2.5 rounded-xl text-sm font-extrabold text-[#0c2019] disabled:opacity-45 cursor-pointer whitespace-nowrap"
-              >
-                {probabilities.isComplete
-                  ? '全ての景品を所持しています'
-                  : !isSignedIn
-                    ? 'ログインしてガチャを引く'
-                    : `1回引く（${GACHA_PULL_COST}pt）`}
-              </button>
-            </div>
-          </section>
+          {gachaSection}
         </div>
       )}
 
       {/* ================================================================ */}
-      {/* TAB 3: COSMETIC WARDROBE (6 EQUIPMENT CATEGORIES)                */}
+      {/* COSMETIC WARDROBE (6 EQUIPMENT CATEGORIES)                       */}
       {/* ================================================================ */}
-      {activeTab === 'wardrobe' && (
-        <div className="space-y-5">
+      {showWardrobe && (
+        <div className="space-y-5" data-testid="gacha-wardrobe-section">
           {/* Sub-tabs */}
           <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5 p-1.5 rounded-xl bg-[#061511] border border-white/12">
             {COSMETIC_SLOTS.map(s => (
@@ -763,7 +799,7 @@ export function ShopGachaPanel({
               <section className="game-panel-surface p-5 rounded-2xl border border-white/12 space-y-4">
                 <div className="flex items-center justify-between text-xs">
                   <span className="font-bold text-white" data-testid={`owned-count-${wardrobeSlot}`}>
-                    所持中 {ownedItems.length} / {allSlotItems.length} 種（未所持 {unownedItems.length} 種）
+                    所持アイテム（{ownedItems.length}件）
                   </span>
                   {equippedId !== null && (
                     <button
@@ -801,13 +837,8 @@ export function ShopGachaPanel({
                             {wardrobeSlot === 'card_back' && (
                               <PlayingCard card={{ suit: '♠', rank: 'A' }} faceDown size="sm" backSkinOverride={item.id} />
                             )}
-                            {isEffectSlot && getEffectImageUrl(item.artKey) && (
-                              <img
-                                src={getEffectImageUrl(item.artKey)!}
-                                alt=""
-                                aria-hidden="true"
-                                className="w-10 h-10 rounded-lg shrink-0 object-contain border border-[#e1bc70]/35 bg-[#061511]"
-                              />
+                            {isEffectSlot && (
+                              <EffectIconBadge artKey={item.artKey} accentHex={item.accentHex} />
                             )}
                             <div className="min-w-0">
                               <span className={`inline-block px-1.5 py-0.5 rounded border text-[9px] font-bold mb-1 ${RARITY_BADGE_STYLES[item.rarity]}`}>
@@ -855,29 +886,9 @@ export function ShopGachaPanel({
                         <div
                           key={item.id}
                           data-testid={`unowned-item-${item.id}`}
-                          className="p-3 rounded-xl border border-white/8 bg-[#05110d] flex items-center justify-between gap-2 opacity-80"
+                          className="p-3 rounded-xl border border-white/8 bg-[#05110d] flex items-center justify-center min-h-[60px]"
                         >
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            {isEffectSlot && getEffectImageUrl(item.artKey) && (
-                              <img
-                                src={getEffectImageUrl(item.artKey)!}
-                                alt=""
-                                aria-hidden="true"
-                                className="w-9 h-9 rounded-lg shrink-0 object-contain border border-white/12 bg-[#081a14]"
-                              />
-                            )}
-                            <div className="min-w-0">
-                              <span className={`inline-block px-1.5 py-0.5 rounded border text-[9px] font-bold mb-1 ${RARITY_BADGE_STYLES[item.rarity]}`}>
-                                {GACHA_RARITY_LABELS[item.rarity]}
-                              </span>
-                              <div className="text-xs font-bold text-[#dce7e1] truncate">{item.name}</div>
-                              <div className="text-[10px] text-[#7f968b] line-clamp-1">{item.description}</div>
-                            </div>
-                          </div>
-                          <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-white/10 bg-white/5 text-[10px] font-bold text-[#8ea59a] shrink-0">
-                            <Lock className="w-3 h-3" />
-                            未所持
-                          </span>
+                          <span className="text-sm font-bold tracking-widest text-[#7f968b]">？？？</span>
                         </div>
                       ))}
                     </div>
@@ -954,22 +965,12 @@ export function ShopGachaPanel({
                 <PlayingCard card={{ suit: '♠', rank: 'A' }} size="lg" surfaceSkinOverride={gachaResult.id} />
               ) : gachaResult.category === 'card_back' ? (
                 <PlayingCard card={{ suit: '♠', rank: 'A' }} faceDown size="lg" backSkinOverride={gachaResult.id} />
-              ) : getEffectImageUrl(gachaResult.artKey) ? (
-                <img
-                  src={getEffectImageUrl(gachaResult.artKey)!}
-                  alt={gachaResult.name}
-                  className="w-24 h-24 rounded-2xl object-contain border border-[#e1bc70]/50 bg-[#071813] p-1 shadow-lg"
-                />
               ) : (
-                <div
-                  className="w-24 h-24 rounded-2xl border-2 flex items-center justify-center font-display text-2xl font-black text-white shadow-lg"
-                  style={{
-                    borderColor: gachaResult.accentHex,
-                    background: `radial-gradient(circle, ${gachaResult.accentHex}44, ${gachaResult.secondaryHex})`,
-                  }}
-                >
-                  ★
-                </div>
+                <EffectIconBadge
+                  artKey={gachaResult.artKey}
+                  accentHex={gachaResult.accentHex}
+                  sizeClass="w-24 h-24 rounded-2xl p-1 shadow-lg"
+                />
               )}
             </div>
 

@@ -217,13 +217,6 @@ export class SoundEngine {
     this.tone(783.99, 0.14, 'triangle', 0.052, 0.065);
   }
 
-  /** Light, friendly bubble-pop double chime when receiving a chat message */
-  playChatReceive() {
-    if (this.muted) return;
-    this.tone(783.99, 0.065, 'sine', 0.05, 0, 880);
-    this.tone(1046.5, 0.115, 'sine', 0.052, 0.055);
-  }
-
   playRevealDeputy() {
     this.tone(587.33, 0.12, 'triangle', 0.08);
     this.tone(880, 0.26, 'triangle', 0.09, 0.08);

@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import type { Suit } from '../game/constants.ts';
 import type { RoleCardVisualKind } from '../utils/roleCardEffect.ts';
 import { findGachaItemById, isCosmeticSlotItem } from '../utils/stampShop.ts';
@@ -223,10 +224,16 @@ export function RoleCardEffect({
     equippedItemId && isCosmeticSlotItem(equippedItemId, 'role_card')
       ? findGachaItemById(equippedItemId)
       : null;
+  const effectImgUrl = validCosmetic ? getEffectImageUrl(validCosmetic.artKey) : null;
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [effectKey, effectImgUrl]);
+
   if (!validCosmetic) return null;
 
   const isBaseMotif = validCosmetic.id === 'rc_01';
-  const effectImgUrl = getEffectImageUrl(validCosmetic.artKey);
   const accentHex = isBaseMotif ? null : validCosmetic.accentHex;
   const motionKind = validCosmetic.motionKind ?? 'default';
   const sizeClass =
@@ -278,11 +285,12 @@ export function RoleCardEffect({
           accentHex={accentHex}
         />
       )}
-      {effectImgUrl && (
+      {effectImgUrl && !imgFailed && (
         <img
           src={effectImgUrl}
           alt=""
           aria-hidden="true"
+          onError={() => setImgFailed(true)}
           className="absolute -bottom-1 -right-1 w-6 h-6 rounded-md bg-[#12261e]/90 p-0.5 border border-[#e2bc63]/80 shadow-sm object-contain"
         />
       )}

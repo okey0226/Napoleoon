@@ -182,6 +182,12 @@ export function markConnDisconnectedInFriendRooms<T extends FriendRoomGraceLike>
     const player = room.players.find(p => p.id === connId);
     if (!player) continue;
     player.disconnectedAt = now;
+    if (room.host === connId) {
+      const firstConnected = room.players.find(p => p.id !== connId && !p.disconnectedAt);
+      if (firstConnected) {
+        room.host = firstConnected.id;
+      }
+    }
     room.updatedAt = now;
     affected.push({ code, room, deleted: false });
   }
@@ -227,6 +233,12 @@ export function reattachFriendRoomMember<T extends FriendRoomGraceLike>(
     if (clientId) member.clientId = clientId;
     if (room.host === oldConnId) {
       room.host = params.newConnId;
+    } else {
+      const hostPlayer = room.players.find(p => p.id === room.host);
+      if (!hostPlayer || hostPlayer.disconnectedAt) {
+        const firstConnected = room.players.find(p => !p.disconnectedAt);
+        if (firstConnected) room.host = firstConnected.id;
+      }
     }
     room.updatedAt = now;
     return { code, room, host: room.host === params.newConnId };
@@ -262,6 +274,227 @@ export function pruneExpiredFriendRooms<T extends FriendRoomGraceLike>(
   }
   return affected;
 }
+
+export type FriendJoinIntent = 'create' | 'join';
+
+export interface FriendLobbyMemberView {
+  name: string;
+  connected: boolean;
+  host: boolean;
+}
+
+export interface FriendLobbyPayload {
+  type: 'friend-lobby';
+  code: string;
+  count: number;
+  connectedCount: number;
+  host: boolean;
+  members: FriendLobbyMemberView[];
+}
+
+export function buildFriendLobbyPayload<T extends FriendRoomGraceLike>(
+  room: T,
+  recipientConnId: string,
+): FriendLobbyPayload {
+  return {
+    type: 'friend-lobby',
+    code: room.code,
+    count: room.players.length,
+    connectedCount: room.players.filter(p => !p.disconnectedAt).length,
+    host: recipientConnId === room.host,
+    members: room.players.map(p => ({
+      name: p.username || 'ゲスト',
+      connected: !p.disconnectedAt,
+      host: p.id === room.host,
+    })),
+  };
+}
+
+export function shouldAutoStartFriendRoom<T extends FriendRoomGraceLike>(room: T): boolean {
+  return room.players.length >= 5 && room.players.every(p => !p.disconnectedAt);
+}
+
+export type JoinFriendRoomResult<T extends FriendRoomGraceLike> =
+  | {
+      ok: true;
+      code: string;
+      room: T;
+      created: boolean;
+      reattached: boolean;
+      affectedOtherRooms: FriendRoomRemovalResult<T>[];
+    }
+  | {
+      ok: false;
+      reason: 'missing-code' | 'not-found' | 'already-exists' | 'full' | 'full-with-disconnected';
+      message: string;
+    };
+
+export function joinOrCreateFriendRoom<T extends FriendRoomGraceLike>(
+  rooms: Map<string, T>,
+  params: {
+    intent: FriendJoinIntent;
+    code?: string | null;
+    connId: string;
+    uid?: string | null;
+    clientId?: string | null;
+    username?: string;
+    rating?: number;
+  },
+  generateCode: () => string,
+  now: number = Date.now(),
+): JoinFriendRoomResult<T> {
+  const uid = typeof params.uid === 'string' && params.uid ? params.uid : null;
+  const clientId = typeof params.clientId === 'string' && params.clientId ? params.clientId : null;
+  const rawCode = typeof params.code === 'string' ? params.code.trim() : '';
+
+  const findCallerInRoom = (room: T): T['players'][number] | undefined =>
+    room.players.find(
+      p =>
+        p.id === params.connId ||
+        (uid && p.authUserId && p.authUserId === uid) ||
+        (clientId && p.clientId && p.clientId === clientId),
+    );
+
+  let targetCode = rawCode;
+  if (params.intent === 'join') {
+    if (!targetCode) {
+      return {
+        ok: false,
+        reason: 'missing-code',
+        message: '参加する部屋の合言葉を入力してください。',
+      };
+    }
+    const existing = rooms.get(targetCode);
+    if (!existing) {
+      return {
+        ok: false,
+        reason: 'not-found',
+        message: `合言葉「${targetCode}」の部屋が見つかりません。合言葉をご確認いただくか「作成」から新しく部屋を作ってください。`,
+      };
+    }
+    const existingMember = findCallerInRoom(existing);
+    if (!existingMember && existing.players.length >= 5) {
+      const hasDisconnected = existing.players.some(p => Boolean(p.disconnectedAt));
+      return {
+        ok: false,
+        reason: hasDisconnected ? 'full-with-disconnected' : 'full',
+        message: hasDisconnected
+          ? `部屋「${targetCode}」は満員（5/5人・接続切れ復帰待ちを含む）のため入室できません。`
+          : `部屋「${targetCode}」はすでに満員（5/5人）です。`,
+      };
+    }
+  } else {
+    // intent === 'create'
+    if (!targetCode) {
+      let generated = generateCode();
+      let guard = 0;
+      while (rooms.has(generated) && guard < 16) {
+        generated = generateCode();
+        guard++;
+      }
+      targetCode = generated;
+    } else {
+      const existing = rooms.get(targetCode);
+      if (existing) {
+        const existingMember = findCallerInRoom(existing);
+        if (!existingMember) {
+          return {
+            ok: false,
+            reason: 'already-exists',
+            message: `合言葉「${targetCode}」の部屋はすでに存在します。入室する場合は「参加」を押してください。`,
+          };
+        }
+      }
+    }
+  }
+
+  // Validation passed — now safely detach caller from any OTHER friend rooms
+  const affectedOtherRooms: FriendRoomRemovalResult<T>[] = [];
+  for (const [otherCode, otherRoom] of Array.from(rooms.entries())) {
+    if (otherCode === targetCode) continue;
+    const matchPlayer = findCallerInRoom(otherRoom);
+    if (matchPlayer) {
+      const single = new Map([[otherCode, otherRoom]]);
+      const affected = removeConnFromRooms(single, matchPlayer.id);
+      if (affected[0]?.deleted) rooms.delete(otherCode);
+      affectedOtherRooms.push(...affected);
+    }
+  }
+
+  let room = rooms.get(targetCode);
+  let created = false;
+  let reattached = false;
+
+  if (!room) {
+    room = {
+      code: targetCode,
+      host: params.connId,
+      players: [
+        {
+          id: params.connId,
+          authUserId: uid,
+          clientId,
+          username: params.username || 'ゲスト',
+          rating: params.rating ?? 1000,
+          disconnectedAt: null,
+        } as T['players'][number],
+      ],
+      updatedAt: now,
+    } as T;
+    rooms.set(targetCode, room);
+    created = true;
+  } else {
+    const activeRoom = room;
+    const member = findCallerInRoom(activeRoom);
+    if (member) {
+      const oldConnId = member.id;
+      member.id = params.connId;
+      member.disconnectedAt = null;
+      if (params.username) member.username = params.username;
+      if (typeof params.rating === 'number' && Number.isFinite(params.rating)) {
+        member.rating = params.rating;
+      }
+      if (uid) member.authUserId = uid;
+      if (clientId) member.clientId = clientId;
+      if (activeRoom.host === oldConnId) {
+        activeRoom.host = params.connId;
+      } else {
+        const hostPlayer = activeRoom.players.find(p => p.id === activeRoom.host);
+        if (!hostPlayer || hostPlayer.disconnectedAt) {
+          const firstConnected = activeRoom.players.find(p => !p.disconnectedAt);
+          if (firstConnected) activeRoom.host = firstConnected.id;
+        }
+      }
+      activeRoom.updatedAt = now;
+      reattached = true;
+    } else {
+      activeRoom.players.push({
+        id: params.connId,
+        authUserId: uid,
+        clientId,
+        username: params.username || 'ゲスト',
+        rating: params.rating ?? 1000,
+        disconnectedAt: null,
+      } as T['players'][number]);
+      const hostPlayer = activeRoom.players.find(p => p.id === activeRoom.host);
+      if (!hostPlayer || hostPlayer.disconnectedAt) {
+        const firstConnected = activeRoom.players.find(p => !p.disconnectedAt);
+        if (firstConnected) activeRoom.host = firstConnected.id;
+      }
+      activeRoom.updatedAt = now;
+    }
+  }
+
+  return {
+    ok: true,
+    code: targetCode,
+    room,
+    created,
+    reattached,
+    affectedOtherRooms,
+  };
+}
+
 
 export interface CompletedMatchEntry<M = any> {
   match: M;

@@ -17,7 +17,6 @@ import type {
 } from './types/app.ts';
 import type { RematchPublicView } from './game/rematch.ts';
 import { soundFX } from './utils/sound.ts';
-import { shouldPlayChatReceiveSound } from './utils/onlineSoundEvents.ts';
 import {
   claimMatchPointsTx,
   ensureStampWallet,
@@ -97,6 +96,7 @@ import { TrainingView } from './components/TrainingView.tsx';
 import { NapPlanLabView } from './components/NapPlanLabView.tsx';
 import { PastGamesView } from './components/PastGamesView.tsx';
 import { ProfileView, type ProfileSubTab } from './components/ProfileView.tsx';
+import { GachaView } from './components/GachaView.tsx';
 import { CardSkinProvider } from './components/CardSkinContext.tsx';
 
 const GUEST_ID_KEY = 'nap_guest_id';
@@ -178,7 +178,8 @@ function initialScreen(): ScreenId {
     const sc = params.get('screen');
     if (sc === 'strategy') return 'strategy';
     if (sc === 'past-games') return 'past-games';
-    if (sc === 'profile' || sc === 'shop' || sc === 'gacha' || sc === 'wardrobe') return 'profile';
+    if (sc === 'gacha') return 'gacha';
+    if (sc === 'profile' || sc === 'shop' || sc === 'wardrobe') return 'profile';
     if (params.has('autostart')) return 'game';
     if (params.has('match')) return 'hub';
     if (parseRoomCodeFromLocation(window.location.pathname, window.location.search)) return 'hub';
@@ -259,11 +260,22 @@ export default function App() {
   const [rankedQueueSize, setRankedQueueSize] = useState(0);
   const [queueStatusText, setQueueStatusText] = useState<string | null>(null);
   const [queueJoinedAt, setQueueJoinedAt] = useState<number | null>(null);
-  const [friendLobby, setFriendLobby] = useState<{ code: string; count: number; host: boolean } | null>(null);
-  const friendLobbyRef = useRef<{ code: string; count: number; host: boolean } | null>(null);
+  const [friendLobby, setFriendLobby] = useState<{
+    code: string;
+    count: number;
+    connectedCount?: number;
+    host: boolean;
+    members?: Array<{ name: string; connected: boolean; host: boolean }>;
+  } | null>(null);
+  const friendLobbyRef = useRef<{
+    code: string;
+    count: number;
+    connectedCount?: number;
+    host: boolean;
+    members?: Array<{ name: string; connected: boolean; host: boolean }>;
+  } | null>(null);
   friendLobbyRef.current = friendLobby;
   const [resumableMatch, setResumableMatch] = useState<{ matchId: string; mode: 'ranked' | 'friend'; round: number; reconnectToken?: string | null } | null>(null);
-  const [chatMessages, setChatMessages] = useState<Array<{ from: string; text: string; at: number }>>([]);
   const [onlineSession, setOnlineSession] = useState<OnlineGameSession | null>(null);
   const [rematchState, setRematchState] = useState<RematchPublicView | null>(null);
   const [notificationSettings, setNotificationSettings] = useState<NotificationSettingsState | null>(null);
@@ -777,19 +789,6 @@ export default function App() {
         if (msg.type === 'presence') {
           setPresenceCount(Number(msg.count) || 1);
           setRankedQueueSize(Number(msg.rankedQueue) || 0);
-        } else if (msg.type === 'chat-history' && Array.isArray(msg.messages)) {
-          setChatMessages(
-            msg.messages.slice(-50).map((m: any) => ({
-              from: String(m.from || 'ゲスト'),
-              text: String(m.text || ''),
-              at: Number(m.at) || Date.now(),
-            })),
-          );
-        } else if (msg.type === 'chat-message') {
-          setChatMessages(prev => [...prev.slice(-49), { from: msg.from, text: msg.text, at: msg.at || Date.now() }]);
-          if (shouldPlayChatReceiveSound(msg, profileRef.current?.id)) {
-            soundFX.playChatReceive();
-          }
         } else if (msg.type === 'lobby') {
           setQueueStatusText(String(msg.text || '対戦相手を検索中...'));
           const serverJoinedAt = typeof msg.joinedAt === 'number' && msg.joinedAt > 0 ? msg.joinedAt : null;
@@ -797,7 +796,19 @@ export default function App() {
           if (typeof msg.queueCount === 'number') setRankedQueueSize(msg.queueCount);
           setFriendLobby(null);
         } else if (msg.type === 'friend-lobby') {
-          setFriendLobby({ code: String(msg.code), count: Number(msg.count) || 1, host: Boolean(msg.host) });
+          setFriendLobby({
+            code: String(msg.code),
+            count: Number(msg.count) || 1,
+            connectedCount: typeof msg.connectedCount === 'number' ? msg.connectedCount : Number(msg.count) || 1,
+            host: Boolean(msg.host),
+            members: Array.isArray(msg.members)
+              ? msg.members.map((m: any) => ({
+                  name: String(m?.name || 'ゲスト'),
+                  connected: Boolean(m?.connected),
+                  host: Boolean(m?.host),
+                }))
+              : undefined,
+          });
           setQueueStatusText(null);
           setQueueJoinedAt(null);
         } else if (msg.type === 'queue-cancelled') {
@@ -935,6 +946,7 @@ export default function App() {
         JSON.stringify({
           type: 'join',
           mode: 'friend',
+          intent: 'join',
           code,
           uid: p?.internalUserId || null,
           clientId: clientIdRef.current,
@@ -1082,7 +1094,6 @@ export default function App() {
       if (
         payload?.type === 'join' ||
         payload?.type === 'start-now' ||
-        payload?.type === 'chat' ||
         payload?.type === 'game' ||
         payload?.type === 'rejoin-match'
       ) {
@@ -1172,6 +1183,7 @@ export default function App() {
     sendWs({
       type: 'join',
       mode: 'friend',
+      intent: 'create',
       code: normalized || undefined,
       uid: profile?.internalUserId || null,
       clientId,
@@ -1190,6 +1202,7 @@ export default function App() {
     sendWs({
       type: 'join',
       mode: 'friend',
+      intent: 'join',
       code: normalized,
       uid: profile?.internalUserId || null,
       clientId,
@@ -1272,13 +1285,7 @@ export default function App() {
     }
   };
 
-  const handleSendChat = (text: string) => {
-    sendWs({
-      type: 'chat',
-      text,
-      name: profile?.id || 'ゲスト',
-    });
-  };
+
 
   const handleAddLog = useCallback((round: number, text: string) => {
     setLogs(prev => [
@@ -1644,7 +1651,6 @@ export default function App() {
             resumableMatch={resumableMatch}
             savedComMatch={savedComSummary}
             rematchState={rematchState}
-            chatMessages={chatMessages}
             muted={muted}
             notificationSettings={notificationSettings}
             notificationBusy={notificationBusy}
@@ -1655,7 +1661,7 @@ export default function App() {
               if (sc === 'profile') setProfileInitialTab('account');
               setScreen(sc);
             }}
-            onOpenStampShop={tab => openProfileTab(tab)}
+            onOpenGacha={() => setScreen('gacha')}
             onStartCom={handleStartCom}
             onResumeCom={handleResumeCom}
             onJoinRanked={handleJoinRanked}
@@ -1667,7 +1673,6 @@ export default function App() {
             onRematchStartNow={handleRematchStartNow}
             onLeaveRematchGroup={handleLeaveRematchGroup}
             onCancelQueueOrRoom={handleCancelQueueOrRoom}
-            onSendChat={handleSendChat}
           />
         )}
 
@@ -1740,6 +1745,21 @@ export default function App() {
             games={pastGames}
             onBack={() => setScreen('hub')}
             onImportGames={handleImportPastGames}
+          />
+        )}
+
+        {screen === 'gacha' && (
+          <GachaView
+            isSignedIn={Boolean(profile)}
+            wallet={stampWallet}
+            guestLoadoutIds={guestLoadoutIds}
+            loadoutLocked={isLoadoutLocked}
+            busy={walletBusy}
+            onUpdateLoadout={handleUpdateLoadout}
+            onPullGacha={handlePullGacha}
+            onEquipCosmetic={handleEquipCosmetic}
+            onRequestSignIn={() => openProfileTab('account')}
+            onBack={() => setScreen('hub')}
           />
         )}
 

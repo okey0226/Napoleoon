@@ -10,12 +10,10 @@ import {
   Copy,
   Cpu,
   History,
-  MessageSquare,
   RefreshCw,
   RotateCcw,
-  Send,
-  ShoppingBag,
   Smartphone,
+  Sparkles,
   Trophy,
   User,
   Users,
@@ -28,7 +26,6 @@ import type { LeaderboardEntry, ScreenId, UserProfile } from '../types/app.ts';
 import type { RematchPublicView } from '../game/rematch.ts';
 import type { NotificationSettingsState } from '../utils/pushNotifications.ts';
 import type { StampWallet } from '../utils/stampWallet.ts';
-import type { ProfileSubTab } from './ProfileView.tsx';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
 import { subscribeLeaderboard } from '../firebase.ts';
 import { buildRoomInviteUrl, normalizeRoomCode } from '../utils/profileHelpers.ts';
@@ -39,6 +36,20 @@ import titleSalonBackdrop from '../assets/images/title_salon_backdrop_1795258754
 import bannerRankedDuel from '../assets/images/banner_ranked_duel_1795258754017.jpg';
 import bannerComTactics from '../assets/images/banner_com_tactics_1795258752406.jpg';
 import bannerFriendLounge from '../assets/images/banner_friend_lounge_1795258753298.jpg';
+
+export interface FriendLobbyMemberInfo {
+  name: string;
+  connected: boolean;
+  host: boolean;
+}
+
+export interface FriendLobbyViewState {
+  code: string;
+  count: number;
+  connectedCount?: number;
+  host: boolean;
+  members?: FriendLobbyMemberInfo[];
+}
 
 interface ModeHubProps {
   mode: 'hub' | 'extra';
@@ -51,11 +62,10 @@ interface ModeHubProps {
   rankedQueueSize: number;
   queueStatusText: string | null;
   queueJoinedAt: number | null;
-  friendLobby: { code: string; count: number; host: boolean } | null;
+  friendLobby: FriendLobbyViewState | null;
   resumableMatch: { matchId: string; mode: 'ranked' | 'friend'; round: number; reconnectToken?: string | null } | null;
   savedComMatch?: ComMatchSaveSummary | null;
   rematchState: RematchPublicView | null;
-  chatMessages: Array<{ from: string; text: string; at: number }>;
   muted: boolean;
   notificationSettings: NotificationSettingsState | null;
   notificationBusy: boolean;
@@ -63,7 +73,7 @@ interface ModeHubProps {
   onToggleMute: () => void;
   onOpenRules: () => void;
   onNavigate: (screen: ScreenId) => void;
-  onOpenStampShop?: (tab: ProfileSubTab) => void;
+  onOpenGacha?: () => void;
   onStartCom: () => void;
   onResumeCom?: () => void;
   onJoinRanked: () => void;
@@ -75,7 +85,6 @@ interface ModeHubProps {
   onRematchStartNow: () => void;
   onLeaveRematchGroup: () => void;
   onCancelQueueOrRoom: () => void;
-  onSendChat: (text: string) => void;
 }
 
 export function ModeHub({
@@ -93,7 +102,6 @@ export function ModeHub({
   resumableMatch,
   savedComMatch = null,
   rematchState,
-  chatMessages,
   muted,
   notificationSettings,
   notificationBusy,
@@ -101,7 +109,7 @@ export function ModeHub({
   onToggleMute,
   onOpenRules,
   onNavigate,
-  onOpenStampShop,
+  onOpenGacha,
   onStartCom,
   onResumeCom,
   onJoinRanked,
@@ -113,17 +121,16 @@ export function ModeHub({
   onRematchStartNow,
   onLeaveRematchGroup,
   onCancelQueueOrRoom,
-  onSendChat,
 }: ModeHubProps) {
   const [friendCode, setFriendCode] = useState('');
   const isComposingFriendRef = useRef(false);
-  const [chatText, setChatText] = useState('');
+  const [rankingOpen, setRankingOpen] = useState(false);
+  const [rankingLoading, setRankingLoading] = useState(false);
   const [leaders, setLeaders] = useState<LeaderboardEntry[]>([]);
   const [showAllLeaders, setShowAllLeaders] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedPassphrase, setCopiedPassphrase] = useState(false);
   const [queueElapsedSec, setQueueElapsedSec] = useState(0);
-  const [socialTab, setSocialTab] = useState<'ranking' | 'chat'>('ranking');
   const [imgErrors, setImgErrors] = useState<Record<string, boolean>>({});
   const normalizedFriendPreview = normalizeRoomCode(friendCode);
 
@@ -143,13 +150,28 @@ export function ModeHub({
   }, [queueJoinedAt]);
 
   useEffect(() => {
-    if (mode !== 'hub') return;
+    if (mode !== 'hub' || !rankingOpen) return;
+    setRankingLoading(true);
     const unsub = subscribeLeaderboard(
-      rows => setLeaders(rows),
-      () => {},
+      rows => {
+        setLeaders(rows);
+        setRankingLoading(false);
+      },
+      () => {
+        setRankingLoading(false);
+      },
     );
     return () => unsub();
-  }, [mode]);
+  }, [mode, rankingOpen]);
+
+  useEffect(() => {
+    if (!rankingOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setRankingOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [rankingOpen]);
 
   const handleCopyInvite = async () => {
     if (!friendLobby?.code) return;
@@ -220,7 +242,7 @@ export function ModeHub({
 
       {/* Top Game HUD Bar (3 Zones: Player Nameplate — Clean Nav Links — Presence & Audio) */}
       <header className="relative z-20 border-b border-[#e1bc70]/20 bg-[#061511]/88 backdrop-blur-md">
-        <div className="max-w-[1380px] mx-auto px-4 sm:px-6 lg:px-8 h-16 sm:h-[72px] flex items-center justify-between gap-4">
+        <div className="max-w-[1380px] mx-auto px-3 sm:px-6 lg:px-8 h-14 sm:h-[72px] flex items-center justify-between gap-2 sm:gap-4">
           {/* Zone 1: Player Nameplate (Social Game Top-Left Profile Banner) */}
           <button
             type="button"
@@ -339,7 +361,7 @@ export function ModeHub({
       </header>
 
       {/* Main Lobby Content */}
-      <main className="relative z-10 flex-1 w-full max-w-[1380px] mx-auto px-4 sm:px-6 lg:px-8 py-5 sm:py-6 flex flex-col gap-5">
+      <main className="relative z-10 flex-1 w-full max-w-[1380px] mx-auto px-3 sm:px-6 lg:px-8 py-2.5 sm:py-6 flex flex-col gap-2.5 sm:gap-5">
         {/* Critical Status Banners (Offline / Resumable Match / Active Queue or Room) */}
         {!isOnline && (
           <div
@@ -518,6 +540,11 @@ export function ModeHub({
                     ? `ルーム「${friendLobby.code}」 · ${friendLobby.count}/5人`
                     : queueStatusText}
                 </span>
+                {friendLobby && typeof friendLobby.connectedCount === 'number' && friendLobby.connectedCount < friendLobby.count && (
+                  <span className="text-xs font-semibold text-[#ffbf9f]">
+                    （接続中 {friendLobby.connectedCount}人）
+                  </span>
+                )}
                 {!friendLobby && queueJoinedAt && (
                   <span className="font-mono-num text-xs font-semibold text-[#cbe0d5]">
                     経過 {formatQueueDuration(queueElapsedSec)}
@@ -525,8 +552,28 @@ export function ModeHub({
                 )}
               </div>
               {friendLobby && (
-                <div className="text-[11px] text-[#9cb4a8]">
-                  10局戦 · 制限時間なし
+                <div className="space-y-1.5">
+                  <div className="text-[11px] text-[#9cb4a8]">
+                    10局戦 · 制限時間なし
+                  </div>
+                  {friendLobby.members && friendLobby.members.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5" data-testid="friend-lobby-members">
+                      {friendLobby.members.map((m, idx) => (
+                        <span
+                          key={`${m.name}-${idx}`}
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-semibold ${
+                            m.connected
+                              ? 'border-[#83e3b4]/45 bg-[#0f3529] text-[#a3f4cb]'
+                              : 'border-[#ff9e82]/45 bg-[#2d1815] text-[#ffb8a3]'
+                          }`}
+                        >
+                          <span className="truncate max-w-[110px]">{m.name}</span>
+                          {m.host && <span className="text-[10px] text-[#f4d78e]">[ホスト]</span>}
+                          {!m.connected && <span className="text-[10px]">(復帰待ち)</span>}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
               {!friendLobby && (
@@ -622,12 +669,12 @@ export function ModeHub({
           </div>
         )}
 
-        {/* Asymmetric Game Lobby Stage: 8-Col Dominant Battle Canvas + 4-Col Slim Social Rail */}
-        <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
+        {/* Asymmetric Game Lobby Stage: 8-Col Dominant Battle Canvas + 4-Col Compact Launcher Rail */}
+        <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-2.5 sm:gap-5 items-stretch">
           {/* LEFT 8-COL: Giant Hero Mode + Asymmetric 7:5 Secondary Strip */}
-          <div className="lg:col-span-8 flex flex-col gap-4">
+          <div className="lg:col-span-8 flex flex-col gap-2.5 sm:gap-4">
             {/* DOMINANT HERO STAGE: Ranked Battle (Forged Black-Iron & Tarnished Brass Plate) */}
-            <article className="mode-banner-card bankara-hero-plate group relative flex-1 rounded-lg overflow-hidden min-h-[310px] sm:min-h-[370px] lg:min-h-[430px] flex flex-col justify-between p-6 sm:p-9">
+            <article className="mode-banner-card bankara-hero-plate group relative flex-1 rounded-lg overflow-hidden min-h-[154px] sm:min-h-[370px] lg:min-h-[430px] flex flex-col justify-between p-4 sm:p-9">
               {/* Background Key Art + Heavy Ink Vignette + Weathered Distress Film */}
               <div className="absolute inset-0 pointer-events-none" aria-hidden="true">
                 {!imgErrors.ranked && (
@@ -653,7 +700,7 @@ export function ModeHub({
               <div className="pointer-events-none absolute bottom-2 right-2 w-7 h-7 border-b-2 border-r-2 border-[#d4aa58]/55" aria-hidden="true" />
 
               {/* Top Row: Queue Status */}
-              <div className="relative z-10 flex items-center justify-between gap-3 pt-1">
+              <div className="relative z-10 flex items-center justify-between gap-3 pt-0.5 sm:pt-1">
                 <div className="inline-flex items-center gap-2 text-xs font-mono-num text-[#d8e0da]">
                   <Trophy className="w-4 h-4 text-[#e0b862]" />
                   <span>
@@ -672,7 +719,7 @@ export function ModeHub({
                   {[0, 1, 2, 3, 4].map(slot => (
                     <span
                       key={slot}
-                      className={`h-2 w-6 sm:w-8 border transition-colors ${
+                      className={`h-2 w-5 sm:w-8 border transition-colors ${
                         slot < rankedQueueSize
                           ? 'bg-gradient-to-b from-[#f4d98d] to-[#b5842e] border-[#f8e5ae]/80 shadow-[0_0_8px_rgba(244,215,142,0.55)]'
                           : 'bg-[#09120f]/90 border-white/20 shadow-[inset_0_1px_2px_rgba(0,0,0,0.9)]'
@@ -683,19 +730,20 @@ export function ModeHub({
               </div>
 
               {/* Bottom Focal Anchor: Heavy Engraved Title + Forged Brass CTA */}
-              <div className="relative z-10 mt-auto pt-10 flex flex-col sm:flex-row sm:items-end justify-between gap-5">
+              <div className="relative z-10 mt-auto pt-3 sm:pt-10 flex flex-col sm:flex-row sm:items-end justify-between gap-2.5 sm:gap-5">
                 <div>
-                  <h1 className="text-4xl sm:text-5xl lg:text-[3.5rem] font-black text-[#f8f1e0] tracking-tight leading-none drop-shadow-[0_4px_0_rgba(0,0,0,0.88)]">
+                  <h1 className="text-2xl sm:text-5xl lg:text-[3.5rem] font-black text-[#f8f1e0] tracking-tight leading-none drop-shadow-[0_4px_0_rgba(0,0,0,0.88)]">
                     レートバトル
                   </h1>
-                  <div className="bankara-brush-rule mt-3.5 w-28 sm:w-36" />
+                  <div className="bankara-brush-rule mt-2 sm:mt-3.5 w-20 sm:w-36" />
                 </div>
 
                 <button
                   type="button"
+                  data-testid="join-ranked-btn"
                   disabled={!isOnline}
                   onClick={onJoinRanked}
-                  className="btn-gold-cta min-h-[54px] px-8 py-3.5 rounded-md disabled:opacity-45 font-black tracking-[0.04em] text-sm sm:text-base flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+                  className="btn-gold-cta min-h-[46px] sm:min-h-[54px] px-5 sm:px-8 py-2.5 sm:py-3.5 rounded-md disabled:opacity-45 font-black tracking-[0.04em] text-sm sm:text-base flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <span className="relative z-10">
                     {profile ? (queueStatusText ? '対戦相手を検索中...' : 'レート戦を探す') : 'Googleログインして参加'}
@@ -706,9 +754,9 @@ export function ModeHub({
             </article>
 
             {/* ASYMMETRIC SECONDARY STRIP: 7-Col Forged Bronze Friend Bar + 5-Col Oxidized-Steel COM Tile */}
-            <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 shrink-0">
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 sm:gap-4 shrink-0">
               {/* Friend Room Horizontal Plate (7 cols — Burnished Bronze & Black Iron) */}
-              <article className="sm:col-span-7 mode-banner-card bankara-bronze-plate relative rounded-lg overflow-hidden flex flex-col justify-between p-4 sm:p-5 min-h-[150px]">
+              <article className="sm:col-span-7 mode-banner-card bankara-bronze-plate relative rounded-lg overflow-hidden flex flex-col justify-between p-3 sm:p-5 min-h-[104px] sm:min-h-[150px]">
                 <div className="absolute inset-0 pointer-events-none" aria-hidden="true">
                   {!imgErrors.friend && (
                     <img
@@ -730,14 +778,14 @@ export function ModeHub({
                 <div className="relative z-10 flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <Users className="w-4 h-4 text-[#dfa95b] shrink-0" />
-                    <h2 className="text-lg sm:text-xl font-black text-[#f6efe0] tracking-tight drop-shadow-[0_2px_0_rgba(0,0,0,0.85)]">
+                    <h2 className="text-base sm:text-xl font-black text-[#f6efe0] tracking-tight drop-shadow-[0_2px_0_rgba(0,0,0,0.85)]">
                       友達対戦
                     </h2>
                   </div>
                   <span className="text-[11px] font-bold text-[#e2c286]">制限時間なし</span>
                 </div>
 
-                <div className="relative z-10 mt-4 flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                <div className="relative z-10 mt-2 sm:mt-4 flex flex-row items-center gap-1.5 sm:gap-2">
                   <div className="relative flex-1 min-w-0 flex items-center">
                     <input
                       type="text"
@@ -764,38 +812,40 @@ export function ModeHub({
                       enterKeyHint="go"
                       placeholder="合言葉（日本語・英数字OK）"
                       aria-label="合言葉"
-                      className="bankara-input w-full min-h-[44px] pl-3 pr-9 py-2 rounded-md text-base sm:text-xs tracking-wide text-[#f5efe2] placeholder-[#7f9389]"
+                      className="bankara-input w-full min-h-[44px] pl-3 pr-8 py-1.5 rounded-md text-base sm:text-xs tracking-wide text-[#f5efe2] placeholder-[#7f9389]"
                     />
                     {friendCode.length > 0 && (
                       <button
                         type="button"
                         aria-label="合言葉をクリア"
                         onClick={() => setFriendCode('')}
-                        className="absolute right-1.5 p-1.5 rounded text-[#9bb3a7] hover:text-[#f5efe2] cursor-pointer"
+                        className="absolute right-1 p-1.5 rounded text-[#9bb3a7] hover:text-[#f5efe2] cursor-pointer"
                       >
                         <X className="w-4 h-4" />
                       </button>
                     )}
                   </div>
-                  <div className="flex gap-2 shrink-0">
+                  <div className="flex gap-1.5 sm:gap-2 shrink-0">
                     <button
                       type="button"
+                      data-testid="friend-create-btn"
                       onClick={() => onCreateFriend(normalizedFriendPreview)}
-                      className="btn-bankara-brass-dark min-h-[44px] flex-1 sm:flex-initial px-4 py-2 rounded-md text-xs font-extrabold tracking-wide whitespace-nowrap cursor-pointer"
+                      className="btn-bankara-brass-dark min-h-[44px] px-3 sm:px-4 py-2 rounded-md text-xs font-extrabold tracking-wide whitespace-nowrap cursor-pointer"
                     >
                       <span className="relative z-10">作成</span>
                     </button>
                     <button
                       type="button"
+                      data-testid="friend-join-btn"
                       onClick={() => onJoinFriend(normalizedFriendPreview)}
-                      className="btn-bankara-iron min-h-[44px] flex-1 sm:flex-initial px-4 py-2 rounded-md text-xs font-bold tracking-wide whitespace-nowrap cursor-pointer"
+                      className="btn-bankara-iron min-h-[44px] px-3 sm:px-4 py-2 rounded-md text-xs font-bold tracking-wide whitespace-nowrap cursor-pointer"
                     >
                       <span className="relative z-10">参加</span>
                     </button>
                   </div>
                 </div>
                 {friendCode.length > 0 && normalizedFriendPreview && normalizedFriendPreview !== friendCode && (
-                  <p className="relative z-10 mt-1.5 text-[11px] text-[#c7d7ce]">
+                  <p className="relative z-10 mt-1 text-[11px] text-[#c7d7ce]">
                     使用する合言葉: <strong className="text-[#f4d78e]">{normalizedFriendPreview}</strong>
                   </p>
                 )}
@@ -808,7 +858,7 @@ export function ModeHub({
                 disabled={Boolean(savedComMatch)}
                 aria-disabled={Boolean(savedComMatch)}
                 onClick={onStartCom}
-                className={`sm:col-span-5 mode-banner-card bankara-steel-plate group relative rounded-lg overflow-hidden flex flex-col justify-between p-4 sm:p-5 min-h-[150px] text-left ${
+                className={`sm:col-span-5 mode-banner-card bankara-steel-plate group relative rounded-lg overflow-hidden flex flex-col justify-between p-3 sm:p-5 min-h-[88px] sm:min-h-[150px] text-left ${
                   savedComMatch ? 'opacity-65 cursor-not-allowed' : 'cursor-pointer'
                 }`}
               >
@@ -833,7 +883,7 @@ export function ModeHub({
                 <div className="relative z-10 flex items-center justify-between gap-2 w-full">
                   <div className="flex items-center gap-2">
                     <Cpu className="w-4 h-4 text-[#8adbb4] shrink-0" />
-                    <span className="text-lg sm:text-xl font-black text-[#f4f8f5] tracking-tight drop-shadow-[0_2px_0_rgba(0,0,0,0.85)]">
+                    <span className="text-base sm:text-xl font-black text-[#f4f8f5] tracking-tight drop-shadow-[0_2px_0_rgba(0,0,0,0.85)]">
                       COM戦
                     </span>
                   </div>
@@ -845,7 +895,7 @@ export function ModeHub({
                   </span>
                 </div>
 
-                <div className="relative z-10 mt-4 w-full flex items-center justify-between gap-2 pt-2.5 border-t border-[#9ad6ba]/20">
+                <div className="relative z-10 mt-2 sm:mt-4 w-full flex items-center justify-between gap-2 pt-2 sm:pt-2.5 border-t border-[#9ad6ba]/20">
                   <span className="text-xs font-extrabold tracking-wide text-[#a3ecc8] group-hover:text-[#f4fbf7] transition-colors">
                     {savedComMatch
                       ? `保存中(第${savedComMatch.round}局)のため新規開始不可`
@@ -859,208 +909,80 @@ export function ModeHub({
             </div>
           </div>
 
-          {/* RIGHT 4-COL: Slim Tabbed Iron Ranking / Chat Rail + Forged Stats Bar */}
-          <div className="lg:col-span-4 flex flex-col gap-3.5">
-            <section className="game-panel-surface flex-1 flex flex-col rounded-lg border-[1.5px] border-[#b89450]/38 overflow-hidden min-h-[300px]">
-              {/* Recessed Iron Tab Header */}
-              <div className="flex items-center justify-between gap-2 px-3.5 pt-3 pb-2.5 border-b border-[#d4aa58]/18 bg-[#07100e]/65">
-                <div
-                  role="tablist"
-                  aria-label="ロビー情報"
-                  className="inline-flex p-1 rounded-md bg-[#050b09] border border-[#b89450]/25 shadow-[inset_0_2px_5px_rgba(0,0,0,0.85)] gap-1"
-                >
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={socialTab === 'ranking'}
-                    onClick={() => setSocialTab('ranking')}
-                    className={`min-h-[34px] px-3 py-1 rounded text-xs font-extrabold flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer ${
-                      socialTab === 'ranking'
-                        ? 'bankara-tab-active'
-                        : 'text-[#9eb3a8] hover:text-[#f5efe0]'
-                    }`}
-                  >
-                    <Trophy className="w-3.5 h-3.5" />
-                    ランキング
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={socialTab === 'chat'}
-                    onClick={() => setSocialTab('chat')}
-                    className={`min-h-[34px] px-3 py-1 rounded text-xs font-extrabold flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer ${
-                      socialTab === 'chat'
-                        ? 'bankara-tab-active'
-                        : 'text-[#9eb3a8] hover:text-[#f5efe0]'
-                    }`}
-                  >
-                    <MessageSquare className="w-3.5 h-3.5" />
-                    チャット
-                  </button>
-                </div>
-
-                {socialTab === 'ranking' ? (
-                  leaders.length > 6 && (
-                    <button
-                      type="button"
-                      onClick={() => setShowAllLeaders(v => !v)}
-                      className="text-xs font-bold text-[#e1bc70] hover:underline whitespace-nowrap cursor-pointer"
-                    >
-                      {showAllLeaders ? '上位6名' : `全${leaders.length}名`}
-                    </button>
-                  )
-                ) : (
-                  <span className="text-[11px] text-[#9cb5a9] font-mono-num whitespace-nowrap">
-                    {presenceCount}人
-                  </span>
-                )}
-              </div>
-
-              {/* Tab Content */}
-              {socialTab === 'ranking' ? (
-                <div className="flex-1 p-3 overflow-y-auto emerald-scroll max-h-[460px]">
-                  {displayedLeaders.length === 0 ? (
-                    <div className="h-full min-h-[160px] flex items-center justify-center text-xs text-[#849b90]">
-                      ランキング記録なし
-                    </div>
-                  ) : (
-                    <div className="space-y-1.5">
-                      {displayedLeaders.map((u, idx) => {
-                        const rankColor =
-                          idx === 0
-                            ? 'text-[#f8dc8c]'
-                            : idx === 1
-                              ? 'text-[#dce6ec]'
-                              : idx === 2
-                                ? 'text-[#e3a87b]'
-                                : 'text-[#8aa296]';
-                        return (
-                          <div
-                            key={u.uid}
-                            className="flex items-center justify-between gap-2 px-3 py-2 rounded-md bg-[#07110e]/90 border border-[#d4aa58]/14 shadow-[inset_0_1px_0_rgba(255,240,195,0.06)]"
-                          >
-                            <div className="flex items-center gap-2.5 min-w-0">
-                              <span className={`font-mono-num text-xs font-bold w-5 text-center shrink-0 ${rankColor}`}>
-                                {idx + 1}
-                              </span>
-                              {u.photoURL ? (
-                                <img
-                                  src={u.photoURL}
-                                  alt=""
-                                  referrerPolicy="no-referrer"
-                                  className="w-6 h-6 rounded-full object-cover border border-[#d4aa58]/35 shrink-0"
-                                />
-                              ) : (
-                                <span className="w-6 h-6 rounded-full bg-[#122620] border border-white/12 flex items-center justify-center shrink-0">
-                                  <User className="w-3 h-3 text-[#9eb5a9]" />
-                                </span>
-                              )}
-                              <span className="text-xs font-bold text-[#f3f5ef] truncate">
-                                {u.displayName}
-                              </span>
-                              {u.dorm && (
-                                <span className="text-[11px] text-[#839c90] truncate hidden xl:inline">
-                                  · {u.dorm}
-                                </span>
-                              )}
-                            </div>
-                            <span className="font-mono-num text-xs font-bold text-[#f4d78e] shrink-0">
-                              {u.rating}
-                            </span>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <div className="flex-1 flex flex-col p-3 gap-2.5">
-                  <div className="flex-1 min-h-[200px] max-h-[400px] overflow-y-auto emerald-scroll rounded-md bg-[#060e0c] border border-[#d4aa58]/16 shadow-[inset_0_2px_6px_rgba(0,0,0,0.8)] p-3 space-y-1.5 text-xs">
-                    {chatMessages.length === 0 ? (
-                      <div className="text-[#6d8277]">メッセージなし</div>
-                    ) : (
-                      chatMessages.map((m, i) => (
-                        <div key={i} className="leading-snug">
-                          <span className="font-bold text-[#e1bc70] mr-2">{m.from}</span>
-                          <span className="text-[#dce6e0]">{m.text}</span>
-                        </div>
-                      ))
-                    )}
-                  </div>
-                  <form
-                    className="flex gap-2"
-                    onSubmit={e => {
-                      e.preventDefault();
-                      if (!chatText.trim()) return;
-                      onSendChat(chatText.trim());
-                      setChatText('');
-                    }}
-                  >
-                    <input
-                      type="text"
-                      maxLength={200}
-                      value={chatText}
-                      onChange={e => setChatText(e.target.value)}
-                      placeholder="メッセージ"
-                      aria-label="ロビーチャットメッセージ"
-                      className="bankara-input flex-1 min-w-0 min-h-[44px] px-3 py-2 rounded-md text-base sm:text-xs text-white placeholder-[#6d8277]"
-                    />
-                    <button
-                      type="submit"
-                      aria-label="送信"
-                      className="btn-bankara-brass-dark min-h-[44px] min-w-[44px] px-3 py-2 rounded-md text-xs font-bold flex items-center justify-center shrink-0 cursor-pointer"
-                    >
-                      <Send className="relative z-10 w-4 h-4" />
-                    </button>
-                  </form>
-                </div>
-              )}
-            </section>
-
-            {/* Forged-Iron Shortcut Bars (Chronicle + Stamp/Gacha + AI Strategy Lab) */}
-            <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-1 gap-2.5 shrink-0">
+          {/* RIGHT 4-COL: Compact Gacha Window, Collapsible Ranking Toggle, History & AI Strategy Lab */}
+          <div className="lg:col-span-4 flex flex-col gap-2.5 sm:gap-3.5">
+            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-1 gap-2 sm:gap-2.5 shrink-0">
               <button
                 type="button"
-                data-testid="open-stamp-gacha"
-                onClick={() => (onOpenStampShop ? onOpenStampShop('gacha') : onNavigate('profile'))}
-                className="btn-bankara-iron min-h-[52px] px-4 py-2.5 rounded-lg border-[#e1bc70]/55 flex items-center justify-between gap-3 text-left shrink-0 cursor-pointer"
+                data-testid="open-gacha-page"
+                onClick={() => (onOpenGacha ? onOpenGacha() : onNavigate('gacha'))}
+                className="btn-bankara-iron min-h-[50px] sm:min-h-[54px] px-2.5 sm:px-4 py-2 rounded-lg border-[#e1bc70]/55 flex items-center justify-between gap-1.5 sm:gap-3 text-left shrink-0 cursor-pointer"
               >
-                <div className="relative z-10 flex items-center gap-2.5 min-w-0">
-                  <ShoppingBag className="w-4 h-4 text-[#f4d78e] shrink-0" />
-                  <span className="text-sm font-extrabold tracking-wide text-[#f6efe0] truncate">
-                    スタンプ・ガチャ
-                  </span>
+                <div className="relative z-10 flex items-center gap-2 min-w-0">
+                  <Sparkles className="w-4 h-4 text-[#f4d78e] shrink-0" />
+                  <div className="min-w-0">
+                    <span className="block text-[11px] sm:text-xs lg:text-sm font-extrabold tracking-wide text-[#f6efe0] leading-tight">
+                      ガチャ・スタンプ・演出
+                    </span>
+                    {profile && (
+                      <span className="block sm:hidden font-mono-num text-[10px] font-bold text-[#83e3b4] leading-tight">
+                        {wallet?.points ?? 0}pt
+                      </span>
+                    )}
+                  </div>
                 </div>
                 <div className="relative z-10 flex items-center gap-1.5 shrink-0">
                   {profile && (
-                    <span className="font-mono-num text-[11px] font-bold text-[#83e3b4]">
+                    <span className="hidden sm:inline font-mono-num text-[11px] font-bold text-[#83e3b4]">
                       {wallet?.points ?? 0}pt
                     </span>
                   )}
                   <ChevronRight className="w-4 h-4 text-[#f4d78e]" />
                 </div>
               </button>
+
+              <button
+                type="button"
+                data-testid="toggle-leaderboard-btn"
+                aria-expanded={rankingOpen}
+                onClick={() => setRankingOpen(v => !v)}
+                className="btn-bankara-iron min-h-[50px] sm:min-h-[54px] px-2.5 sm:px-4 py-2 rounded-lg border-[#e1bc70]/45 flex items-center justify-between gap-1.5 sm:gap-3 text-left shrink-0 cursor-pointer"
+              >
+                <div className="relative z-10 flex items-center gap-2 min-w-0">
+                  <Trophy className="w-4 h-4 text-[#f4d78e] shrink-0" />
+                  <span className="text-[11px] sm:text-xs lg:text-sm font-extrabold tracking-wide text-[#f6efe0] leading-tight">
+                    ランキング
+                  </span>
+                </div>
+                <ChevronRight className="relative z-10 w-4 h-4 text-[#f4d78e] shrink-0" />
+              </button>
+
               <button
                 type="button"
                 data-testid="open-extra-menu"
                 onClick={() => onNavigate('past-games')}
-                className="btn-bankara-iron min-h-[52px] px-4 py-2.5 rounded-lg border-[#b89450]/45 flex items-center justify-between gap-3 text-left shrink-0 cursor-pointer"
+                className="btn-bankara-iron min-h-[50px] sm:min-h-[54px] px-2.5 sm:px-4 py-2 rounded-lg border-[#b89450]/45 flex items-center justify-between gap-1.5 sm:gap-3 text-left shrink-0 cursor-pointer"
               >
-                <div className="relative z-10 flex items-center gap-2.5 min-w-0">
+                <div className="relative z-10 flex items-center gap-2 min-w-0">
                   <History className="w-4 h-4 text-[#e0b862] shrink-0" />
-                  <span className="text-sm font-extrabold tracking-wide text-[#f6efe0] truncate">戦績・対局履歴</span>
+                  <span className="text-[11px] sm:text-xs lg:text-sm font-extrabold tracking-wide text-[#f6efe0] leading-tight">
+                    戦績・対局履歴
+                  </span>
                 </div>
                 <ChevronRight className="relative z-10 w-4 h-4 text-[#e0b862] shrink-0" />
               </button>
+
               <button
                 type="button"
                 data-testid="open-strategy-lab"
                 onClick={() => onNavigate('strategy')}
-                className="btn-bankara-iron min-h-[52px] px-4 py-2.5 rounded-lg border-[#83e3b4]/35 flex items-center justify-between gap-3 text-left shrink-0 cursor-pointer"
+                className="btn-bankara-iron min-h-[50px] sm:min-h-[54px] px-2.5 sm:px-4 py-2 rounded-lg border-[#83e3b4]/35 flex items-center justify-between gap-1.5 sm:gap-3 text-left shrink-0 cursor-pointer"
               >
-                <div className="relative z-10 flex items-center gap-2.5 min-w-0">
+                <div className="relative z-10 flex items-center gap-2 min-w-0">
                   <Cpu className="w-4 h-4 text-[#83e3b4] shrink-0" />
-                  <span className="text-sm font-extrabold tracking-wide text-[#f6efe0] truncate">AI戦略ラボ・判断解説</span>
+                  <span className="text-[11px] sm:text-xs lg:text-sm font-extrabold tracking-wide text-[#f6efe0] leading-tight">
+                    AI戦略ラボ
+                  </span>
                 </div>
                 <ChevronRight className="relative z-10 w-4 h-4 text-[#83e3b4] shrink-0" />
               </button>
@@ -1068,6 +990,111 @@ export function ModeHub({
           </div>
         </div>
       </main>
+
+      {/* Collapsible Leaderboard Modal / Drawer (Lazy-subscribes only when opened) */}
+      {rankingOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="ランキング"
+          data-testid="leaderboard-modal"
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4"
+          onClick={() => setRankingOpen(false)}
+        >
+          <div
+            onClick={e => e.stopPropagation()}
+            className="game-panel-surface w-full max-w-lg max-h-[84dvh] rounded-2xl border border-[#e1bc70]/50 bg-[#071813] flex flex-col overflow-hidden shadow-2xl"
+          >
+            <div className="flex items-center justify-between gap-2 px-4 py-3 border-b border-[#d4aa58]/25 bg-[#06120f]">
+              <div className="flex items-center gap-2">
+                <Trophy className="w-4 h-4 text-[#f4d78e]" />
+                <h2 className="text-sm sm:text-base font-extrabold text-[#fbf6ea]">ランキング</h2>
+              </div>
+              <div className="flex items-center gap-3">
+                {leaders.length > 6 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllLeaders(v => !v)}
+                    className="min-h-[36px] px-2 text-xs font-bold text-[#e1bc70] hover:underline whitespace-nowrap cursor-pointer"
+                  >
+                    {showAllLeaders ? '上位6名' : `全${leaders.length}名`}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  data-testid="close-leaderboard-btn"
+                  onClick={() => setRankingOpen(false)}
+                  className="min-h-[40px] min-w-[40px] px-2.5 py-1 rounded-lg border border-white/15 bg-white/5 hover:bg-white/10 text-xs font-bold text-[#dce7e1] inline-flex items-center justify-center gap-1 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                  閉じる
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 p-3.5 overflow-y-auto emerald-scroll">
+              {rankingLoading && leaders.length === 0 ? (
+                <div className="min-h-[140px] flex items-center justify-center text-xs text-[#9cb5a9]">
+                  読み込み中...
+                </div>
+              ) : displayedLeaders.length === 0 ? (
+                <div className="min-h-[140px] flex items-center justify-center text-xs text-[#849b90]">
+                  ランキング記録なし
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  {displayedLeaders.map((u, idx) => {
+                    const rankColor =
+                      idx === 0
+                        ? 'text-[#f8dc8c]'
+                        : idx === 1
+                          ? 'text-[#dce6ec]'
+                          : idx === 2
+                            ? 'text-[#e3a87b]'
+                            : 'text-[#8aa296]';
+                    return (
+                      <div
+                        key={u.uid}
+                        className="flex items-center justify-between gap-2 px-3 py-2 rounded-md bg-[#07110e]/90 border border-[#d4aa58]/14 shadow-[inset_0_1px_0_rgba(255,240,195,0.06)]"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <span className={`font-mono-num text-xs font-bold w-5 text-center shrink-0 ${rankColor}`}>
+                            {idx + 1}
+                          </span>
+                          {u.photoURL ? (
+                            <img
+                              src={u.photoURL}
+                              alt=""
+                              referrerPolicy="no-referrer"
+                              className="w-6 h-6 rounded-full object-cover border border-[#d4aa58]/35 shrink-0"
+                            />
+                          ) : (
+                            <span className="w-6 h-6 rounded-full bg-[#122620] border border-white/12 flex items-center justify-center shrink-0">
+                              <User className="w-3 h-3 text-[#9eb5a9]" />
+                            </span>
+                          )}
+                          <span className="text-xs font-bold text-[#f3f5ef] truncate">
+                            {u.displayName}
+                          </span>
+                          {u.dorm && (
+                            <span className="text-[11px] text-[#839c90] truncate hidden sm:inline">
+                              · {u.dorm}
+                            </span>
+                          )}
+                        </div>
+                        <span className="font-mono-num text-xs font-bold text-[#f4d78e] shrink-0">
+                          {u.rating}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
+

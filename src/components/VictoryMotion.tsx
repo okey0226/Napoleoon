@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { findGachaItemById, isCosmeticSlotItem } from '../utils/stampShop.ts';
 import { getEffectImageUrl } from './effectImages.ts';
 
@@ -19,20 +19,24 @@ export function VictoryMotion({
   payload: VictoryMotionPayload | null;
   onSkip: () => void;
 }) {
+  const item =
+    payload?.equippedVictoryMotionId && isCosmeticSlotItem(payload.equippedVictoryMotionId, 'victory_motion')
+      ? findGachaItemById(payload.equippedVictoryMotionId)
+      : null;
+  const effectImgUrl = item ? getEffectImageUrl(item.artKey) : null;
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [payload?.key, effectImgUrl]);
+
   useEffect(() => {
     if (!payload) return;
     const timer = window.setTimeout(onSkip, VICTORY_MOTION_DURATION_MS);
     return () => window.clearTimeout(timer);
   }, [payload, onSkip]);
 
-  if (!payload) return null;
-
-  const item =
-    payload.equippedVictoryMotionId && isCosmeticSlotItem(payload.equippedVictoryMotionId, 'victory_motion')
-      ? findGachaItemById(payload.equippedVictoryMotionId)
-      : null;
-  if (!item) return null;
-  const effectImgUrl = getEffectImageUrl(item.artKey);
+  if (!payload || !item) return null;
   const accent = item.accentHex || '#ffd978';
   const secondary = item.secondaryHex || '#14382c';
   const reducedMotion =
@@ -49,7 +53,17 @@ export function VictoryMotion({
       className="pointer-events-none fixed top-14 sm:top-16 left-1/2 -translate-x-1/2 z-[58] w-[min(340px,90vw)]"
     >
       <div
-        className={`relative rounded-xl border px-4 py-2.5 shadow-[0_12px_28px_rgba(0,0,0,0.55)] ${
+        role="button"
+        tabIndex={0}
+        aria-label="勝利演出をスキップ"
+        onClick={onSkip}
+        onKeyDown={e => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            onSkip();
+          }
+        }}
+        className={`pointer-events-auto cursor-pointer relative rounded-xl border px-4 py-2.5 shadow-[0_12px_28px_rgba(0,0,0,0.55)] ${
           reducedMotion ? '' : 'animate-[fade-in_0.18s_ease-out]'
         }`}
         style={{
@@ -58,11 +72,12 @@ export function VictoryMotion({
         }}
       >
         <div className="flex items-center gap-3">
-          {effectImgUrl ? (
+          {effectImgUrl && !imgFailed ? (
             <img
               src={effectImgUrl}
               alt=""
               aria-hidden="true"
+              onError={() => setImgFailed(true)}
               className="w-10 h-10 rounded-lg shrink-0 object-contain"
             />
           ) : (

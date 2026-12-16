@@ -1124,10 +1124,16 @@ function computeExactGroupMassDP(
  *   Falls back to stratified DFS with pre-leaf `facesLeftFrom[cardIdx] > remTotal` pruning,
  *   (maxWorlds*3)*60 collectCap, maxNodes*6 node budget, and systematic quantile selection.
  */
+export interface EndgameEnumShard {
+  shardIndex: number;
+  shardCount: number;
+}
+
 export function enumerateEndgameWorlds(
   belief: EndgameEnumInput,
   maxWorlds = 36,
   maxNodes = 15000,
+  shard?: EndgameEnumShard,
 ): EnumeratedEndgameWorld[] | null {
   const {
     mySeat,
@@ -1143,6 +1149,9 @@ export function enumerateEndgameWorlds(
     callAlreadyRevealed,
   } = belief;
 
+  const sCount = shard && shard.shardCount > 1 ? Math.max(1, Math.floor(shard.shardCount)) : 1;
+  const sIdx = shard && sCount > 1 ? Math.max(0, Math.min(sCount - 1, Math.floor(shard.shardIndex))) : 0;
+
   const totalNeeded = handCounts.reduce((a, b) => a + b, 0);
   // Only activate exact enumeration in the true endgame (<= 12 opponent cards = last ~3 tricks)
   if (totalNeeded <= 0 || totalNeeded > 12 || unseens.length < totalNeeded) return null;
@@ -1151,6 +1160,39 @@ export function enumerateEndgameWorlds(
 
   const kittySlots = unseens.length - totalNeeded;
   const oppCount = otherSeats.length;
+
+  const partitionBySerpentine = (worlds: EnumeratedEndgameWorld[]): EnumeratedEndgameWorld[] => {
+    if (sCount <= 1) return worlds;
+    const unique: EnumeratedEndgameWorld[] = [];
+    const seen = new Set<string>();
+    for (let i = 0; i < worlds.length; i++) {
+      const w = worlds[i];
+      const key = otherSeats.map(s => w.hands[s].map(c => c.id).sort().join(',')).join('|');
+      if (!seen.has(key)) {
+        seen.add(key);
+        unique.push(w);
+      }
+    }
+    const picked: EnumeratedEndgameWorld[] = [];
+    for (let i = 0; i < unique.length; i++) {
+      const cycle = Math.floor(i / sCount);
+      const slot = i % sCount;
+      const owner = (cycle & 1) === 0 ? slot : (sCount - 1 - slot);
+      if (owner === sIdx) {
+        picked.push({ hands: unique[i].hands, weight: unique[i].weight });
+      }
+    }
+    if (picked.length === 0) return [];
+    let sum = 0;
+    for (let i = 0; i < picked.length; i++) sum += picked[i].weight;
+    if (sum > 0) {
+      for (let i = 0; i < picked.length; i++) picked[i].weight /= sum;
+    } else {
+      const eq = 1 / picked.length;
+      for (let i = 0; i < picked.length; i++) picked[i].weight = eq;
+    }
+    return picked;
+  };
 
   const remCap: number[] = [0, 0, 0, 0, 0];
   for (let i = 0; i < oppCount; i++) remCap[otherSeats[i]] = handCounts[i];
@@ -1280,7 +1322,7 @@ export function enumerateEndgameWorlds(
     if (rawResults.length <= maxWorlds) {
       const sumW = rawResults.reduce((s, r) => s + r.weight, 0);
       if (sumW > 0) for (const item of rawResults) item.weight /= sumW;
-      return rawResults;
+      return partitionBySerpentine(rawResults);
     }
 
     const totalRawW = rawResults.reduce((s, r) => s + r.weight, 0);
@@ -1315,7 +1357,7 @@ export function enumerateEndgameWorlds(
       used[pick] = 1;
       chosen.push({ hands: rawResults[pick].hands, weight: 1 / maxWorlds });
     }
-    return chosen;
+    return partitionBySerpentine(chosen);
   }
 
   // Production path (0 <= kittySlots <= 2 && unseens.length <= 14):
@@ -1585,7 +1627,7 @@ export function enumerateEndgameWorlds(
   if (finalSum > 0 && Math.abs(finalSum - 1) > 1e-9) {
     for (let i = 0; i < results.length; i++) results[i].weight /= finalSum;
   }
-  return results;
+  return partitionBySerpentine(results);
 }
 
 // ============================================================================

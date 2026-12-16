@@ -10,6 +10,7 @@ export type ScreenId =
   | 'training'
   | 'nap-lab'
   | 'past-games'
+  | 'gacha'
   | 'profile';
 
 export interface UserProfile {

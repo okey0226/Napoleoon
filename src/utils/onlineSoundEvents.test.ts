@@ -4,7 +4,6 @@ import { SoundEngine } from './sound.ts';
 import {
   diffTableSoundEvents,
   resolveTrickEndOutcome,
-  shouldPlayChatReceiveSound,
   type TableSoundSnapshot,
 } from './onlineSoundEvents.ts';
 import type { Card } from '../game/constants.ts';
@@ -97,7 +96,7 @@ function baseSnapshot(overrides: Partial<TableSoundSnapshot> = {}): TableSoundSn
   };
 }
 
-test('SoundEngine synthesizes opponent play, trick-end, leave/rejoin, and chat cues and honors mute', () => {
+test('SoundEngine synthesizes opponent play, trick-end, and leave/rejoin cues and honors mute', () => {
   const store = new Map<string, string>();
   const { ctx, tones } = createFakeAudioContext();
   const sfx = new SoundEngine({
@@ -151,11 +150,6 @@ test('SoundEngine synthesizes opponent play, trick-end, leave/rejoin, and chat c
   assert.equal(tones.length, 2);
   assert.ok(tones[1].freq > tones[0].freq, 'Rejoin cue should ascend');
 
-  tones.length = 0;
-  sfx.playChatReceive();
-  assert.equal(tones.length, 2, 'Chat receive cue should play light 2-note chime');
-  assert.ok(tones[1].freq > tones[0].freq);
-
   // Mute suppresses all sound generation and persists state
   tones.length = 0;
   sfx.setMuted(true);
@@ -164,7 +158,6 @@ test('SoundEngine synthesizes opponent play, trick-end, leave/rejoin, and chat c
   sfx.playOpponentCardPlay({ isSpecial: true });
   sfx.playTrickEnd('self');
   sfx.playOpponentLeave('abandon');
-  sfx.playChatReceive();
   assert.equal(tones.length, 0, 'Muted SoundEngine must not emit any tones');
 });
 
@@ -304,12 +297,3 @@ test('diffTableSoundEvents detects opponent disconnect, permanent leave, and rej
   assert.deepEqual(diffTableSoundEvents(base, selfDisc, 0), []);
 });
 
-test('shouldPlayChatReceiveSound plays for incoming live messages and skips self echoes or blanks', () => {
-  assert.equal(shouldPlayChatReceiveSound({ from: 'Bob', text: 'よろしく！', self: false }, 'Alice'), true);
-  assert.equal(shouldPlayChatReceiveSound({ from: 'ゲスト', text: 'こんにちは', self: false }, 'ゲスト'), true);
-  assert.equal(shouldPlayChatReceiveSound({ from: 'Alice', text: 'よろしく！', self: true }, 'Alice'), false);
-  assert.equal(shouldPlayChatReceiveSound({ from: 'Alice', text: '   ', self: false }, 'Bob'), false);
-  // Fallback when self flag is absent
-  assert.equal(shouldPlayChatReceiveSound({ from: 'Bob', text: 'おつかれさま' }, 'Alice'), true);
-  assert.equal(shouldPlayChatReceiveSound({ from: 'Alice', text: 'おつかれさま' }, 'Alice'), false);
-});
