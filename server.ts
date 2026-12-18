@@ -1722,6 +1722,7 @@ function serializeOnlineViewForSeat(m: any, viewerSeat: number) {
     revealedKitty: (isKittyPublicPhase && m.discardedKitty)
       ? sortFaceCards(m.discardedKitty.filter((k: Card) => FACE.includes(k.rank)))
       : [],
+    voids: (m.voids || [{}, {}, {}, {}, {}]).map((v: any) => ({ ...v })),
     auction: m.auction ? {
       high: m.auction.high,
       active: m.auction.active,
@@ -2175,6 +2176,8 @@ function onlinePlayCard(m: any, seat: number, id: string) {
     contract: m.contract,
     playerPoints: m.seats.map((s: any) => s.points || 0),
     allianceKittyPoints: m.allianceKittyPoints || 0,
+    voids: m.voids,
+    playerHandCounts: m.seats.map((s: any) => (s.hand || []).length),
   });
 
   m.phase = 'trick-end';

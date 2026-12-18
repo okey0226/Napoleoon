@@ -59,6 +59,7 @@ import type { AllLastConfirmState, MatchState } from '../game/engine.ts';
 import {
   buildBotPlaySafeContract,
   buildViewerSafeContract,
+  computePublicNapPointRange,
   formatDeclarationDisplay,
 } from '../game/all-last-contract.ts';
 import {
@@ -780,6 +781,7 @@ export function GameTable({
         appeal: s.appeal,
         appealInfo: s.appealInfo || '',
         allLastConfirm: (s.allLastConfirm || null) as AllLastConfirmState | null,
+        voids: (Array.isArray(s.voids) ? s.voids : [{}, {}, {}, {}, {}]) as Array<Record<string, boolean>>,
         contract: s.contract,
         trick: (s.trick || []) as Array<{ seat: number; card: Card }>,
         trickNo: Number(s.trickNo) || 0,
@@ -832,6 +834,7 @@ export function GameTable({
         appeal: null,
         appealInfo: '',
         allLastConfirm: null as AllLastConfirmState | null,
+        voids: [{}, {}, {}, {}, {}] as Array<Record<string, boolean>>,
         contract: null,
         trick: [] as Array<{ seat: number; card: Card }>,
         trickNo: 0,
@@ -907,6 +910,7 @@ export function GameTable({
       appeal: comState.appeal,
       appealInfo: comState.appeal?.info || '',
       allLastConfirm: comState.allLastConfirm,
+      voids: comState.voids.map(v => ({ ...v })),
       contract: c
         ? buildViewerSafeContract({
             contract: c,
@@ -2412,12 +2416,28 @@ export function GameTable({
   const isCallOwn = viewState.myHand.some(c => c.id === callCandidateId);
   const canConfirmCall = !isCallDiscarded && (!forceSoloInCall || isCallOwn);
 
-  const napPointsTotal = viewState.contract
-    ? viewState.players[viewState.contract.nap]?.points +
-      (!viewState.contract.solo && viewState.contract.deputy >= 0 && viewState.contract.deputy !== viewState.contract.nap
-        ? (viewState.players[viewState.contract.deputy]?.points || 0)
-        : 0)
-    : 0;
+  const napPointRange = useMemo(() => {
+    if (!viewState.contract || viewState.players.length < 5) return null;
+    return computePublicNapPointRange({
+      round: viewState.round,
+      mult: viewState.mult,
+      matchScores: viewState.players.map(p => p.score),
+      contract: viewState.contract,
+      phase: viewState.phase,
+      playerPoints: viewState.players.map(p => p.points),
+      allianceKittyPoints: viewState.allianceKittyPoints,
+      voids: viewState.voids,
+      playerHandCounts: viewState.players.map(p => p.handCount),
+    });
+  }, [
+    viewState.contract,
+    viewState.round,
+    viewState.mult,
+    viewState.players,
+    viewState.phase,
+    viewState.allianceKittyPoints,
+    viewState.voids,
+  ]);
 
   const isPlayLayout = viewState.phase === 'play' || viewState.phase === 'trick-end';
   const currentTrickWinner = useMemo(() => {
@@ -2777,7 +2797,17 @@ export function GameTable({
                 </span>
               )}
               <span className="font-mono-num" data-testid="table-contract-points">
-                ナポレオン側 <strong className="text-[#83e3b4]">{napPointsTotal}</strong>/{declDisplay.pointsTargetNum}点
+                ナポレオン側{' '}
+                <strong className="text-[#83e3b4]">
+                  {napPointRange
+                    ? (napPointRange.minNapPts === napPointRange.maxNapPts
+                      ? napPointRange.minNapPts
+                      : `${napPointRange.minNapPts}〜${napPointRange.maxNapPts}`)
+                    : 0}
+                </strong>
+                /{napPointRange && napPointRange.minTargetNum !== napPointRange.maxTargetNum
+                  ? `${napPointRange.minTargetNum}〜${napPointRange.maxTargetNum}`
+                  : declDisplay.pointsTargetNum}点
               </span>
               {viewState.revealedKitty.length > 0 && (
                 <span className="inline-flex items-center gap-1">
@@ -4132,6 +4162,14 @@ export function GameTable({
                   <p className="text-xs text-[#b5c7bd] mt-1">
                     {viewState.result.bid}{viewState.result.suit}
                     {viewState.result.solo ? '（ひとり立ち）' : ''} · {viewState.result.points}点
+                    {typeof viewState.result.nap === 'number' && viewState.players[viewState.result.nap]
+                      ? ` · ナポレオン ${viewState.players[viewState.result.nap].name}`
+                      : ''}
+                    {!viewState.result.solo &&
+                    typeof viewState.result.deputy === 'number' &&
+                    viewState.players[viewState.result.deputy]
+                      ? ` · 副官 ${viewState.players[viewState.result.deputy].name}`
+                      : ''}
                     {viewState.result.allianceKittyPoints ? ` · 捨て札 ${viewState.result.allianceKittyPoints}点` : ''}
                     {(() => {
                       const roundMult = Number(viewState.result.mult ?? viewState.mult ?? 1);
@@ -4167,21 +4205,31 @@ export function GameTable({
 
                   <div className="mt-4 space-y-1.5">
                     {viewState.players
-                      .map((pl, idx) => ({
-                        idx,
-                        name: pl.name,
-                        total: Number(viewState.result.matchScores[idx] ?? 0),
-                        delta: Array.isArray(viewState.result.scoreChanges)
-                          ? (typeof viewState.result.scoreChanges[idx] === 'number'
-                            ? viewState.result.scoreChanges[idx]
-                            : viewState.result.scoreChanges[idx]?.delta ?? 0)
-                          : 0,
-                        placement: Array.isArray(viewState.result.placements) && typeof viewState.result.placements[idx] === 'number'
-                          ? viewState.result.placements[idx]
-                          : null,
-                      }))
+                      .map((pl, idx) => {
+                        const isNapSeat = viewState.result.nap === idx;
+                        const isDepSeat = !viewState.result.solo && viewState.result.deputy === idx;
+                        return {
+                          idx,
+                          name: pl.name,
+                          roleTag: isNapSeat ? 'NAP' : isDepSeat ? '副官' : '連合',
+                          roleClass: isNapSeat
+                            ? 'text-[#f4d78e]'
+                            : isDepSeat
+                              ? 'text-[#83e3b4]'
+                              : 'text-[#8da79a]',
+                          total: Number(viewState.result.matchScores[idx] ?? 0),
+                          delta: Array.isArray(viewState.result.scoreChanges)
+                            ? (typeof viewState.result.scoreChanges[idx] === 'number'
+                              ? viewState.result.scoreChanges[idx]
+                              : viewState.result.scoreChanges[idx]?.delta ?? 0)
+                            : 0,
+                          placement: Array.isArray(viewState.result.placements) && typeof viewState.result.placements[idx] === 'number'
+                            ? viewState.result.placements[idx]
+                            : null,
+                        };
+                      })
                       .sort((a: { total: number }, b: { total: number }) => b.total - a.total)
-                      .map((row: { idx: number; name: string; total: number; delta: number; placement: number | null }, rank: number) => (
+                      .map((row: { idx: number; name: string; roleTag: string; roleClass: string; total: number; delta: number; placement: number | null }, rank: number) => (
                         <div
                           key={row.idx}
                           className={`px-3 py-2 rounded-lg text-xs ${
@@ -4192,6 +4240,7 @@ export function GameTable({
                             <div className="flex items-center gap-2 min-w-0">
                               <span className="font-mono-num tabular-nums font-bold text-[#e1bc70]">{row.placement ?? (rank + 1)}位</span>
                               <span className="font-semibold text-white truncate">{row.name}</span>
+                              <span className={`shrink-0 text-[10px] font-bold ${row.roleClass}`}>{row.roleTag}</span>
                             </div>
                             <div className="flex items-center gap-3 font-mono-num tabular-nums shrink-0">
                               <span className={row.delta >= 0 ? 'text-[#83e3b4]' : 'text-[#ff9e82]'}>

@@ -5432,7 +5432,16 @@ export function canDeclareWin(ctx: any): boolean {
     }
   }
 
-  const remainingPoints = unseen.filter(c => FACE.includes(c.rank)).length;
+  const pointsArr = Array.isArray(points) && points.length >= 5 ? points : [0, 0, 0, 0, 0];
+  const takenTotal = pointsArr.reduce((sum: number, pt: unknown) => sum + (Number(pt) || 0), 0);
+  const kittyPts = Number(allianceKittyPoints) || 0;
+  const remainingPoints = Math.max(0, 20 - takenTotal - kittyPts);
+  const playerHandCounts = [0, 1, 2, 3, 4].map(i => {
+    if (players?.[i] && players[i].handCount !== undefined) return Number(players[i].handCount);
+    if (i === seat) return hand.length;
+    const otherIdx = otherSeats.indexOf(i);
+    return otherIdx >= 0 ? oppHandCounts[otherIdx] : 0;
+  });
   return isPointsGuaranteedForDeclareWin({
     round: Number(ctx.round) || 1,
     mult: Number(ctx.mult) || 1,
@@ -5440,9 +5449,11 @@ export function canDeclareWin(ctx: any): boolean {
     contract,
     seat,
     hand,
-    points: Array.isArray(points) ? points : [0, 0, 0, 0, 0],
-    allianceKittyPoints: Number(allianceKittyPoints) || 0,
+    points: pointsArr,
+    allianceKittyPoints: kittyPts,
     remainingPoints,
+    voids,
+    playerHandCounts,
   });
 }
 

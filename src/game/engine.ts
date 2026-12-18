@@ -968,6 +968,8 @@ export function applyPlayCard(state: MatchState, seat: number, cardId: string): 
     contract: nextContract,
     playerPoints: resolvedPlayers.map(p => p.points),
     allianceKittyPoints: state.allianceKittyPoints,
+    voids: nextVoids,
+    playerHandCounts: resolvedPlayers.map(p => p.hand.length),
   });
 
   const nextRoundTricks: RoundTrickEntry[] = [
@@ -1241,6 +1243,7 @@ export function serializePublicStateForSeat(state: MatchState, viewerSeat: numbe
     revealedKitty: isKittyPublicPhase
       ? state.discardedKitty.filter(k => FACE.includes(k.rank))
       : [],
+    voids: state.voids.map(v => ({ ...v })),
     contract: safeContract,
     players: state.players.map((p, idx) => ({
       seat: p.seat,

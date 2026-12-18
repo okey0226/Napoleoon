@@ -36,6 +36,7 @@ import {
   inferIntentFromBid,
   evaluateBidPlan,
 } from './ai-tactics.ts';
+import { buildBotPlaySafeContract, evaluateRoundEarlyFinish } from './all-last-contract.ts';
 import { classifySituation, hashSituation } from './situation.ts';
 import { evaluateSameTwo } from './same-two.ts';
 import { getFullCatalogForStats } from './tactics.ts';
@@ -627,17 +628,23 @@ function simRound(
     const trick: TrickEntry[] = [];
     let pointsInTrick = 0;
 
-    // Lead win declaration check (only using information known to the leader)
+    // Lead win declaration check (strictly public/self-hand information only)
     {
       const seat = active;
-      const amDeputyKnown = !contractBase.solo && (revealed ? seat === deputy : hands[seat].some(c => c.id === call.id));
-      const knownContract: Contract = {
-        ...contractBase,
-        deputy: (seat === nap || revealed || amDeputyKnown) ? deputy : -1,
-      };
+      const simContract: Contract = { ...contractBase, revealedCall: revealed };
+      const safeDeclare = buildBotPlaySafeContract({
+        contract: simContract,
+        seat,
+        hand: hands[seat],
+        round,
+        mult,
+        matchScores,
+      });
       if (canDeclareWin({
-        hand: hands[seat], trick: [], trickNo, contract: knownContract, playedCards: played,
-        voids, seat, discardedKitty: seat === nap ? discard : discard.filter(c => FACE.includes(c.rank)), players: hands.map(h => ({ handCount: h.length })),
+        hand: hands[seat], trick: [], trickNo, round, mult, matchScores,
+        contract: safeDeclare.contract, playedCards: played,
+        voids, seat, discardedKitty: seat === nap ? discard : discard.filter(c => FACE.includes(c.rank)),
+        players: hands.map(h => ({ handCount: h.length })),
         points: roundPts, allianceKittyPoints: allianceKittyPts,
       })) {
         const allTaken = hands.flat();
@@ -772,10 +779,18 @@ function simRound(
     active = w.seat;
     trickNo++;
 
-    const napPts = roundPts[nap] + (contractBase.solo ? 0 : roundPts[deputy]);
-    const allyPtsRaw = roundPts.reduce((n, p, idx) => n + (idx !== nap && (contractBase.solo || idx !== deputy) ? p : 0), 0);
-    const allyPts = allyPtsRaw + allianceKittyPts;
-    if (allyPts > 20 - num || (napPts >= num && (num === 20 || allyPts >= 1))) break;
+    if (evaluateRoundEarlyFinish({
+      round,
+      mult,
+      matchScores,
+      contract: contractBase,
+      playerPoints: roundPts,
+      allianceKittyPoints: allianceKittyPts,
+      voids,
+      playerHandCounts: hands.map(h => h.length),
+    })) {
+      break;
+    }
   }
 
   const napPts = roundPts[nap] + (contractBase.solo ? 0 : roundPts[deputy]);
