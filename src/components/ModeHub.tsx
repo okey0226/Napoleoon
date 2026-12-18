@@ -27,6 +27,8 @@ import type { RematchPublicView } from '../game/rematch.ts';
 import type { NotificationSettingsState } from '../utils/pushNotifications.ts';
 import type { StampWallet } from '../utils/stampWallet.ts';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
+import { FriendChatPanel } from './FriendChatPanel.tsx';
+import type { FriendChatMessage } from '../utils/friendChat.ts';
 import { subscribeLeaderboard } from '../firebase.ts';
 import { buildRoomInviteUrl, normalizeRoomCode } from '../utils/profileHelpers.ts';
 import { formatQueueDuration } from '../utils/rankedHelpers.ts';
@@ -85,6 +87,9 @@ interface ModeHubProps {
   onRematchStartNow: () => void;
   onLeaveRematchGroup: () => void;
   onCancelQueueOrRoom: () => void;
+  friendChatMessages?: readonly FriendChatMessage[];
+  friendChatSelfId?: string | null;
+  onSendFriendChat?: (text: string) => boolean;
 }
 
 export function ModeHub({
@@ -121,6 +126,9 @@ export function ModeHub({
   onRematchStartNow,
   onLeaveRematchGroup,
   onCancelQueueOrRoom,
+  friendChatMessages = [],
+  friendChatSelfId = null,
+  onSendFriendChat,
 }: ModeHubProps) {
   const [friendCode, setFriendCode] = useState('');
   const isComposingFriendRef = useRef(false);
@@ -186,8 +194,8 @@ export function ModeHub({
   // Fallback extra screen if explicitly routed
   if (mode === 'extra') {
     return (
-      <div className="relative min-h-[100dvh] bg-[#061310] overflow-hidden">
-        <div className="relative z-10 px-4 sm:px-8 py-6 max-w-4xl mx-auto">
+      <div className="relative min-h-[100dvh] pb-[var(--safe-bottom)] pl-[var(--safe-left)] pr-[var(--safe-right)] bg-[#061310] overflow-hidden">
+        <div className="relative z-10 px-4 sm:px-8 pt-[calc(1.5rem+var(--safe-top))] pb-6 max-w-4xl mx-auto">
           <div className="flex items-center justify-between mb-6">
             <button
               type="button"
@@ -225,7 +233,7 @@ export function ModeHub({
   const displayedLeaders = showAllLeaders ? leaders : leaders.slice(0, 6);
 
   return (
-    <div className="relative min-h-[100dvh] pb-[env(safe-area-inset-bottom)] flex flex-col bg-[#061310] overflow-x-hidden">
+    <div className="relative min-h-[100dvh] pb-[var(--safe-bottom)] pl-[var(--safe-left)] pr-[var(--safe-right)] flex flex-col bg-[#061310] overflow-x-hidden">
       {/* Ambient Salon Key-Art Backdrop */}
       <div className="fixed inset-0 pointer-events-none" aria-hidden="true">
         {!imgErrors.bg && (
@@ -241,7 +249,7 @@ export function ModeHub({
       </div>
 
       {/* Top Game HUD Bar (3 Zones: Player Nameplate — Clean Nav Links — Presence & Audio) */}
-      <header className="relative z-20 border-b border-[#e1bc70]/20 bg-[#061511]/88 backdrop-blur-md">
+      <header className="relative z-20 pt-[var(--safe-top)] border-b border-[#e1bc70]/20 bg-[#061511]/88 backdrop-blur-md">
         <div className="max-w-[1380px] mx-auto px-3 sm:px-6 lg:px-8 h-14 sm:h-[72px] flex items-center justify-between gap-2 sm:gap-4">
           {/* Zone 1: Player Nameplate (Social Game Top-Left Profile Banner) */}
           <button
@@ -361,7 +369,7 @@ export function ModeHub({
       </header>
 
       {/* Main Lobby Content */}
-      <main className="relative z-10 flex-1 w-full max-w-[1380px] mx-auto px-3 sm:px-6 lg:px-8 py-2.5 sm:py-6 flex flex-col gap-2.5 sm:gap-5">
+      <main className="relative z-10 flex-1 w-full max-w-[1380px] mx-auto px-3 sm:px-6 lg:px-8 py-2 sm:py-6 flex flex-col gap-2 sm:gap-5">
         {/* Critical Status Banners (Offline / Resumable Match / Active Queue or Room) */}
         {!isOnline && (
           <div
@@ -442,239 +450,263 @@ export function ModeHub({
         {rematchState && !queueStatusText && !friendLobby && (
           <div
             data-testid="rematch-retention-banner"
-            className="game-panel-surface p-4 rounded-lg border-[1.5px] border-[#83e3b4]/55 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-lg"
+            className="game-panel-surface p-4 rounded-lg border-[1.5px] border-[#83e3b4]/55 flex flex-col gap-3 shadow-lg"
           >
-            <div className="space-y-2 min-w-0">
-              <div className="flex flex-wrap items-center gap-2 text-sm font-bold text-[#9cf0c5]">
-                <RotateCcw className="w-4 h-4 shrink-0" />
-                <span>
-                  前回のメンバーとマッチング維持中（
-                  {rematchState.mode === 'ranked'
-                    ? 'レート戦'
-                    : `友達対戦${rematchState.code ? ` · ${rematchState.code}` : ''}`}
-                  ）
-                </span>
-                <span className="font-mono-num text-xs text-[#f4d78e]">
-                  再戦準備 {rematchState.readyCount}/{rematchState.activeCount}人
-                </span>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-2 min-w-0">
+                <div className="flex flex-wrap items-center gap-2 text-sm font-bold text-[#9cf0c5]">
+                  <RotateCcw className="w-4 h-4 shrink-0" />
+                  <span>
+                    前回のメンバーとマッチング維持中（
+                    {rematchState.mode === 'ranked'
+                      ? 'レート戦'
+                      : `友達対戦${rematchState.code ? ` · ${rematchState.code}` : ''}`}
+                    ）
+                  </span>
+                  <span className="font-mono-num text-xs text-[#f4d78e]">
+                    再戦準備 {rematchState.readyCount}/{rematchState.activeCount}人
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {rematchState.members.map(m => {
+                    const statusLabel =
+                      m.status === 'ready'
+                        ? '再戦準備OK'
+                        : m.status === 'left'
+                          ? '退出'
+                          : m.inLobby
+                            ? 'ロビー待機'
+                            : '結果画面';
+                    const chipCls =
+                      m.status === 'ready'
+                        ? 'border-[#83e3b4]/55 bg-[#0f3529] text-[#a3f4cb]'
+                        : m.status === 'left'
+                          ? 'border-white/10 bg-white/5 text-[#6d8277] line-through'
+                          : 'border-[#e1bc70]/35 bg-[#112620] text-[#dce6e0]';
+                    return (
+                      <span
+                        key={m.seat}
+                        className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-[11px] font-semibold ${chipCls}`}
+                      >
+                        <span className="truncate max-w-[100px]">{m.username}</span>
+                        <span className="text-[10px] opacity-85">{statusLabel}</span>
+                      </span>
+                    );
+                  })}
+                </div>
               </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {rematchState.members.map(m => {
-                  const statusLabel =
-                    m.status === 'ready'
-                      ? '再戦準備OK'
-                      : m.status === 'left'
-                        ? '退出'
-                        : m.inLobby
-                          ? 'ロビー待機'
-                          : '結果画面';
-                  const chipCls =
-                    m.status === 'ready'
-                      ? 'border-[#83e3b4]/55 bg-[#0f3529] text-[#a3f4cb]'
-                      : m.status === 'left'
-                        ? 'border-white/10 bg-white/5 text-[#6d8277] line-through'
-                        : 'border-[#e1bc70]/35 bg-[#112620] text-[#dce6e0]';
-                  return (
-                    <span
-                      key={m.seat}
-                      className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-[11px] font-semibold ${chipCls}`}
-                    >
-                      <span className="truncate max-w-[100px]">{m.username}</span>
-                      <span className="text-[10px] opacity-85">{statusLabel}</span>
-                    </span>
-                  );
-                })}
-              </div>
-            </div>
 
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <button
-                type="button"
-                data-testid="lobby-rematch-ready-btn"
-                onClick={() => onToggleRematchReady(rematchState.myStatus !== 'ready')}
-                className={`min-h-[42px] px-4 py-2 rounded-md text-xs font-extrabold whitespace-nowrap cursor-pointer transition-colors ${
-                  rematchState.myStatus === 'ready'
-                    ? 'border border-[#83e3b4]/60 bg-[#123d2f] text-[#a8f5ce] hover:bg-[#184c3b]'
-                    : 'btn-gold-cta text-[#0b1c16]'
-                }`}
-              >
-                <span className="relative z-10">
-                  {rematchState.myStatus === 'ready' ? '再戦待機中（解除）' : '同じメンバーで再戦する'}
-                </span>
-              </button>
-              {rematchState.canStartNow && (
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <button
                   type="button"
-                  onClick={onRematchStartNow}
-                  className="btn-bankara-brass-dark min-h-[42px] px-3.5 py-2 rounded-md text-xs font-bold whitespace-nowrap cursor-pointer"
+                  data-testid="lobby-rematch-ready-btn"
+                  onClick={() => onToggleRematchReady(rematchState.myStatus !== 'ready')}
+                  className={`min-h-[42px] px-4 py-2 rounded-md text-xs font-extrabold whitespace-nowrap cursor-pointer transition-colors ${
+                    rematchState.myStatus === 'ready'
+                      ? 'border border-[#83e3b4]/60 bg-[#123d2f] text-[#a8f5ce] hover:bg-[#184c3b]'
+                      : 'btn-gold-cta text-[#0b1c16]'
+                  }`}
                 >
-                  <span className="relative z-10">COM補充して再戦</span>
+                  <span className="relative z-10">
+                    {rematchState.myStatus === 'ready' ? '再戦待機中（解除）' : '同じメンバーで再戦する'}
+                  </span>
                 </button>
-              )}
-              {rematchState.canRequeueGroup && (
+                {rematchState.canStartNow && (
+                  <button
+                    type="button"
+                    onClick={onRematchStartNow}
+                    className="btn-bankara-brass-dark min-h-[42px] px-3.5 py-2 rounded-md text-xs font-bold whitespace-nowrap cursor-pointer"
+                  >
+                    <span className="relative z-10">COM補充して再戦</span>
+                  </button>
+                )}
+                {rematchState.canRequeueGroup && (
+                  <button
+                    type="button"
+                    onClick={onRematchStartNow}
+                    className="btn-bankara-brass-dark min-h-[42px] px-3.5 py-2 rounded-md text-xs font-bold whitespace-nowrap cursor-pointer"
+                  >
+                    <span className="relative z-10">このメンバーでレート戦募集</span>
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={onRematchStartNow}
-                  className="btn-bankara-brass-dark min-h-[42px] px-3.5 py-2 rounded-md text-xs font-bold whitespace-nowrap cursor-pointer"
+                  onClick={onLeaveRematchGroup}
+                  className="btn-bankara-iron min-h-[42px] px-3.5 py-2 rounded-md text-xs font-bold whitespace-nowrap cursor-pointer"
                 >
-                  <span className="relative z-10">このメンバーでレート戦募集</span>
+                  <span className="relative z-10">維持を解除</span>
                 </button>
-              )}
-              <button
-                type="button"
-                onClick={onLeaveRematchGroup}
-                className="btn-bankara-iron min-h-[42px] px-3.5 py-2 rounded-md text-xs font-bold whitespace-nowrap cursor-pointer"
-              >
-                <span className="relative z-10">維持を解除</span>
-              </button>
+              </div>
             </div>
+            {rematchState.mode === 'friend' && onSendFriendChat && (
+              <FriendChatPanel
+                variant="lobby"
+                messages={friendChatMessages}
+                selfId={friendChatSelfId}
+                wsConnected={wsConnected && isOnline}
+                onSend={onSendFriendChat}
+                title={`友人戦チャット${rematchState.code ? `（${rematchState.code}）` : ''}`}
+              />
+            )}
           </div>
         )}
 
         {(queueStatusText || friendLobby) && (
-          <div className="game-panel-surface p-4 rounded-lg border-[1.5px] border-[#b89450]/55 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-lg">
-            <div className="space-y-1.5">
-              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-sm font-bold text-[#f4d78e]">
-                <span>
-                  {friendLobby
-                    ? `ルーム「${friendLobby.code}」 · ${friendLobby.count}/5人`
-                    : queueStatusText}
-                </span>
-                {friendLobby && typeof friendLobby.connectedCount === 'number' && friendLobby.connectedCount < friendLobby.count && (
-                  <span className="text-xs font-semibold text-[#ffbf9f]">
-                    （接続中 {friendLobby.connectedCount}人）
+          <div className="game-panel-surface p-4 rounded-lg border-[1.5px] border-[#b89450]/55 flex flex-col gap-3 shadow-lg">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-1.5 min-w-0">
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-sm font-bold text-[#f4d78e]">
+                  <span>
+                    {friendLobby
+                      ? `ルーム「${friendLobby.code}」 · ${friendLobby.count}/5人`
+                      : queueStatusText}
                   </span>
-                )}
-                {!friendLobby && queueJoinedAt && (
-                  <span className="font-mono-num text-xs font-semibold text-[#cbe0d5]">
-                    経過 {formatQueueDuration(queueElapsedSec)}
-                  </span>
-                )}
-              </div>
-              {friendLobby && (
-                <div className="space-y-1.5">
-                  <div className="text-[11px] text-[#9cb4a8]">
-                    10局戦 · 制限時間なし
-                  </div>
-                  {friendLobby.members && friendLobby.members.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-1.5" data-testid="friend-lobby-members">
-                      {friendLobby.members.map((m, idx) => (
-                        <span
-                          key={`${m.name}-${idx}`}
-                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-semibold ${
-                            m.connected
-                              ? 'border-[#83e3b4]/45 bg-[#0f3529] text-[#a3f4cb]'
-                              : 'border-[#ff9e82]/45 bg-[#2d1815] text-[#ffb8a3]'
-                          }`}
-                        >
-                          <span className="truncate max-w-[110px]">{m.name}</span>
-                          {m.host && <span className="text-[10px] text-[#f4d78e]">[ホスト]</span>}
-                          {!m.connected && <span className="text-[10px]">(復帰待ち)</span>}
-                        </span>
-                      ))}
-                    </div>
+                  {friendLobby && typeof friendLobby.connectedCount === 'number' && friendLobby.connectedCount < friendLobby.count && (
+                    <span className="text-xs font-semibold text-[#ffbf9f]">
+                      （接続中 {friendLobby.connectedCount}人）
+                    </span>
+                  )}
+                  {!friendLobby && queueJoinedAt && (
+                    <span className="font-mono-num text-xs font-semibold text-[#cbe0d5]">
+                      経過 {formatQueueDuration(queueElapsedSec)}
+                    </span>
                   )}
                 </div>
-              )}
-              {!friendLobby && (
-                <div className="space-y-1">
-                  <div className="flex flex-wrap items-center gap-3 text-[11px] text-[#9cb4a8]">
-                    <span className="flex items-center gap-1" aria-label={`待機席 ${rankedQueueSize} / 5`}>
-                      {[0, 1, 2, 3, 4].map(slot => (
-                        <span
-                          key={slot}
-                          className={`w-5 h-1.5 border transition-colors ${
-                            slot < rankedQueueSize
-                              ? 'bg-[#e1bc70] border-[#f8e5ae]/70'
-                              : 'bg-[#09120f] border-white/20'
-                          }`}
-                        />
-                      ))}
-                    </span>
-                    <span>5人揃い次第自動で開始 · 10局戦 · {TURN_FREE_SECONDS}+{TURN_BANK_SECONDS}秒</span>
+                {friendLobby && (
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] text-[#9cb4a8]">
+                      10局戦 · 制限時間なし
+                    </div>
+                    {friendLobby.members && friendLobby.members.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5" data-testid="friend-lobby-members">
+                        {friendLobby.members.map((m, idx) => (
+                          <span
+                            key={`${m.name}-${idx}`}
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-semibold ${
+                              m.connected
+                                ? 'border-[#83e3b4]/45 bg-[#0f3529] text-[#a3f4cb]'
+                                : 'border-[#ff9e82]/45 bg-[#2d1815] text-[#ffb8a3]'
+                            }`}
+                          >
+                            <span className="truncate max-w-[110px]">{m.name}</span>
+                            {m.host && <span className="text-[10px] text-[#f4d78e]">[ホスト]</span>}
+                            {!m.connected && <span className="text-[10px]">(復帰待ち)</span>}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                   </div>
-                  <div className="flex items-center gap-1.5 text-[11px] text-[#83e3b4]">
-                    <Smartphone className="w-3.5 h-3.5 shrink-0" />
-                    <span>別アプリへ切り替えても待機を継続します（最大30分）</span>
+                )}
+                {!friendLobby && (
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-3 text-[11px] text-[#9cb4a8]">
+                      <span className="flex items-center gap-1" aria-label={`待機席 ${rankedQueueSize} / 5`}>
+                        {[0, 1, 2, 3, 4].map(slot => (
+                          <span
+                            key={slot}
+                            className={`w-5 h-1.5 border transition-colors ${
+                              slot < rankedQueueSize
+                                ? 'bg-[#e1bc70] border-[#f8e5ae]/70'
+                                : 'bg-[#09120f] border-white/20'
+                            }`}
+                          />
+                        ))}
+                      </span>
+                      <span>5人揃い次第自動で開始 · 10局戦 · {TURN_FREE_SECONDS}+{TURN_BANK_SECONDS}秒</span>
+                    </div>
+                    <div className="flex items-center gap-1.5 text-[11px] text-[#83e3b4]">
+                      <Smartphone className="w-3.5 h-3.5 shrink-0" />
+                      <span>別アプリへ切り替えても待機を継続します（最大30分）</span>
+                    </div>
                   </div>
-                </div>
-              )}
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              {!friendLobby && (
-                notificationSettings?.pushSubscribed ? (
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {!friendLobby && (
+                  notificationSettings?.pushSubscribed ? (
+                    <button
+                      type="button"
+                      onClick={() => onNavigate('profile')}
+                      className="min-h-[40px] px-3 py-2 rounded-md border border-[#83e3b4]/45 bg-[#0e2d23]/90 text-[#83e3b4] text-xs font-bold flex items-center gap-1.5 whitespace-nowrap cursor-pointer hover:bg-[#143a2e] transition-colors"
+                    >
+                      <BellRing className="w-3.5 h-3.5 shrink-0" />
+                      <span>5人集合通知 ON</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={notificationBusy}
+                      onClick={onEnablePush}
+                      className="btn-bankara-brass-dark min-h-[40px] px-3.5 py-2 rounded-md text-xs font-bold flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
+                    >
+                      <Bell className="relative z-10 w-3.5 h-3.5 text-[#f4d78e]" />
+                      <span className="relative z-10">{notificationBusy ? '設定中...' : '5人集合プッシュ通知をON'}</span>
+                    </button>
+                  )
+                )}
+                {friendLobby && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await navigator.clipboard.writeText(friendLobby.code);
+                          setCopiedPassphrase(true);
+                          setTimeout(() => setCopiedPassphrase(false), 2000);
+                        } catch {}
+                      }}
+                      className="btn-bankara-iron min-h-[40px] px-3 py-2 rounded-md text-xs font-bold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                    >
+                      {copiedPassphrase ? <Check className="relative z-10 w-3.5 h-3.5 text-[#83e3b4]" /> : <Copy className="relative z-10 w-3.5 h-3.5" />}
+                      <span className="relative z-10">{copiedPassphrase ? '合言葉をコピー済み' : '合言葉をコピー'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleCopyInvite}
+                      className="btn-bankara-brass-dark min-h-[40px] px-3.5 py-2 rounded-md text-xs font-bold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                    >
+                      {copiedCode ? <Check className="relative z-10 w-3.5 h-3.5 text-[#83e3b4]" /> : <Copy className="relative z-10 w-3.5 h-3.5" />}
+                      <span className="relative z-10">{copiedCode ? '招待リンクをコピー済み' : '招待リンクをコピー'}</span>
+                    </button>
+                  </>
+                )}
+                {friendLobby?.host && (
                   <button
                     type="button"
-                    onClick={() => onNavigate('profile')}
-                    className="min-h-[40px] px-3 py-2 rounded-md border border-[#83e3b4]/45 bg-[#0e2d23]/90 text-[#83e3b4] text-xs font-bold flex items-center gap-1.5 whitespace-nowrap cursor-pointer hover:bg-[#143a2e] transition-colors"
+                    onClick={onStartFriendNow}
+                    className="btn-gold-cta min-h-[40px] px-4 py-2 rounded-md font-extrabold text-xs whitespace-nowrap cursor-pointer"
                   >
-                    <BellRing className="w-3.5 h-3.5 shrink-0" />
-                    <span>5人集合通知 ON</span>
+                    <span className="relative z-10">COM補充して開始</span>
                   </button>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={notificationBusy}
-                    onClick={onEnablePush}
-                    className="btn-bankara-brass-dark min-h-[40px] px-3.5 py-2 rounded-md text-xs font-bold flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
-                  >
-                    <Bell className="relative z-10 w-3.5 h-3.5 text-[#f4d78e]" />
-                    <span className="relative z-10">{notificationBusy ? '設定中...' : '5人集合プッシュ通知をON'}</span>
-                  </button>
-                )
-              )}
-              {friendLobby && (
-                <>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      try {
-                        await navigator.clipboard.writeText(friendLobby.code);
-                        setCopiedPassphrase(true);
-                        setTimeout(() => setCopiedPassphrase(false), 2000);
-                      } catch {}
-                    }}
-                    className="btn-bankara-iron min-h-[40px] px-3 py-2 rounded-md text-xs font-bold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-                  >
-                    {copiedPassphrase ? <Check className="relative z-10 w-3.5 h-3.5 text-[#83e3b4]" /> : <Copy className="relative z-10 w-3.5 h-3.5" />}
-                    <span className="relative z-10">{copiedPassphrase ? '合言葉をコピー済み' : '合言葉をコピー'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleCopyInvite}
-                    className="btn-bankara-brass-dark min-h-[40px] px-3.5 py-2 rounded-md text-xs font-bold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-                  >
-                    {copiedCode ? <Check className="relative z-10 w-3.5 h-3.5 text-[#83e3b4]" /> : <Copy className="relative z-10 w-3.5 h-3.5" />}
-                    <span className="relative z-10">{copiedCode ? '招待リンクをコピー済み' : '招待リンクをコピー'}</span>
-                  </button>
-                </>
-              )}
-              {friendLobby?.host && (
+                )}
                 <button
                   type="button"
-                  onClick={onStartFriendNow}
-                  className="btn-gold-cta min-h-[40px] px-4 py-2 rounded-md font-extrabold text-xs whitespace-nowrap cursor-pointer"
+                  onClick={onCancelQueueOrRoom}
+                  className="btn-bankara-iron min-h-[40px] px-4 py-2 rounded-md text-xs font-bold whitespace-nowrap cursor-pointer"
                 >
-                  <span className="relative z-10">COM補充して開始</span>
+                  <span className="relative z-10">キャンセル</span>
                 </button>
-              )}
-              <button
-                type="button"
-                onClick={onCancelQueueOrRoom}
-                className="btn-bankara-iron min-h-[40px] px-4 py-2 rounded-md text-xs font-bold whitespace-nowrap cursor-pointer"
-              >
-                <span className="relative z-10">キャンセル</span>
-              </button>
+              </div>
             </div>
+            {friendLobby && onSendFriendChat && (
+              <FriendChatPanel
+                variant="lobby"
+                messages={friendChatMessages}
+                selfId={friendChatSelfId}
+                wsConnected={wsConnected && isOnline}
+                onSend={onSendFriendChat}
+                title={`友人戦チャット（ルーム ${friendLobby.code}）`}
+              />
+            )}
           </div>
         )}
 
         {/* Asymmetric Game Lobby Stage: 8-Col Dominant Battle Canvas + 4-Col Compact Launcher Rail */}
-        <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-2.5 sm:gap-5 items-stretch">
+        <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-2 sm:gap-5 items-stretch">
           {/* LEFT 8-COL: Giant Hero Mode + Asymmetric 7:5 Secondary Strip */}
-          <div className="lg:col-span-8 flex flex-col gap-2.5 sm:gap-4">
+          <div className="lg:col-span-8 flex flex-col gap-2 sm:gap-4">
             {/* DOMINANT HERO STAGE: Ranked Battle (Forged Black-Iron & Tarnished Brass Plate) */}
-            <article className="mode-banner-card bankara-hero-plate group relative flex-1 rounded-lg overflow-hidden min-h-[154px] sm:min-h-[370px] lg:min-h-[430px] flex flex-col justify-between p-4 sm:p-9">
+            <article className="mode-banner-card bankara-hero-plate group relative flex-1 rounded-lg overflow-hidden min-h-[132px] sm:min-h-[370px] lg:min-h-[430px] flex flex-col justify-between p-3.5 sm:p-9">
               {/* Background Key Art + Heavy Ink Vignette + Weathered Distress Film */}
               <div className="absolute inset-0 pointer-events-none" aria-hidden="true">
                 {!imgErrors.ranked && (
@@ -730,12 +762,12 @@ export function ModeHub({
               </div>
 
               {/* Bottom Focal Anchor: Heavy Engraved Title + Forged Brass CTA */}
-              <div className="relative z-10 mt-auto pt-3 sm:pt-10 flex flex-col sm:flex-row sm:items-end justify-between gap-2.5 sm:gap-5">
+              <div className="relative z-10 mt-auto pt-2 sm:pt-10 flex flex-col sm:flex-row sm:items-end justify-between gap-2 sm:gap-5">
                 <div>
                   <h1 className="text-2xl sm:text-5xl lg:text-[3.5rem] font-black text-[#f8f1e0] tracking-tight leading-none drop-shadow-[0_4px_0_rgba(0,0,0,0.88)]">
                     レートバトル
                   </h1>
-                  <div className="bankara-brush-rule mt-2 sm:mt-3.5 w-20 sm:w-36" />
+                  <div className="bankara-brush-rule mt-1.5 sm:mt-3.5 w-20 sm:w-36" />
                 </div>
 
                 <button
@@ -743,7 +775,7 @@ export function ModeHub({
                   data-testid="join-ranked-btn"
                   disabled={!isOnline}
                   onClick={onJoinRanked}
-                  className="btn-gold-cta min-h-[46px] sm:min-h-[54px] px-5 sm:px-8 py-2.5 sm:py-3.5 rounded-md disabled:opacity-45 font-black tracking-[0.04em] text-sm sm:text-base flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+                  className="btn-gold-cta min-h-[44px] sm:min-h-[54px] px-5 sm:px-8 py-2 sm:py-3.5 rounded-md disabled:opacity-45 font-black tracking-[0.04em] text-sm sm:text-base flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <span className="relative z-10">
                     {profile ? (queueStatusText ? '対戦相手を検索中...' : 'レート戦を探す') : 'Googleログインして参加'}
@@ -754,9 +786,9 @@ export function ModeHub({
             </article>
 
             {/* ASYMMETRIC SECONDARY STRIP: 7-Col Forged Bronze Friend Bar + 5-Col Oxidized-Steel COM Tile */}
-            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 sm:gap-4 shrink-0">
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 sm:gap-4 shrink-0">
               {/* Friend Room Horizontal Plate (7 cols — Burnished Bronze & Black Iron) */}
-              <article className="sm:col-span-7 mode-banner-card bankara-bronze-plate relative rounded-lg overflow-hidden flex flex-col justify-between p-3 sm:p-5 min-h-[104px] sm:min-h-[150px]">
+              <article className="sm:col-span-7 mode-banner-card bankara-bronze-plate relative rounded-lg overflow-hidden flex flex-col justify-between p-2.5 sm:p-5 min-h-[90px] sm:min-h-[150px]">
                 <div className="absolute inset-0 pointer-events-none" aria-hidden="true">
                   {!imgErrors.friend && (
                     <img
@@ -785,7 +817,7 @@ export function ModeHub({
                   <span className="text-[11px] font-bold text-[#e2c286]">制限時間なし</span>
                 </div>
 
-                <div className="relative z-10 mt-2 sm:mt-4 flex flex-row items-center gap-1.5 sm:gap-2">
+                <div className="relative z-10 mt-1.5 sm:mt-4 flex flex-row items-center gap-1.5 sm:gap-2">
                   <div className="relative flex-1 min-w-0 flex items-center">
                     <input
                       type="text"
@@ -858,7 +890,7 @@ export function ModeHub({
                 disabled={Boolean(savedComMatch)}
                 aria-disabled={Boolean(savedComMatch)}
                 onClick={onStartCom}
-                className={`sm:col-span-5 mode-banner-card bankara-steel-plate group relative rounded-lg overflow-hidden flex flex-col justify-between p-3 sm:p-5 min-h-[88px] sm:min-h-[150px] text-left ${
+                className={`sm:col-span-5 mode-banner-card bankara-steel-plate group relative rounded-lg overflow-hidden flex flex-col justify-between p-2.5 sm:p-5 min-h-[78px] sm:min-h-[150px] text-left ${
                   savedComMatch ? 'opacity-65 cursor-not-allowed' : 'cursor-pointer'
                 }`}
               >
@@ -895,7 +927,7 @@ export function ModeHub({
                   </span>
                 </div>
 
-                <div className="relative z-10 mt-2 sm:mt-4 w-full flex items-center justify-between gap-2 pt-2 sm:pt-2.5 border-t border-[#9ad6ba]/20">
+                <div className="relative z-10 mt-1.5 sm:mt-4 w-full flex items-center justify-between gap-2 pt-1.5 sm:pt-2.5 border-t border-[#9ad6ba]/20">
                   <span className="text-xs font-extrabold tracking-wide text-[#a3ecc8] group-hover:text-[#f4fbf7] transition-colors">
                     {savedComMatch
                       ? `保存中(第${savedComMatch.round}局)のため新規開始不可`
@@ -910,13 +942,13 @@ export function ModeHub({
           </div>
 
           {/* RIGHT 4-COL: Compact Gacha Window, Collapsible Ranking Toggle, History & AI Strategy Lab */}
-          <div className="lg:col-span-4 flex flex-col gap-2.5 sm:gap-3.5">
-            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-1 gap-2 sm:gap-2.5 shrink-0">
+          <div className="lg:col-span-4 flex flex-col gap-2 sm:gap-3.5">
+            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-1 gap-1.5 sm:gap-2.5 shrink-0">
               <button
                 type="button"
                 data-testid="open-gacha-page"
                 onClick={() => (onOpenGacha ? onOpenGacha() : onNavigate('gacha'))}
-                className="btn-bankara-iron min-h-[50px] sm:min-h-[54px] px-2.5 sm:px-4 py-2 rounded-lg border-[#e1bc70]/55 flex items-center justify-between gap-1.5 sm:gap-3 text-left shrink-0 cursor-pointer"
+                className="btn-bankara-iron min-h-[46px] sm:min-h-[54px] px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg border-[#e1bc70]/55 flex items-center justify-between gap-1.5 sm:gap-3 text-left shrink-0 cursor-pointer"
               >
                 <div className="relative z-10 flex items-center gap-2 min-w-0">
                   <Sparkles className="w-4 h-4 text-[#f4d78e] shrink-0" />
@@ -946,7 +978,7 @@ export function ModeHub({
                 data-testid="toggle-leaderboard-btn"
                 aria-expanded={rankingOpen}
                 onClick={() => setRankingOpen(v => !v)}
-                className="btn-bankara-iron min-h-[50px] sm:min-h-[54px] px-2.5 sm:px-4 py-2 rounded-lg border-[#e1bc70]/45 flex items-center justify-between gap-1.5 sm:gap-3 text-left shrink-0 cursor-pointer"
+                className="btn-bankara-iron min-h-[46px] sm:min-h-[54px] px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg border-[#e1bc70]/45 flex items-center justify-between gap-1.5 sm:gap-3 text-left shrink-0 cursor-pointer"
               >
                 <div className="relative z-10 flex items-center gap-2 min-w-0">
                   <Trophy className="w-4 h-4 text-[#f4d78e] shrink-0" />
@@ -961,7 +993,7 @@ export function ModeHub({
                 type="button"
                 data-testid="open-extra-menu"
                 onClick={() => onNavigate('past-games')}
-                className="btn-bankara-iron min-h-[50px] sm:min-h-[54px] px-2.5 sm:px-4 py-2 rounded-lg border-[#b89450]/45 flex items-center justify-between gap-1.5 sm:gap-3 text-left shrink-0 cursor-pointer"
+                className="btn-bankara-iron min-h-[46px] sm:min-h-[54px] px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg border-[#b89450]/45 flex items-center justify-between gap-1.5 sm:gap-3 text-left shrink-0 cursor-pointer"
               >
                 <div className="relative z-10 flex items-center gap-2 min-w-0">
                   <History className="w-4 h-4 text-[#e0b862] shrink-0" />
@@ -976,7 +1008,7 @@ export function ModeHub({
                 type="button"
                 data-testid="open-strategy-lab"
                 onClick={() => onNavigate('strategy')}
-                className="btn-bankara-iron min-h-[50px] sm:min-h-[54px] px-2.5 sm:px-4 py-2 rounded-lg border-[#83e3b4]/35 flex items-center justify-between gap-1.5 sm:gap-3 text-left shrink-0 cursor-pointer"
+                className="btn-bankara-iron min-h-[46px] sm:min-h-[54px] px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg border-[#83e3b4]/35 flex items-center justify-between gap-1.5 sm:gap-3 text-left shrink-0 cursor-pointer"
               >
                 <div className="relative z-10 flex items-center gap-2 min-w-0">
                   <Cpu className="w-4 h-4 text-[#83e3b4] shrink-0" />
@@ -998,12 +1030,12 @@ export function ModeHub({
           aria-modal="true"
           aria-label="ランキング"
           data-testid="leaderboard-modal"
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4"
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center pt-[calc(0.75rem+var(--safe-top))] pb-[calc(0.75rem+var(--safe-bottom))] pl-[calc(0.75rem+var(--safe-left))] pr-[calc(0.75rem+var(--safe-right))] sm:pt-[calc(1rem+var(--safe-top))] sm:pb-[calc(1rem+var(--safe-bottom))] sm:pl-[calc(1rem+var(--safe-left))] sm:pr-[calc(1rem+var(--safe-right))]"
           onClick={() => setRankingOpen(false)}
         >
           <div
             onClick={e => e.stopPropagation()}
-            className="game-panel-surface w-full max-w-lg max-h-[84dvh] rounded-2xl border border-[#e1bc70]/50 bg-[#071813] flex flex-col overflow-hidden shadow-2xl"
+            className="game-panel-surface w-full max-w-lg max-h-[min(84dvh,calc(100dvh-var(--safe-top)-var(--safe-bottom)-1.5rem))] rounded-2xl border border-[#e1bc70]/50 bg-[#071813] flex flex-col overflow-hidden shadow-2xl"
           >
             <div className="flex items-center justify-between gap-2 px-4 py-3 border-b border-[#d4aa58]/25 bg-[#06120f]">
               <div className="flex items-center gap-2">

@@ -13,6 +13,11 @@ import {
   analyzeAllianceEndgameGuardPlan,
   evaluateContractPlayTier,
 } from './ai-precision.ts';
+import {
+  applyStrictFollowGuards,
+  applyStrictLeadGuards,
+  shouldSuppressDeputyRevealForStrictGuards,
+} from './strict-play-guards.ts';
 
 /**
  * Local cardPower helper for trick analysis:
@@ -1690,9 +1695,13 @@ export function decidePlayFromTrickAnalysis(ctx: Partial<GameCtx>) {
   const { contract, seat = 0, legal, trick, trickNo = 0, hand = [] } = ctx;
   const avoidTakeAll = isNapAllTakeRisk(ctx);
 
+  const strictLegal = applyStrictFollowGuards(ctx, legal);
+  const workCtx = strictLegal.length === legal.length ? ctx : { ...ctx, legal: strictLegal };
+  const workLegal = workCtx.legal!;
+
   // 1. ♥Q vs ♠A exact discipline: snipe enemy ♠A immediately unless avoiding 20-pt bust
   const mightyEntry = trick.find(t => t.card?.id === '♠A');
-  const yoromeki = legal.find(c => c.id === '♥Q');
+  const yoromeki = workLegal.find(c => c.id === '♥Q');
   if (mightyEntry && yoromeki && contract) {
     const mightyIsAlly = isKnownTeammate(seat, mightyEntry.seat, contract, hand);
     if (!mightyIsAlly && !avoidTakeAll) {
@@ -1708,7 +1717,7 @@ export function decidePlayFromTrickAnalysis(ctx: Partial<GameCtx>) {
   }
 
   // 1.5. On 17-20 high bids, unrevealed Deputy MUST play the called card when called (all seats 2nd..5th)!
-  const mustCall17 = shouldDeputyRevealCalledCard17Plus(ctx, legal);
+  const mustCall17 = shouldDeputyRevealCalledCard17Plus(workCtx, workLegal);
   if (mustCall17) {
     return {
       card: mustCall17,
@@ -1722,9 +1731,9 @@ export function decidePlayFromTrickAnalysis(ctx: Partial<GameCtx>) {
 
   // 1.6. Deputy ♠A activating Napoleon's losing ♥Q (e.g., NT ♠-led where ♥Q is losing to ♠):
   // raises ♥Q to 10000 and turns it into Napoleon's guaranteed winning trick ("勝ち周")!
-  const mightySaveNapShadow = evaluateDeputyMightyOnNapShadow(ctx);
+  const mightySaveNapShadow = evaluateDeputyMightyOnNapShadow(workCtx);
   if (mightySaveNapShadow.shouldActivateNow) {
-    const mightyCard = legal.find(c => c.id === '♠A');
+    const mightyCard = workLegal.find(c => c.id === '♠A');
     if (mightyCard) {
       return {
         card: mightyCard,
@@ -1738,8 +1747,25 @@ export function decidePlayFromTrickAnalysis(ctx: Partial<GameCtx>) {
   }
 
   let analysis: any;
-  try { analysis = analyzeTrickSituation(ctx); } catch { return null; }
+  try { analysis = analyzeTrickSituation(workCtx); } catch { return null; }
   if (!analysis) return null;
+
+  // Replace shadowed references cleanly for 5th-seat / mid-trick checks below
+  return decidePlayFromTrickAnalysisBody(workCtx, workLegal, contract, seat, trick, trickNo, hand, avoidTakeAll, mightySaveNapShadow, analysis);
+}
+
+function decidePlayFromTrickAnalysisBody(
+  ctx: Partial<GameCtx>,
+  legal: Card[],
+  contract: Contract | null | undefined,
+  seat: number,
+  trick: TrickEntry[],
+  trickNo: number,
+  hand: Card[],
+  avoidTakeAll: boolean,
+  mightySaveNapShadow: ReturnType<typeof evaluateDeputyMightyOnNapShadow>,
+  analysis: any,
+) {
 
   // 2. Exact 5th-seat solver (no remaining players after us — outcome is 100% known!)
   if (trick.length === 4 && contract) {
@@ -2288,6 +2314,7 @@ export function shouldDeputyRevealCalledCard17Plus(ctx: Partial<GameCtx>, legal:
   const callCard = legal.find(c => c.id === contract.call!.id);
   if (!callCard) return null;
   if (legal.length === 1) return callCard;
+  if (shouldSuppressDeputyRevealForStrictGuards(ctx, legal, callCard)) return null;
   const ledSuit = trick[0]?.card?.suit;
   const hqInTrick = trick.some(t => t.card?.id === '♥Q');
   if (callCard.id === '♠A' && hqInTrick) {
@@ -2560,8 +2587,15 @@ export function getPrunedLegalForMCTS(ctx: Partial<GameCtx>): Card[] {
 
   if (legal.length <= 1) return legal;
 
-  const mustCall17 = shouldDeputyRevealCalledCard17Plus(ctx, legal);
-  if (mustCall17) return [mustCall17];
+  if (trick.length === 0) {
+    legal = applyStrictLeadGuards(ctx, legal);
+    if (legal.length <= 1) return legal;
+  } else {
+    const mustCall17 = shouldDeputyRevealCalledCard17Plus(ctx, legal);
+    if (mustCall17) return [mustCall17];
+    legal = applyStrictFollowGuards(ctx, legal);
+    if (legal.length <= 1) return legal;
+  }
 
   // Avoid suiciding ♠A into ♥Q already present in the trick unless rescuing Napoleon's losing ♥Q or forced
   const hqInTrickPrune = trick.some(t => t.card?.id === '♥Q');

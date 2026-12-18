@@ -16,6 +16,8 @@ export interface Contract {
   nap: number;
   suit: BidSuit;
   num: number;
+  bidNum?: number;
+  effectiveNum?: number;
   call: Card | null;
   solo: boolean;
   deputy: number;
@@ -44,9 +46,22 @@ export interface GameCtx {
   trick?: TrickEntry[];
   trickNo?: number;
   round?: number;
+  mult?: number;
   playoff?: boolean;
   playoffCount?: number;
   contract?: Contract | null;
+  publicAllLastInfo?: {
+    isAllLast: boolean;
+    auctionBidNum: number;
+    soloForced: boolean;
+    hasConditionalUpgrade: boolean;
+    upgradeConditionLabel: string | null;
+    upgradeBidNum: number | null;
+    upgradeIsPlayoff: boolean;
+    candidateBids: number[];
+    minPossibleBid: number;
+    maxPossibleBid: number;
+  };
   playedCards?: Card[];
   roundTricks?: Array<{ leadSuit?: Suit; trickNo?: number }>;
   priorLedSuits?: Suit[] | Set<Suit>;

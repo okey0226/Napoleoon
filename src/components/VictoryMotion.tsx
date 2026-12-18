@@ -50,7 +50,7 @@ export function VictoryMotion({
       role="status"
       aria-live="polite"
       data-testid="victory-motion-overlay"
-      className="pointer-events-none fixed top-14 sm:top-16 left-1/2 -translate-x-1/2 z-[58] w-[min(340px,90vw)]"
+      className="pointer-events-none fixed top-[calc(3.5rem+var(--safe-top))] sm:top-[calc(4rem+var(--safe-top))] left-1/2 -translate-x-1/2 z-[58] w-[min(340px,90vw)]"
     >
       <div
         role="button"

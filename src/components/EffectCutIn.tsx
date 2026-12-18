@@ -69,7 +69,7 @@ export function EffectCutIn({
       role="status"
       aria-live="polite"
       data-testid={`effect-cutin-${payload.kind}`}
-      className="pointer-events-none fixed top-14 sm:top-16 left-1/2 -translate-x-1/2 z-[46] w-[min(320px,88vw)]"
+      className="pointer-events-none fixed top-[calc(3.5rem+var(--safe-top))] sm:top-[calc(4rem+var(--safe-top))] left-1/2 -translate-x-1/2 z-[46] w-[min(320px,88vw)]"
     >
       <div
         role="button"

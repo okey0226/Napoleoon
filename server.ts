@@ -92,6 +92,14 @@ import {
 } from './src/game/quiz-questions.ts';
 import { computeAllLastSummary, computeTeamMinBid, finalAuctionRule } from './src/game/engine.ts';
 import {
+  resolveContractBidNum,
+  resolveAllLastEffectiveBid,
+  resolveContractEffectiveNum,
+  evaluateRoundEarlyFinish,
+  buildViewerSafeContract,
+  buildBotPlaySafeContract,
+} from './src/game/all-last-contract.ts';
+import {
   TURN_FREE_SECONDS,
   TURN_BANK_SECONDS,
   AUCTION_IDLE_SECONDS,
@@ -120,6 +128,10 @@ import {
   validateOnlineDeputyCall,
   type CompletedMatchEntry,
 } from './src/game/online-room-utils.ts';
+import {
+  FriendChatStore,
+  resolveGatheringDisplayNames,
+} from './src/utils/friendChat.ts';
 import { normalizeRoomCode } from './src/utils/profileHelpers.ts';
 import {
   MAX_PUSH_SUBSCRIPTIONS_PER_USER,
@@ -1095,6 +1107,7 @@ interface WsConn {
   ws: WebSocket;
   isAlive: boolean;
   authUserId: string | null;
+  clientId: string | null;
   username: string;
   rating: number;
   cosmetics: EquippedCosmeticsPayload;
@@ -1108,16 +1121,119 @@ const queues = { ranked: [] as RankedQueueEntry[] };
 const friendRooms = new Map<string, any>();
 const rematchGroups = new Map<string, RematchGroup>();
 const completedMatches = new Map<string, CompletedMatchEntry<any>>();
+// 友人戦限定チャット（チャット廃止の例外、2026-12-17決定）
+const friendChatStore = new FriendChatStore();
 
 function sanitizeClientId(raw: unknown): string | null {
   return typeof raw === 'string' && /^[a-zA-Z0-9_-]{4,64}$/.test(raw) ? raw : null;
 }
 
+function getConnIdentityKey(conn: WsConn): string {
+  if (conn.authUserId) return `u:${conn.authUserId}`;
+  if (conn.clientId) return `c:${conn.clientId}`;
+  return `s:${conn.id}`;
+}
+
+function sendFriendChatHistoryToConn(conn: WsConn | undefined, chatGroupId: string | null | undefined): void {
+  if (!conn || !chatGroupId) return;
+  const payload = friendChatStore.getHistory(chatGroupId, getConnIdentityKey(conn));
+  sendSafe(conn, payload);
+}
+
+interface ResolvedFriendChatGathering {
+  chatGroupId: string;
+  identityKey: string;
+  senderName: string;
+  recipientConnIds: string[];
+}
+
+// 友人戦限定チャット（チャット廃止の例外、2026-12-17決定）:
+// メンバー判定・送信者名・宛先は必ずサーバー側 conn.id のみから確定する（クライアント申告は一切信用しない）。
+function resolveFriendChatGatheringForConn(connId: string): ResolvedFriendChatGathering | null {
+  const conn = conns.get(connId);
+  if (!conn) return null;
+  const identityKey = getConnIdentityKey(conn);
+
+  // 1. Active match check (must strictly be kind === 'friend' and a non-bot, non-abandoned seat)
+  const activeMatchId = connMatch.get(connId);
+  if (activeMatchId) {
+    const m = matches.get(activeMatchId);
+    if (!m || m.kind !== 'friend' || !m.chatGroupId) return null;
+    const seatIdx = m.seats.findIndex((s: any) => s.connId === connId && !s.bot && !s.abandoned);
+    if (seatIdx < 0) return null;
+    const humanSeats = m.seats
+      .map((s: any, idx: number) => ({ s, idx }))
+      .filter((entry: any) => !entry.s.bot && !entry.s.abandoned);
+    const displayNames = resolveGatheringDisplayNames(
+      humanSeats.map((entry: any) => ({
+        key: String(entry.idx),
+        name: entry.s.originalName || entry.s.player?.username || 'ゲスト',
+      })),
+    );
+    const recipientConnIds = humanSeats
+      .map((entry: any) => entry.s.connId)
+      .filter((cid: unknown): cid is string => typeof cid === 'string' && cid.length > 0);
+    return {
+      chatGroupId: m.chatGroupId,
+      identityKey,
+      senderName: displayNames.get(String(seatIdx)) || conn.username || 'ゲスト',
+      recipientConnIds,
+    };
+  }
+
+  // 2. Post-match rematch retention check (mode === 'friend' only)
+  for (const group of rematchGroups.values()) {
+    if (group.mode !== 'friend' || !group.chatGroupId) continue;
+    const activeMembers = group.members.filter(mem => mem.status !== 'left');
+    const me = activeMembers.find(mem => mem.connId === connId);
+    if (!me) continue;
+    const displayNames = resolveGatheringDisplayNames(
+      activeMembers.map(mem => ({ key: String(mem.seat), name: mem.username })),
+    );
+    const recipientConnIds = activeMembers
+      .map(mem => mem.connId)
+      .filter((cid): cid is string => typeof cid === 'string' && cid.length > 0);
+    return {
+      chatGroupId: group.chatGroupId,
+      identityKey,
+      senderName: displayNames.get(String(me.seat)) || conn.username || 'ゲスト',
+      recipientConnIds,
+    };
+  }
+
+  // 3. Friend room waiting lobby check
+  for (const room of friendRooms.values()) {
+    if (!room.chatGroupId) continue;
+    const myIdx = room.players.findIndex((p: any) => p.id === connId && !p.disconnectedAt);
+    if (myIdx < 0) continue;
+    const displayNames = resolveGatheringDisplayNames(
+      room.players.map((p: any, idx: number) => ({ key: String(idx), name: p.username })),
+    );
+    const recipientConnIds = room.players
+      .filter((p: any) => !p.disconnectedAt && typeof p.id === 'string' && p.id.length > 0)
+      .map((p: any) => p.id as string);
+    return {
+      chatGroupId: room.chatGroupId,
+      identityKey,
+      senderName: displayNames.get(String(myIdx)) || conn.username || 'ゲスト',
+      recipientConnIds,
+    };
+  }
+
+  return null;
+}
+
 function notifyAffectedFriendRooms(
-  affected: ReturnType<typeof removeConnFromRooms<{ code: string; host: string; players: any[] }>>,
+  affected: ReturnType<typeof removeConnFromRooms<{ code: string; host: string; players: any[]; chatGroupId?: string | null }>>,
 ) {
   for (const item of affected) {
-    if (item.deleted || !item.room) continue;
+    if (item.deleted) {
+      if (item.deletedChatGroupId) {
+        friendChatStore.deleteThread(item.deletedChatGroupId);
+      }
+      continue;
+    }
+    if (!item.room) continue;
     for (const x of item.room.players) {
       if (x.disconnectedAt) continue;
       sendSafe(conns.get(x.id), buildFriendLobbyPayload(item.room, x.id));
@@ -1158,6 +1274,9 @@ function leaveAnyRematchGroup(connId: string | null, uid: string | null): void {
     }
     if (res.activeRemaining === 0) {
       rematchGroups.delete(groupId);
+      if (group.mode === 'friend' && group.chatGroupId) {
+        friendChatStore.deleteThread(group.chatGroupId);
+      }
     } else {
       broadcastRematchGroup(group);
     }
@@ -1180,12 +1299,18 @@ function launchRematchFromGroup(group: RematchGroup, readyMembers: RematchMember
     return {
       id: m.connId!,
       authUserId: m.authUserId,
+      clientId: m.clientId || liveConn?.clientId || null,
       username: liveConn?.username || m.username,
       rating: latestRating,
       cosmetics: liveConn?.cosmetics,
     };
   });
-  beginOnlineMatch(group.mode, group.code || '', playersPayload);
+  beginOnlineMatch(
+    group.mode,
+    group.code || '',
+    playersPayload,
+    group.mode === 'friend' ? (group.chatGroupId ?? null) : null,
+  );
 }
 
 function requeueRematchGroupIntoRanked(group: RematchGroup): void {
@@ -1305,9 +1430,13 @@ function broadcastRankedQueueStatus() {
   }
 }
 
-function beginOnlineMatch(kind: 'ranked' | 'friend', roomCode: string, group: any[]) {
+function beginOnlineMatch(kind: 'ranked' | 'friend', roomCode: string, group: any[], inheritedChatGroupId: string | null = null) {
   const id = Math.random().toString(36).slice(2, 11).toUpperCase();
   const now = Date.now();
+  const chatGroupId = kind === 'friend' ? (inheritedChatGroupId || crypto.randomUUID()) : null;
+  if (chatGroupId) {
+    friendChatStore.ensureThread(chatGroupId);
+  }
   const seats = group.map(g => {
     const baseName = g.username || 'ゲスト';
     const rawConnId = typeof g.connId !== 'undefined' ? g.connId : g.id;
@@ -1316,7 +1445,7 @@ function beginOnlineMatch(kind: 'ranked' | 'friend', roomCode: string, group: an
     return {
       connId: liveConn ? liveConn.id : null,
       originalUserId: g.authUserId || null,
-      originalClientId: g.clientId || null,
+      originalClientId: g.clientId || liveConn?.clientId || null,
       originalName: baseName,
       reconnectToken: crypto.randomBytes(12).toString('hex'),
       player: {
@@ -1361,6 +1490,7 @@ function beginOnlineMatch(kind: 'ranked' | 'friend', roomCode: string, group: an
     id,
     kind,
     code: roomCode,
+    chatGroupId,
     seats,
     matchScores: [0, 0, 0, 0, 0],
     bidHistory: [],
@@ -1406,7 +1536,8 @@ function beginOnlineMatch(kind: 'ranked' | 'friend', roomCode: string, group: an
   const players = seats.map((s, seat) => ({ seat, username: s.player.username, rating: s.player.rating, bot: s.bot }));
   seats.forEach((s, seat) => {
     if (s.connId) {
-      sendSafe(conns.get(s.connId), {
+      const targetConn = conns.get(s.connId);
+      sendSafe(targetConn, {
         type: 'matched',
         matchId: id,
         mode: kind,
@@ -1415,6 +1546,9 @@ function beginOnlineMatch(kind: 'ranked' | 'friend', roomCode: string, group: an
         seat,
         reconnectToken: s.reconnectToken,
       });
+      if (kind === 'friend' && chatGroupId) {
+        sendFriendChatHistoryToConn(targetConn, chatGroupId);
+      }
     }
   });
   dealOnline(m);
@@ -1510,9 +1644,22 @@ function dealOnline(m: any) {
 
 function serializeOnlineViewForSeat(m: any, viewerSeat: number) {
   const c = m.contract;
-  const viewerHoldsCall = !!(c?.call && m.seats[viewerSeat]?.hand.some((x: Card) => x.id === c.call.id));
-  const canKnowDeputy = !!(c && (c.revealedCall || c.nap === viewerSeat || viewerHoldsCall));
+  const viewerHand = (m.seats[viewerSeat]?.hand || []) as Card[];
+  const viewerHoldsCall = !!(c?.call && viewerHand.some((x: Card) => x.id === c.call.id));
+  const isRoundSettled = m.phase === 'round-result' || m.phase === 'result';
   const isKittyPublicPhase = ['play', 'trick-end', 'round-result', 'result'].includes(m.phase);
+  const safeContract = c
+    ? buildViewerSafeContract({
+        contract: c,
+        viewerSeat,
+        viewerHand,
+        phase: m.phase,
+        round: m.round,
+        mult: m.mult,
+        matchScores: m.matchScores,
+        deputyRevealId: resolveDeputyRevealIdForView(c, m.seats),
+      })
+    : null;
   return {
     matchId: m.id,
     mode: m.kind,
@@ -1546,9 +1693,9 @@ function serializeOnlineViewForSeat(m: any, viewerSeat: number) {
       role: c
         ? (c.nap === seat
           ? 'ナポレオン'
-          : !c.revealedCall
+          : (!c.revealedCall && !isRoundSettled)
             ? (seat === viewerSeat && viewerHoldsCall ? '副官(秘密)' : '')
-            : c.deputy === seat
+            : (!c.solo && c.deputy === seat)
               ? '副官'
               : '連合軍')
         : '',
@@ -1587,16 +1734,7 @@ function serializeOnlineViewForSeat(m: any, viewerSeat: number) {
         ? (m.auction.bidLockUntil - Date.now())
         : 0,
     } : null,
-    contract: c ? {
-      nap: c.nap,
-      num: c.num,
-      suit: c.suit,
-      deputy: canKnowDeputy ? c.deputy : -1,
-      solo: c.revealedCall ? c.solo : false,
-      revealedCall: !!c.revealedCall,
-      call: c.call,
-      deputyRevealId: resolveDeputyRevealIdForView(c, m.seats),
-    } : null,
+    contract: safeContract,
     trick: m.trick,
     trickNo: m.trickNo,
     dealSeq: m.dealSeq || 0,
@@ -1692,8 +1830,15 @@ function onlineAuctionDone(m: any, seat: number, customRedealNotice?: string) {
   }
   if (m.auction) m.auction.requiredBidSeat = null;
   m.contract = {
-    nap: seat, num: m.auction.high.num, suit: m.auction.high.suit,
-    deputy: -1, call: null, solo: false, revealedCall: false,
+    nap: seat,
+    num: m.auction.high.num,
+    bidNum: m.auction.high.num,
+    effectiveNum: m.auction.high.num,
+    suit: m.auction.high.suit,
+    deputy: -1,
+    call: null,
+    solo: false,
+    revealedCall: false,
   };
   m.openKitty = m.kitty.slice();
   m.seats[seat].hand.push(...m.kitty);
@@ -1921,10 +2066,19 @@ function onlineCallCard(m: any, seat: number, suit: Suit, rank: Rank) {
     const idx = m.seats.findIndex((s: any, i: number) => i !== seat && s.hand.some((c: Card) => c.id === card.id));
     deputy = idx >= 0 ? idx : seat;
   }
-  if (m.round >= 10 && !solo && deputy !== seat) {
-    const req = computeTeamMinBid(m.matchScores, m.mult, seat, deputy);
-    if (req && req.achievable && req.minBid > m.contract.num) m.contract.num = req.minBid;
-  }
+  const bidNum = resolveContractBidNum(m.contract);
+  const effectiveNum = resolveAllLastEffectiveBid({
+    round: m.round,
+    mult: m.mult,
+    matchScores: m.matchScores,
+    napSeat: seat,
+    deputySeat: deputy,
+    solo,
+    bidNum,
+  });
+  m.contract.num = bidNum;
+  m.contract.bidNum = bidNum;
+  m.contract.effectiveNum = effectiveNum;
   m.contract.call = card;
   m.contract.solo = solo;
   m.contract.deputy = deputy;
@@ -1978,14 +2132,21 @@ function onlinePlayCard(m: any, seat: number, id: string) {
     const ledSuit = m.trick[0].card.suit;
     if (card.suit !== ledSuit) m.voids[seat][ledSuit] = true;
   }
-  if (m.contract.call?.id === card.id && !m.contract.revealedCall) {
+  const revealedNow = m.contract.call?.id === card.id && !m.contract.revealedCall;
+  if (revealedNow) {
     m.contract.revealedCall = true;
+    const effectiveNum = resolveContractEffectiveNum(m.contract, m.round, m.mult, m.matchScores);
+    m.contract.bidNum = resolveContractBidNum(m.contract);
+    m.contract.effectiveNum = effectiveNum;
+    m.contract.num = effectiveNum;
   }
 
   if (m.trick.length < 5) {
     m.active = (seat + 1) % 5; // Clockwise
     startOnlineTurnTimer(m, m.active);
-    m.notice = `${m.seats[m.active].player.username}の手番です。`;
+    m.notice = revealedNow
+      ? `${card.id} 公開！${m.contract.solo ? '独り立ち' : '副官'}が判明しました（宣言 ${m.contract.num}${m.contract.suit}）。${m.seats[m.active].player.username}の手番です。`
+      : `${m.seats[m.active].player.username}の手番です。`;
     publishOnline(m);
     return;
   }
@@ -2007,19 +2168,28 @@ function onlinePlayCard(m: any, seat: number, id: string) {
   m.lastTrickWinner = w.seat;
   m.active = w.seat;
 
-  const nap = m.contract.nap;
-  const deputy = m.contract.deputy;
-  const napPts = m.seats[nap].points + (m.contract.solo ? 0 : (m.seats[deputy]?.points || 0));
-  const allyPts = m.seats.reduce((sum: number, p: any, i: number) => sum + (i !== nap && (m.contract.solo || i !== deputy) ? p.points : 0), 0) + (m.allianceKittyPoints || 0);
-  m.earlyFinish = allyPts > 20 - m.contract.num || (napPts >= m.contract.num && (m.contract.num === 20 || allyPts >= 1));
+  m.earlyFinish = evaluateRoundEarlyFinish({
+    round: m.round,
+    mult: m.mult,
+    matchScores: m.matchScores,
+    contract: m.contract,
+    playerPoints: m.seats.map((s: any) => s.points || 0),
+    allianceKittyPoints: m.allianceKittyPoints || 0,
+  });
 
   m.phase = 'trick-end';
   m.deadline = Date.now() + 1400;
-  m.notice = `${m.seats[w.seat].player.username}がトリックを取りました。`;
+  m.notice = revealedNow
+    ? `${card.id} 公開（宣言 ${m.contract.num}${m.contract.suit}）！${m.seats[w.seat].player.username}がトリックを取りました。`
+    : `${m.seats[w.seat].player.username}がトリックを取りました。`;
   publishOnline(m);
 }
 
 function onlineFinishRound(m: any) {
+  const finalNum = resolveContractEffectiveNum(m.contract, m.round, m.mult, m.matchScores);
+  m.contract.bidNum = resolveContractBidNum(m.contract);
+  m.contract.effectiveNum = finalNum;
+  m.contract.num = finalNum;
   const c = m.contract;
   const nap = c.nap;
   const team = c.solo ? [nap] : Array.from(new Set([nap, c.deputy]));
@@ -2211,10 +2381,12 @@ function onlineFinishRound(m: any) {
       sourceMatchId: m.id,
       mode: m.kind === 'ranked' ? 'ranked' : 'friend',
       code: m.code || null,
+      chatGroupId: m.kind === 'friend' ? (m.chatGroupId ?? null) : null,
       seats: m.seats.map((s: any, seatIdx: number) => ({
         seat: seatIdx,
         connId: s.connId || null,
         authUserId: s.originalUserId || s.player?.userId || null,
+        clientId: s.originalClientId || null,
         username: s.originalName || s.player?.username || `P${seatIdx + 1}`,
         rating: s.player?.rating || 1000,
         bot: !!s.bot,
@@ -2226,6 +2398,8 @@ function onlineFinishRound(m: any) {
     if (rematchGroup) {
       rematchGroups.set(rematchGroup.groupId, rematchGroup);
       broadcastRematchGroup(rematchGroup);
+    } else if (m.kind === 'friend' && m.chatGroupId) {
+      friendChatStore.deleteThread(m.chatGroupId);
     }
   }
 }
@@ -2324,25 +2498,31 @@ function buildOnlinePlayCtx(m: any, seat: number, params: StrategyParams) {
   const hand = m.seats[seat].hand as Card[];
   const legal = legalCardsFor(hand, m.trick, m.trickNo);
   const c = m.contract;
-  const amSecretDeputy = !c.solo && !c.revealedCall && !!c.call && hand.some((x: Card) => x.id === c.call.id);
-  const knownDeputy = c.revealedCall ? c.deputy : (amSecretDeputy ? seat : (seat === c.nap && c.solo ? c.nap : -1));
-  const currentWinner = m.trick.length ? winningEntry(c, m.trickNo, m.trick) : null;
-  const isMySideNap = seat === c.nap || (!c.solo && c.revealedCall && seat === c.deputy) || amSecretDeputy;
+  const safePlay = buildBotPlaySafeContract({
+    contract: c,
+    seat,
+    hand,
+    round: m.round,
+    mult: m.mult,
+    matchScores: m.matchScores,
+  });
+  const currentWinner = m.trick.length ? winningEntry(safePlay.contract, m.trickNo, m.trick) : null;
   return {
     hand,
     legal,
     trick: m.trick,
     trickNo: m.trickNo,
-    contract: { ...c, deputy: knownDeputy },
+    contract: safePlay.contract,
+    publicAllLastInfo: safePlay.publicAllLastInfo,
     playedCards: m.playedCards,
     roundTricks: m.roundTricks || [],
     voids: m.voids,
     bidHistory: m.bidHistory || [],
     seat,
-    deputy: knownDeputy,
+    deputy: safePlay.knownDeputy,
     openKitty: m.openKitty || [],
     discardedKitty: seat === c.nap ? m.discardedKitty : (m.discardedKitty || []).filter((k: Card) => FACE.includes(k.rank)),
-    isMySideNap,
+    isMySideNap: safePlay.isMySideNap,
     isCurrentNapWinning: currentWinner
       ? (currentWinner.seat === c.nap || (!c.solo && c.revealedCall && currentWinner.seat === c.deputy))
       : false,
@@ -2357,6 +2537,7 @@ function buildOnlinePlayCtx(m: any, seat: number, params: StrategyParams) {
     experience: null,
     players: m.seats.map((s: any) => ({ handCount: s.hand.length })),
     round: m.round,
+    mult: m.mult,
     matchScores: m.matchScores,
   };
 }
@@ -2538,8 +2719,8 @@ function runOnlineBotStep(m: any, forceSeat?: number) {
     m.botThinking = true;
     void evaluateOnlinePlayMultiShard(ctx, {
       shards: isFriendDeep ? 6 : (isForced ? 3 : 4),
-      perShardMs: isForced ? 350 : (isFriendDeep ? 750 : 650),
-      maxTotalMs: isForced ? 1100 : (isFriendDeep ? 3600 : 2200),
+      perShardMs: isForced ? 350 : (isFriendDeep ? 750 : 1300),
+      maxTotalMs: isForced ? 1100 : (isFriendDeep ? 3600 : 2600),
       yieldBetweenShards: true,
     })
       .then(chosen => {
@@ -2777,6 +2958,9 @@ function detachFromActiveMatch(connId: string) {
       m.notice = `${base}が途中退出しました（COM代行）。`;
     }
     publishOnline(m);
+    if (m.kind === 'friend' && m.chatGroupId && m.seats.every((seat: any) => seat.bot || seat.abandoned)) {
+      friendChatStore.deleteThread(m.chatGroupId);
+    }
   }
   connMatch.delete(connId);
 }
@@ -2847,6 +3031,7 @@ wss.on('connection', (ws) => {
     ws,
     isAlive: true,
     authUserId: null,
+    clientId: null,
     username: 'ゲスト',
     rating: 1000,
     cosmetics: { ...EMPTY_EQUIPPED_COSMETICS },
@@ -2871,10 +3056,35 @@ wss.on('connection', (ws) => {
       return;
     }
 
+    // 友人戦限定チャット（チャット廃止の例外、2026-12-17決定）
+    if (msg.type === 'friend-chat') {
+      const gathering = resolveFriendChatGatheringForConn(conn.id);
+      if (!gathering) return;
+      const posted = friendChatStore.postMessage({
+        groupId: gathering.chatGroupId,
+        connId: conn.id,
+        identityKey: gathering.identityKey,
+        senderName: gathering.senderName,
+        rawText: msg.text,
+      });
+      if (!posted.ok) return;
+      const payload = {
+        type: 'friend-chat-message',
+        groupId: gathering.chatGroupId,
+        message: posted.message,
+      };
+      for (const rcId of gathering.recipientConnIds) {
+        sendSafe(conns.get(rcId), payload);
+      }
+      return;
+    }
+
     if (msg.type === 'sync-profile') {
       if (typeof msg.uid === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(msg.uid)) {
         conn.authUserId = msg.uid;
       }
+      const syncCid = sanitizeClientId(msg.clientId);
+      if (syncCid) conn.clientId = syncCid;
       if (typeof msg.name === 'string' && msg.name.trim()) {
         conn.username = msg.name.trim().slice(0, 24);
       }
@@ -2951,6 +3161,7 @@ wss.on('connection', (ws) => {
       }
 
       const clientId = sanitizeClientId(msg.clientId);
+      if (clientId) conn.clientId = clientId;
       const normalizedCode = normalizeRoomCode(msg.code);
       const intent =
         msg.intent === 'create'
@@ -2986,6 +3197,10 @@ wss.on('connection', (ws) => {
       notifyAffectedFriendRooms(joinRes.affectedOtherRooms);
 
       const { code: targetCode, room } = joinRes;
+      if (!room.chatGroupId) {
+        room.chatGroupId = crypto.randomUUID();
+        friendChatStore.ensureThread(room.chatGroupId);
+      }
       room.players.forEach((x: any) => {
         if (!x.disconnectedAt) {
           sendSafe(conns.get(x.id), buildFriendLobbyPayload(room, x.id));
@@ -2993,7 +3208,9 @@ wss.on('connection', (ws) => {
       });
       if (shouldAutoStartFriendRoom(room)) {
         friendRooms.delete(targetCode);
-        beginOnlineMatch('friend', targetCode, room.players);
+        beginOnlineMatch('friend', targetCode, room.players, room.chatGroupId);
+      } else {
+        sendFriendChatHistoryToConn(conn, room.chatGroupId);
       }
       return;
     }
@@ -3014,6 +3231,7 @@ wss.on('connection', (ws) => {
       }
       const syncUid = conn.authUserId;
       const syncClientId = sanitizeClientId(msg.clientId);
+      if (syncClientId) conn.clientId = syncClientId;
       const syncCode = msg.code ? normalizeRoomCode(msg.code) : null;
       const reattached = reattachFriendRoomMember(friendRooms, {
         newConnId: conn.id,
@@ -3024,6 +3242,10 @@ wss.on('connection', (ws) => {
         code: syncCode,
       });
       if (reattached) {
+        if (!reattached.room.chatGroupId) {
+          reattached.room.chatGroupId = crypto.randomUUID();
+          friendChatStore.ensureThread(reattached.room.chatGroupId);
+        }
         for (const x of reattached.room.players) {
           if (!x.disconnectedAt) {
             sendSafe(conns.get(x.id), buildFriendLobbyPayload(reattached.room, x.id));
@@ -3031,7 +3253,9 @@ wss.on('connection', (ws) => {
         }
         if (shouldAutoStartFriendRoom(reattached.room)) {
           friendRooms.delete(reattached.code);
-          beginOnlineMatch('friend', reattached.code, reattached.room.players);
+          beginOnlineMatch('friend', reattached.code, reattached.room.players, reattached.room.chatGroupId);
+        } else {
+          sendFriendChatHistoryToConn(conn, reattached.room.chatGroupId);
         }
         return;
       }
@@ -3056,7 +3280,9 @@ wss.on('connection', (ws) => {
           friendRooms.delete(code);
           const connectedPlayers = room.players.filter((p: any) => !p.disconnectedAt);
           if (connectedPlayers.length > 0) {
-            beginOnlineMatch('friend', code, connectedPlayers);
+            beginOnlineMatch('friend', code, connectedPlayers, room.chatGroupId || null);
+          } else if (room.chatGroupId) {
+            friendChatStore.deleteThread(room.chatGroupId);
           }
           break;
         }
@@ -3065,11 +3291,13 @@ wss.on('connection', (ws) => {
     }
 
     if (msg.type === 'rejoin-match') {
+      const rejoinClientId = sanitizeClientId(msg.clientId);
+      if (rejoinClientId) conn.clientId = rejoinClientId;
       const found = findRejoinableSeat({
         matchId: msg.matchId,
         reconnectToken: msg.reconnectToken,
         uid: msg.uid,
-        clientId: msg.clientId,
+        clientId: rejoinClientId,
       });
       if (!found) {
         const completedHit = findCompletedMatchSeat(completedMatches, {
@@ -3082,6 +3310,7 @@ wss.on('connection', (ws) => {
           const s = cm.seats[seatIdx];
           entry.deliveredSeats.add(seatIdx);
           if (s.originalUserId) conn.authUserId = s.originalUserId;
+          if (s.originalClientId) conn.clientId = s.originalClientId;
           conn.username = s.originalName || s.player.username;
           conn.rating = s.player.rating;
           const players = cm.seats.map((ps: any, i: number) => ({
@@ -3112,6 +3341,9 @@ wss.on('connection', (ws) => {
             if (member && member.status !== 'left') {
               member.connId = conn.id;
               broadcastRematchGroup(rematchGroup);
+              if (rematchGroup.mode === 'friend' && rematchGroup.chatGroupId) {
+                sendFriendChatHistoryToConn(conn, rematchGroup.chatGroupId);
+              }
             }
           }
           return;
@@ -3130,6 +3362,7 @@ wss.on('connection', (ws) => {
       s.player.username = s.originalName || s.player.username;
       connMatch.set(conn.id, m.id);
       if (s.originalUserId) conn.authUserId = s.originalUserId;
+      if (s.originalClientId) conn.clientId = s.originalClientId;
       conn.username = s.player.username;
       conn.rating = s.player.rating;
 
@@ -3151,6 +3384,9 @@ wss.on('connection', (ws) => {
       });
       m.notice = `${s.player.username}が対局に復帰しました。`;
       publishOnline(m);
+      if (m.kind === 'friend' && m.chatGroupId) {
+        sendFriendChatHistoryToConn(conn, m.chatGroupId);
+      }
       return;
     }
 
@@ -3172,6 +3408,8 @@ wss.on('connection', (ws) => {
       const uid = typeof msg.uid === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(msg.uid) ? msg.uid : null;
       if (!uid) return;
       conn.authUserId = uid;
+      const syncQueueCid = sanitizeClientId(msg.clientId);
+      if (syncQueueCid) conn.clientId = syncQueueCid;
       const entry = reattachRankedQueueByUid(queues.ranked, uid, conn.id);
       if (entry) {
         conn.username = entry.username;
@@ -3201,6 +3439,9 @@ wss.on('connection', (ws) => {
         const reattached = reattachRematchMemberByUid(group, uid, conn.id);
         if (reattached) {
           broadcastRematchGroup(group);
+          if (group.mode === 'friend' && group.chatGroupId) {
+            sendFriendChatHistoryToConn(conn, group.chatGroupId);
+          }
           break;
         }
       }
@@ -3254,6 +3495,7 @@ wss.on('connection', (ws) => {
 
     if (msg.type === 'rematch-leave') {
       leaveAnyRematchGroup(conn.id, conn.authUserId);
+      friendChatStore.clearConnCooldown(conn.id);
       sendSafe(conn, { type: 'rematch-cleared' });
       return;
     }
@@ -3302,6 +3544,7 @@ wss.on('connection', (ws) => {
           : conn.authUserId;
       removeRankedQueueEntry(queues.ranked, { connId: conn.id, uid: cancelUid });
       notifyAffectedFriendRooms(removeConnFromRooms(friendRooms, conn.id));
+      friendChatStore.clearConnCooldown(conn.id);
       if (msg.type === 'leave-room') {
         detachFromActiveMatch(conn.id);
       }
@@ -3448,6 +3691,7 @@ wss.on('connection', (ws) => {
   ws.on('close', () => {
     conns.delete(conn.id);
     lastStampByConn.delete(conn.id);
+    friendChatStore.clearConnCooldown(conn.id);
     // Keep ranked-queued players and friend-lobby players across mobile background/sleep disconnects (TTL-pruned automatically)
     markRankedQueueDisconnected(queues.ranked, conn.id);
     notifyAffectedFriendRooms(markConnDisconnectedInFriendRooms(friendRooms, conn.id));
@@ -3455,8 +3699,14 @@ wss.on('connection', (ws) => {
     for (const [groupId, group] of rematchGroups.entries()) {
       if (markRematchMemberDisconnected(group, conn.id)) {
         const remaining = group.members.filter(m => m.status !== 'left' && (m.connId || m.authUserId));
-        if (remaining.length === 0) rematchGroups.delete(groupId);
-        else broadcastRematchGroup(group);
+        if (remaining.length === 0) {
+          rematchGroups.delete(groupId);
+          if (group.mode === 'friend' && group.chatGroupId) {
+            friendChatStore.deleteThread(group.chatGroupId);
+          }
+        } else {
+          broadcastRematchGroup(group);
+        }
       }
     }
     broadcastRankedQueueStatus();
@@ -3600,7 +3850,16 @@ async function start() {
       broadcastRankedQueueStatus();
       broadcastPresence();
     }
-    pruneExpiredRematchGroups(rematchGroups);
+    const chatIdsByRematch = new Map<string, string | null>();
+    for (const [id, group] of rematchGroups.entries()) {
+      if (group.mode === 'friend' && group.chatGroupId) {
+        chatIdsByRematch.set(id, group.chatGroupId);
+      }
+    }
+    const removedRematchIds = pruneExpiredRematchGroups(rematchGroups);
+    for (const removedId of removedRematchIds) {
+      friendChatStore.deleteThread(chatIdsByRematch.get(removedId));
+    }
     notifyAffectedFriendRooms(pruneExpiredFriendRooms(friendRooms));
   }, 60_000);
   queueSweeperTimer.unref();

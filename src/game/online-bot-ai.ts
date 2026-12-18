@@ -12,6 +12,7 @@ import {
 import { mergePlayShardResults, type PlayShardResult } from './ai-superhuman.ts';
 import { normalizeBotStrategy } from './ai-self-learn.ts';
 import { computeAllLastSummary } from './engine.ts';
+import { PROPAGATED_SWITCH_KEYS } from './strict-play-guards.ts';
 
 export interface OnlineMultiShardOptions {
   shards?: number;
@@ -183,6 +184,16 @@ function sanitizeForWorker(value: any, depth = 0): any {
     if (k === 'experience' || k === '_diag' || k === 'rng') continue;
     const sv = sanitizeForWorker(v, depth + 1);
     if (sv !== undefined) out[k] = sv;
+  }
+  return out;
+}
+
+function collectDefinedSwitchFlags(ctx: any, params?: any): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  const g = globalThis as Record<string, unknown>;
+  for (const key of PROPAGATED_SWITCH_KEYS) {
+    const val = ctx?.[key] ?? params?.[key] ?? g?.[key];
+    if (val !== undefined) out[key] = val;
   }
   return out;
 }
@@ -384,8 +395,8 @@ export async function evaluateOnlinePlayMultiShard(
   if (legal.length === 1) return legal[0];
 
   const shardCount = Math.max(1, Math.min(8, Math.round(options.shards ?? 4)));
-  const perShardMs = Math.max(120, Math.min(2000, Math.round(options.perShardMs ?? 650)));
-  const maxTotalMs = Math.max(perShardMs, Math.min(8000, Math.round(options.maxTotalMs ?? 2400)));
+  const perShardMs = Math.max(120, Math.min(2000, Math.round(options.perShardMs ?? 1300)));
+  const maxTotalMs = Math.max(perShardMs, Math.min(8000, Math.round(options.maxTotalMs ?? 2600)));
   const shouldYield = options.yieldBetweenShards !== false;
   const allowWorkers = options.useWorkers !== false && !workersDisabled;
 
@@ -394,20 +405,22 @@ export async function evaluateOnlinePlayMultiShard(
     ...baseParams,
     maxThinkTimeMs: perShardMs,
   };
+  const definedSwitches = collectDefinedSwitchFlags(ctx, baseParams);
 
   const startedAt = Date.now();
   const completedShards: PlayShardResult[] = [];
+  let deadlineExpired = false;
 
   if (allowWorkers) {
     try {
       const sanitizedBaseCtx = sanitizeForWorker({
+        ...definedSwitches,
         ...ctx,
         experience: null,
         params: searchParams,
       });
 
       let forcedDetected = false;
-      let deadlineExpired = false;
       let workerErrorCount = 0;
 
       const handles: Array<{ promise: Promise<PlayShardResult | null>; cancel: () => void }> = [];
@@ -485,13 +498,14 @@ export async function evaluateOnlinePlayMultiShard(
     }
   }
 
-  // Sequential + yield fallback (when workers disabled, unavailable, or all worker shards failed)
-  if (completedShards.length === 0) {
+  // Sequential + yield fallback (only when workers disabled/unavailable or failed without hitting wall deadline)
+  if (completedShards.length === 0 && !(allowWorkers && deadlineExpired)) {
     for (let wIdx = 0; wIdx < shardCount; wIdx++) {
       const elapsed = Date.now() - startedAt;
       if (wIdx >= 1 && elapsed >= maxTotalMs) break;
       const effBudget = Math.min(perShardMs, Math.max(80, maxTotalMs - elapsed));
       const shardCtx = {
+        ...definedSwitches,
         ...ctx,
         experience: null,
         params: { ...searchParams, maxThinkTimeMs: effBudget },
@@ -509,17 +523,22 @@ export async function evaluateOnlinePlayMultiShard(
     }
   }
 
-  const merged = mergePlayShardResults(completedShards, legal);
-  if (merged && legal.some(c => c.id === merged.id)) {
-    return merged;
+  if (completedShards.length > 0) {
+    const merged = mergePlayShardResults(completedShards, legal);
+    if (merged && legal.some(c => c.id === merged.id)) {
+      return merged;
+    }
   }
 
   const fallbackCtx = {
+    ...definedSwitches,
     ...ctx,
     experience: null,
     params: searchParams,
   };
-  const fallback = chooseCardWithMCTS(fallbackCtx) || chooseCardToPlay(fallbackCtx) || legal[0];
+  const fallback = (allowWorkers && deadlineExpired)
+    ? (chooseCardToPlay(fallbackCtx) || legal[0])
+    : (chooseCardWithMCTS(fallbackCtx) || chooseCardToPlay(fallbackCtx) || legal[0]);
   return legal.find(c => c.id === fallback?.id) || legal[0];
 }
 
@@ -562,6 +581,7 @@ export async function evaluateOnlineCallAsync(
   if (!workersDisabled) {
     try {
       const budget = Math.max(350, Number(ctx?.rolloutBudgetMs || 350));
+      const callFlags = collectDefinedSwitchFlags(ctx, params);
       const handle = enqueueWorkerTask<{ suit: Suit; rank: Rank; id: string }>(id => ({
         id,
         type: 'call',
@@ -571,7 +591,7 @@ export async function evaluateOnlineCallAsync(
         num,
         params: sanitizeForWorker(params),
         receivedSignals: sanitizeForWorker(receivedSignals),
-        ctx: sanitizeForWorker(ctx),
+        ctx: sanitizeForWorker({ ...callFlags, ...(ctx || {}) }),
       }), budget + 600);
       const res = await handle.promise;
       if (res && res.suit && res.rank) return res;
@@ -592,6 +612,7 @@ export async function evaluateOnlineBidAsync(
   if (!workersDisabled) {
     try {
       const budget = Math.max(1200, Number(params?.bidTimeBudgetMs || 1400));
+      const bidFlags = collectDefinedSwitchFlags(ctx, params);
       const handle = enqueueWorkerTask<ReturnType<typeof decideNextBid>>(id => ({
         id,
         type: 'bid',
@@ -600,7 +621,7 @@ export async function evaluateOnlineBidAsync(
         role: sanitizeForWorker(role),
         params: sanitizeForWorker(params),
         receivedSignals: sanitizeForWorker(receivedSignals),
-        ctx: sanitizeForWorker(ctx),
+        ctx: sanitizeForWorker({ ...bidFlags, ...(ctx || {}) }),
       }), budget + 600);
       const res = await handle.promise;
       if (res && typeof res === 'object' && 'type' in res) return res;

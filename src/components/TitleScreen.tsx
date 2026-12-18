@@ -33,7 +33,7 @@ export function TitleScreen({
   }, [onStart]);
 
   return (
-    <div className="relative min-h-[100dvh] pb-[env(safe-area-inset-bottom)] flex flex-col justify-between overflow-hidden select-none bg-[#061310]">
+    <div className="relative min-h-[100dvh] pb-[var(--safe-bottom)] pl-[var(--safe-left)] pr-[var(--safe-right)] flex flex-col justify-between overflow-hidden select-none bg-[#061310]">
       {/* Full-bleed atmospheric salon backdrop */}
       <div className="absolute inset-0 pointer-events-none" aria-hidden="true">
         {!bgFailed && (
@@ -49,47 +49,49 @@ export function TitleScreen({
       </div>
 
       {/* Top Navigation Bar */}
-      <header className="relative z-20 w-full max-w-[1380px] mx-auto px-3.5 sm:px-8 h-16 sm:h-20 flex items-center justify-between gap-2 sm:gap-4">
-        <div className="font-display text-xl sm:text-2xl font-bold tracking-wider text-[#f5e7c4] whitespace-nowrap shrink-0">
-          Napoleon
-        </div>
+      <header className="relative z-20 w-full pt-[var(--safe-top)]">
+        <div className="max-w-[1380px] mx-auto px-3.5 sm:px-8 h-16 sm:h-20 flex items-center justify-between gap-2 sm:gap-4">
+          <div className="font-display text-xl sm:text-2xl font-bold tracking-wider text-[#f5e7c4] whitespace-nowrap shrink-0">
+            Napoleon
+          </div>
 
-        <nav className="flex items-center gap-1 sm:gap-5 min-w-0">
-          <button
-            type="button"
-            onClick={onToggleMute}
-            aria-label={muted ? '音声オン' : '音声オフ'}
-            className="min-h-[44px] min-w-[40px] sm:min-w-[44px] flex items-center justify-center text-[#d4dfd9] hover:text-[#f4d78e] transition-colors shrink-0 cursor-pointer"
-          >
-            {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4 text-[#e1bc70]" />}
-          </button>
-          <button
-            type="button"
-            onClick={onOpenProfile}
-            className="min-h-[44px] flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-4 py-2 rounded-lg border border-[#e1bc70]/45 bg-[#0b211b]/90 hover:bg-[#133329] text-xs font-semibold text-[#f4d78e] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            {profile?.photoURL ? (
-              <img
-                src={profile.photoURL}
-                alt=""
-                referrerPolicy="no-referrer"
-                className="w-5 h-5 rounded-full object-cover border border-[#e1bc70]/60"
-              />
-            ) : (
-              <User className="w-3.5 h-3.5 shrink-0" />
-            )}
-            <span className="max-w-[100px] sm:max-w-[140px] truncate">
-              {profile ? (
-                `${profile.id} · R${profile.rating}`
+          <nav className="flex items-center gap-1 sm:gap-5 min-w-0">
+            <button
+              type="button"
+              onClick={onToggleMute}
+              aria-label={muted ? '音声オン' : '音声オフ'}
+              className="min-h-[44px] min-w-[40px] sm:min-w-[44px] flex items-center justify-center text-[#d4dfd9] hover:text-[#f4d78e] transition-colors shrink-0 cursor-pointer"
+            >
+              {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4 text-[#e1bc70]" />}
+            </button>
+            <button
+              type="button"
+              onClick={onOpenProfile}
+              className="min-h-[44px] flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-4 py-2 rounded-lg border border-[#e1bc70]/45 bg-[#0b211b]/90 hover:bg-[#133329] text-xs font-semibold text-[#f4d78e] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {profile?.photoURL ? (
+                <img
+                  src={profile.photoURL}
+                  alt=""
+                  referrerPolicy="no-referrer"
+                  className="w-5 h-5 rounded-full object-cover border border-[#e1bc70]/60"
+                />
               ) : (
-                <>
-                  <span className="sm:hidden">ログイン</span>
-                  <span className="hidden sm:inline">Googleログイン</span>
-                </>
+                <User className="w-3.5 h-3.5 shrink-0" />
               )}
-            </span>
-          </button>
-        </nav>
+              <span className="max-w-[100px] sm:max-w-[140px] truncate">
+                {profile ? (
+                  `${profile.id} · R${profile.rating}`
+                ) : (
+                  <>
+                    <span className="sm:hidden">ログイン</span>
+                    <span className="hidden sm:inline">Googleログイン</span>
+                  </>
+                )}
+              </span>
+            </button>
+          </nav>
+        </div>
       </header>
 
       {/* Centered Minimal Hero Lockup */}

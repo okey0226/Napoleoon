@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   BookOpen,
   Layers,
+  MessageCircle,
   MessageSquare,
   RefreshCw,
   ScrollText,
@@ -55,6 +56,11 @@ import {
   computeAllLastSummary,
 } from '../game/engine.ts';
 import type { AllLastConfirmState, MatchState } from '../game/engine.ts';
+import {
+  buildBotPlaySafeContract,
+  buildViewerSafeContract,
+  formatDeclarationDisplay,
+} from '../game/all-last-contract.ts';
 import {
   AUCTION_IDLE_SECONDS,
   hasMatchTimeLimit,
@@ -129,6 +135,11 @@ import {
   type ComMatchSavePayload,
 } from '../utils/comMatchSave.ts';
 import type { RoundLearningSample } from '../game/ai-self-learn.ts';
+import { FriendChatPanel } from './FriendChatPanel.tsx';
+import {
+  countUnreadFriendChatMessages,
+  type FriendChatMessage,
+} from '../utils/friendChat.ts';
 
 export interface EquippedTableCosmetics {
   victoryMotionId?: string | null;
@@ -165,6 +176,9 @@ interface GameTableProps {
   onRematchStartNow?: () => void;
   onPauseFriend?: () => void;
   onLeave: () => void;
+  friendChatMessages?: readonly FriendChatMessage[];
+  friendChatSelfId?: string | null;
+  onSendFriendChat?: (text: string) => boolean;
 }
 
 const SEAT_COLORS = ['#79dfb7', '#ff9e82', '#83bdff', '#c9a4ff', '#f0ce70'];
@@ -246,7 +260,11 @@ export function GameTable({
   onRematchStartNow,
   onPauseFriend,
   onLeave,
+  friendChatMessages = [],
+  friendChatSelfId = null,
+  onSendFriendChat,
 }: GameTableProps) {
+  const isFriendOnline = mode === 'online' && onlineSession?.mode === 'friend';
   const [fastMode, setFastMode] = useState(false);
   const [quickPlay, setQuickPlay] = useState<boolean>(() => {
     try {
@@ -264,6 +282,10 @@ export function GameTable({
   const [trackerOpen, setTrackerOpen] = useState(false);
   const [peakRankingOpen, setPeakRankingOpen] = useState(false);
   const [stampMenuOpen, setStampMenuOpen] = useState(false);
+  const [friendChatOpen, setFriendChatOpen] = useState(false);
+  const [friendChatLastReadId, setFriendChatLastReadId] = useState<number>(() =>
+    friendChatMessages.length > 0 ? friendChatMessages[friendChatMessages.length - 1].id : 0,
+  );
   const [confirmLeaveOpen, setConfirmLeaveOpen] = useState(false);
   const [seatStamps, setSeatStamps] = useState<Record<number, { stampId: string; stamp: BankaraStamp; name: string; at: number }>>({});
   const [activeStampCutIn, setActiveStampCutIn] = useState<{
@@ -400,6 +422,30 @@ export function GameTable({
     const timer = setTimeout(() => setStampCooldownUntil(0), rem + 20);
     return () => clearTimeout(timer);
   }, [stampCooldownUntil]);
+
+  // 友人戦限定チャット：新規対局開始時は初期状態で閉じ、既読IDを最新へ揃える
+  useEffect(() => {
+    setFriendChatOpen(false);
+    const maxId = friendChatMessages.length > 0 ? friendChatMessages[friendChatMessages.length - 1].id : 0;
+    setFriendChatLastReadId(maxId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [onlineSession?.matchId]);
+
+  useEffect(() => {
+    if (!friendChatOpen) return;
+    const maxId = friendChatMessages.length > 0 ? friendChatMessages[friendChatMessages.length - 1].id : 0;
+    if (maxId > friendChatLastReadId) {
+      setFriendChatLastReadId(maxId);
+    }
+  }, [friendChatOpen, friendChatMessages, friendChatLastReadId]);
+
+  const friendChatUnreadCount = useMemo(
+    () =>
+      isFriendOnline && !friendChatOpen
+        ? countUnreadFriendChatMessages(friendChatMessages, friendChatLastReadId, friendChatSelfId)
+        : 0,
+    [isFriendOnline, friendChatOpen, friendChatMessages, friendChatLastReadId, friendChatSelfId],
+  );
 
   const isPreviewMode = useMemo(() => {
     try {
@@ -803,6 +849,7 @@ export function GameTable({
     const c = comState.contract;
     const myHand = comState.players[0]?.hand || [];
     const viewerHoldsCall = !!(c?.call && myHand.some(x => x.id === c.call!.id));
+    const isRoundSettled = comState.phase === 'round-result' || comState.phase === 'result';
     const myLegal = comState.phase === 'play' && comState.activeSeat === 0
       ? legalCardsFor(myHand, comState.trick, comState.trickNo).map(x => x.id)
       : [];
@@ -831,7 +878,7 @@ export function GameTable({
         role: c
           ? (c.nap === idx
             ? 'ナポレオン'
-            : (!c.revealedCall ? (idx === 0 && viewerHoldsCall ? '副官(秘密)' : '') : (c.deputy === idx ? '副官' : '連合軍')))
+            : ((!c.revealedCall && !isRoundSettled) ? (idx === 0 && viewerHoldsCall ? '副官(秘密)' : '') : (!c.solo && c.deputy === idx ? '副官' : '連合軍')))
           : '',
         takenFaceCards: sortFaceCards(p.takenFaceCards),
         cosmetics: null as PublicPlayerCosmetics | null,
@@ -860,15 +907,17 @@ export function GameTable({
       appeal: comState.appeal,
       appealInfo: comState.appeal?.info || '',
       allLastConfirm: comState.allLastConfirm,
-      contract: c ? {
-        nap: c.nap,
-        num: c.num,
-        suit: c.suit,
-        call: c.call,
-        solo: c.revealedCall ? c.solo : false,
-        deputy: (c.revealedCall || c.nap === 0 || viewerHoldsCall) ? c.deputy : -1,
-        revealedCall: !!c.revealedCall,
-      } : null,
+      contract: c
+        ? buildViewerSafeContract({
+            contract: c,
+            viewerSeat: 0,
+            viewerHand: myHand,
+            phase: comState.phase,
+            round: comState.round,
+            mult: comState.mult,
+            matchScores: comState.matchScores,
+          })
+        : null,
       trick: comState.trick,
       trickNo: comState.trickNo,
       lastTrickWinner: comState.lastTrickWinner,
@@ -1412,28 +1461,33 @@ export function GameTable({
       if (!legal.length) return;
 
       const c = comState.contract;
-      const amSecretDeputy = !c.solo && !c.revealedCall && !!c.call && hand.some(x => x.id === c.call!.id);
-      const knownDeputy = c.revealedCall ? c.deputy : (amSecretDeputy ? seat : (seat === c.nap && c.solo ? c.nap : -1));
-      const safeContract = { ...c, deputy: knownDeputy };
+      const safePlay = buildBotPlaySafeContract({
+        contract: c,
+        seat,
+        hand,
+        round: comState.round,
+        mult: comState.mult,
+        matchScores: comState.matchScores,
+      });
 
-      const currentWinner = comState.trick.length ? winningEntry(c, comState.trickNo, comState.trick) : null;
-      const isKnownTeam = seat === c.nap || (!c.solo && c.revealedCall && seat === c.deputy) || amSecretDeputy;
+      const currentWinner = comState.trick.length ? winningEntry(safePlay.contract, comState.trickNo, comState.trick) : null;
 
       const ctx: any = {
         hand,
         legal,
         trick: comState.trick,
         trickNo: comState.trickNo,
-        contract: safeContract,
+        contract: safePlay.contract,
+        publicAllLastInfo: safePlay.publicAllLastInfo,
         playedCards: comState.playedCards,
         roundTricks: comState.roundTricks || [],
         voids: comState.voids,
         bidHistory: comState.bidHistory,
         seat,
-        deputy: knownDeputy,
+        deputy: safePlay.knownDeputy,
         openKitty: comState.openKitty || [],
         discardedKitty: seat === c.nap ? comState.discardedKitty : (comState.discardedKitty || []).filter(k => FACE.includes(k.rank)),
-        isMySideNap: isKnownTeam,
+        isMySideNap: safePlay.isMySideNap,
         isCurrentNapWinning: currentWinner
           ? (currentWinner.seat === c.nap || (!c.solo && c.revealedCall && currentWinner.seat === c.deputy))
           : false,
@@ -1447,6 +1501,7 @@ export function GameTable({
         currentNapPoints: comState.players[c.nap].points + (c.solo || !c.revealedCall ? 0 : (comState.players[c.deputy]?.points || 0)),
         players: comState.players.map(pl => ({ handCount: pl.hand.length })),
         round: comState.round,
+        mult: comState.mult,
         matchScores: comState.matchScores,
       };
 
@@ -2315,14 +2370,25 @@ export function GameTable({
     if (comState.phase !== 'play' || comState.activeSeat !== 0 || comState.trick.length !== 0 || !comState.contract) {
       return false;
     }
+    const safeForHuman = buildBotPlaySafeContract({
+      contract: comState.contract,
+      seat: 0,
+      hand: comState.players[0].hand,
+      round: comState.round,
+      mult: comState.mult,
+      matchScores: comState.matchScores,
+    });
     return canDeclareWin({
       hand: comState.players[0].hand,
       trick: comState.trick,
       trickNo: comState.trickNo,
-      contract: comState.contract,
+      contract: safeForHuman.contract,
       playedCards: comState.playedCards,
       voids: comState.voids,
       seat: 0,
+      round: comState.round,
+      mult: comState.mult,
+      matchScores: comState.matchScores,
       discardedKitty: comState.discardedKitty,
       players: comState.players.map(p => ({ handCount: p.hand.length })),
       points: comState.players.map(p => p.points),
@@ -2474,7 +2540,7 @@ export function GameTable({
         : '';
 
   return (
-    <div className="h-[100dvh] max-w-6xl mx-auto px-2 sm:px-6 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] flex flex-col overflow-hidden select-none relative">
+    <div className="h-[100dvh] max-w-6xl mx-auto pt-[calc(0.375rem+var(--safe-top))] pb-[max(0.5rem,var(--safe-bottom))] pl-[max(0.5rem,var(--safe-left))] pr-[max(0.5rem,var(--safe-right))] sm:pl-[max(1.5rem,var(--safe-left))] sm:pr-[max(1.5rem,var(--safe-right))] flex flex-col overflow-hidden select-none relative">
       <VictoryMotion payload={activeVictoryMotion} onSkip={skipVictoryMotion} />
       <EffectCutIn payload={activeEffectCutIn} onSkip={skipEffectCutIn} />
 
@@ -2485,7 +2551,7 @@ export function GameTable({
           role="status"
           aria-live="polite"
           data-testid="bankara-stamp-cutin"
-          className="bankara-cutin-banner fixed left-1/2 top-12 sm:top-14 z-50 pointer-events-none flex items-center gap-2.5 px-3 py-1.5 rounded-xl border bg-[#071813]/92 shadow-[0_12px_28px_rgba(0,0,0,0.58)]"
+          className="bankara-cutin-banner fixed left-1/2 top-[calc(3rem+var(--safe-top))] sm:top-[calc(3.5rem+var(--safe-top))] z-50 pointer-events-none flex items-center gap-2.5 px-3 py-1.5 rounded-xl border bg-[#071813]/92 shadow-[0_12px_28px_rgba(0,0,0,0.58)]"
           style={{ borderColor: activeStampCutIn.stamp.accentHex }}
         >
           <StampArtwork stampId={activeStampCutIn.stampId} size="lg" />
@@ -2500,7 +2566,7 @@ export function GameTable({
         <div
           role="alert"
           data-testid="offline-alert"
-          className={`fixed inset-x-3 sm:inset-x-auto sm:left-1/2 sm:-translate-x-1/2 top-14 z-[60] sm:w-[min(560px,94vw)] p-4 rounded-xl border text-white shadow-2xl ${
+          className={`fixed left-[calc(0.75rem+var(--safe-left))] right-[calc(0.75rem+var(--safe-right))] sm:left-1/2 sm:right-auto sm:-translate-x-1/2 top-[calc(3.5rem+var(--safe-top))] z-[60] sm:w-[min(560px,94vw)] p-4 rounded-xl border text-white shadow-2xl ${
             !effectiveOnline
               ? 'border-[#ff8b7b]/80 bg-[#321411]/98'
               : 'border-[#e1bc70]/75 bg-[#122e24]/98'
@@ -2683,40 +2749,57 @@ export function GameTable({
       </header>
 
       {/* Contract & Live Notice Strip */}
-      <div className="shrink-0 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 py-1.5 text-xs">
-        {viewState.contract ? (
-          <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-[#dce8e0]">
-            <span>
-              宣言 <strong className="font-mono-num text-[#f4d78e] text-sm">{viewState.contract.num}{viewState.contract.suit}</strong>
-            </span>
-            {viewState.contract.call && (
-              <span>
-                指名 <strong className="text-white">{viewState.contract.call.id}</strong>
+      <div className="shrink-0 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 py-1.5 px-2 text-xs">
+        {viewState.contract ? (() => {
+          const declDisplay = formatDeclarationDisplay({
+            round: viewState.round,
+            mult: viewState.mult,
+            matchScores: viewState.players.map(p => p.score),
+            contract: viewState.contract,
+            phase: viewState.phase,
+          });
+          return (
+            <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-[#dce8e0]">
+              <span data-testid="table-contract-declaration">
+                宣言{' '}
+                <strong className="font-mono-num text-[#f4d78e] text-sm">
+                  {declDisplay.primaryNum}{viewState.contract.suit}
+                </strong>
+                {declDisplay.conditionalSuffix && (
+                  <span className="text-[11px] font-medium text-[#f4d78e]/90 whitespace-nowrap">
+                    {declDisplay.conditionalSuffix}
+                  </span>
+                )}
               </span>
-            )}
-            <span className="font-mono-num">
-              ナポレオン側 <strong className="text-[#83e3b4]">{napPointsTotal}</strong>/{viewState.contract.num}点
-            </span>
-            {viewState.revealedKitty.length > 0 && (
-              <span className="inline-flex items-center gap-1">
-                <span className="text-[#ff9e82]">捨て札</span>
-                {viewState.revealedKitty.map(fc => {
-                  const isRed = fc.suit === '♥' || fc.suit === '♦';
-                  return (
-                    <span
-                      key={fc.id}
-                      className={`px-1 py-[1px] rounded-[3px] bg-white/12 font-mono-num text-[10px] font-bold leading-tight ${
-                        isRed ? 'text-[#ff948a]' : 'text-[#f2f6f3]'
-                      }`}
-                    >
-                      {fc.suit}{fc.rank}
-                    </span>
-                  );
-                })}
+              {viewState.contract.call && (
+                <span>
+                  指名 <strong className="text-white">{viewState.contract.call.id}</strong>
+                </span>
+              )}
+              <span className="font-mono-num" data-testid="table-contract-points">
+                ナポレオン側 <strong className="text-[#83e3b4]">{napPointsTotal}</strong>/{declDisplay.pointsTargetNum}点
               </span>
-            )}
-          </div>
-        ) : (
+              {viewState.revealedKitty.length > 0 && (
+                <span className="inline-flex items-center gap-1">
+                  <span className="text-[#ff9e82]">捨て札</span>
+                  {viewState.revealedKitty.map(fc => {
+                    const isRed = fc.suit === '♥' || fc.suit === '♦';
+                    return (
+                      <span
+                        key={fc.id}
+                        className={`px-1 py-[1px] rounded-[3px] bg-white/12 font-mono-num text-[10px] font-bold leading-tight ${
+                          isRed ? 'text-[#ff948a]' : 'text-[#f2f6f3]'
+                        }`}
+                      >
+                        {fc.suit}{fc.rank}
+                      </span>
+                    );
+                  })}
+                </span>
+              )}
+            </div>
+          );
+        })() : (
           <div className="text-[#e8d7a9] font-medium text-center">{viewState.notice}</div>
         )}
       </div>
@@ -2947,12 +3030,12 @@ export function GameTable({
           const formatScore = (val: number) => (val > 0 ? `+${val}` : `${val}`);
           return (
             <div
-              className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4"
+              className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center pt-[calc(0.75rem+var(--safe-top))] pb-[calc(0.75rem+var(--safe-bottom))] pl-[calc(0.75rem+var(--safe-left))] pr-[calc(0.75rem+var(--safe-right))] sm:pt-[calc(1rem+var(--safe-top))] sm:pb-[calc(1rem+var(--safe-bottom))] sm:pl-[calc(1rem+var(--safe-left))] sm:pr-[calc(1rem+var(--safe-right))]"
               role="dialog"
               aria-modal="true"
               aria-labelledby="all-last-confirm-title"
             >
-              <div className="game-panel-surface w-full max-w-lg max-h-[92dvh] flex flex-col rounded-2xl border border-[#e1bc70]/50 text-[#edf3ed] shadow-2xl overflow-hidden">
+              <div className="game-panel-surface w-full max-w-lg max-h-[min(92dvh,calc(100dvh-var(--safe-top)-var(--safe-bottom)-1.5rem))] flex flex-col rounded-2xl border border-[#e1bc70]/50 text-[#edf3ed] shadow-2xl overflow-hidden">
                 <div className="px-4 sm:px-5 py-3.5 border-b border-[#e1bc70]/25 bg-[#071813]/85 flex items-center justify-between gap-2">
                   <div>
                     <p className="font-display text-[10px] tracking-[0.22em] uppercase text-[#e1bc70]/85 leading-none">
@@ -3837,7 +3920,7 @@ export function GameTable({
             aria-label="途中退出の確認"
             className="absolute inset-0 z-50 flex items-center justify-center p-4 bg-black/70"
           >
-            <div className="w-full max-w-sm p-5 rounded-xl border border-[#e1bc70]/45 bg-[#0b231c] text-[#eef4ee] shadow-2xl">
+            <div className="w-full max-w-sm max-h-[min(90dvh,100%)] overflow-y-auto emerald-scroll p-5 rounded-xl border border-[#e1bc70]/45 bg-[#0b231c] text-[#eef4ee] shadow-2xl">
               <h3 className="text-base font-bold text-white">
                 {mode === 'online' && onlineSession?.mode === 'friend'
                   ? '友人戦から離脱しますか？'
@@ -3949,7 +4032,7 @@ export function GameTable({
         {/* Round Result / Match Over Overlay */}
         {(viewState.phase === 'round-result' || viewState.phase === 'result') && viewState.result && (
           <div className="absolute inset-0 z-40 flex items-center justify-center p-3 bg-black/65">
-            <div className="w-full max-w-lg max-h-[90dvh] flex flex-col p-4 sm:p-5 rounded-xl border border-[#e1bc70]/45 bg-[#0b231c] text-[#eef4ee] shadow-2xl">
+            <div className="w-full max-w-lg max-h-[min(90dvh,100%)] flex flex-col p-4 sm:p-5 rounded-xl border border-[#e1bc70]/45 bg-[#0b231c] text-[#eef4ee] shadow-2xl">
               <div className="flex-1 min-h-0 overflow-y-auto emerald-scroll pr-1">
               {viewState.phase === 'result' ? (
                 <>
@@ -4332,7 +4415,7 @@ export function GameTable({
 
             return (
               <div
-                className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-5 bg-black/75"
+                className="fixed inset-0 z-50 flex items-center justify-center pt-[calc(0.5rem+var(--safe-top))] pb-[calc(0.5rem+var(--safe-bottom))] pl-[calc(0.5rem+var(--safe-left))] pr-[calc(0.5rem+var(--safe-right))] sm:pt-[calc(1.25rem+var(--safe-top))] sm:pb-[calc(1.25rem+var(--safe-bottom))] sm:pl-[calc(1.25rem+var(--safe-left))] sm:pr-[calc(1.25rem+var(--safe-right))] bg-black/75"
                 onClick={() => setResultDetailOpen(false)}
               >
                 <div
@@ -4341,7 +4424,7 @@ export function GameTable({
                   aria-labelledby="round-detail-modal-title"
                   data-testid="round-detail-modal"
                   onClick={e => e.stopPropagation()}
-                  className="w-full max-w-4xl max-h-[92dvh] flex flex-col p-4 sm:p-6 rounded-2xl border border-[#e1bc70]/50 bg-[#0b231c] text-[#eef4ee] shadow-2xl"
+                  className="w-full max-w-4xl max-h-[min(92dvh,calc(100dvh-var(--safe-top)-var(--safe-bottom)-1rem))] flex flex-col p-4 sm:p-6 rounded-2xl border border-[#e1bc70]/50 bg-[#0b231c] text-[#eef4ee] shadow-2xl"
                 >
                   <div className="flex items-start justify-between gap-3 shrink-0">
                     <div>
@@ -4655,7 +4738,7 @@ export function GameTable({
         )}
 
         <div className="flex items-center justify-between gap-2 text-[11px] text-[#9eb2a7] px-1 mb-1">
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-1.5 sm:gap-2.5 flex-wrap">
             <span>手札 ({viewState.myHand.length}枚)</span>
             <button
               type="button"
@@ -4672,7 +4755,13 @@ export function GameTable({
             <button
               type="button"
               data-testid="bankara-stamp-btn"
-              onClick={() => setStampMenuOpen(o => !o)}
+              onClick={() => {
+                setStampMenuOpen(o => {
+                  const next = !o;
+                  if (next) setFriendChatOpen(false);
+                  return next;
+                });
+              }}
               aria-expanded={stampMenuOpen}
               className={`flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-bold transition-colors whitespace-nowrap ${
                 stampMenuOpen
@@ -4683,6 +4772,44 @@ export function GameTable({
               <MessageSquare className="w-3 h-3" />
               スタンプ
             </button>
+            {isFriendOnline && onSendFriendChat && (
+              <button
+                type="button"
+                data-testid="friend-chat-toggle-btn"
+                aria-label={friendChatOpen ? 'チャットを閉じる' : 'チャットを開く'}
+                aria-expanded={friendChatOpen}
+                onClick={() => {
+                  setFriendChatOpen(o => {
+                    const next = !o;
+                    if (next) {
+                      setStampMenuOpen(false);
+                      const maxId =
+                        friendChatMessages.length > 0
+                          ? friendChatMessages[friendChatMessages.length - 1].id
+                          : 0;
+                      setFriendChatLastReadId(prev => Math.max(prev, maxId));
+                    }
+                    return next;
+                  });
+                }}
+                className={`relative min-h-[44px] min-w-[44px] flex items-center justify-center gap-1 px-2.5 py-1.5 rounded border text-[11px] font-bold transition-colors whitespace-nowrap cursor-pointer ${
+                  friendChatOpen
+                    ? 'border-[#83e3b4]/75 bg-[#123c2f] text-[#a8f5ce]'
+                    : 'border-[#e1bc70]/35 bg-[#123127]/90 text-[#f4d78e] hover:border-[#e1bc70]/70'
+                }`}
+              >
+                <MessageCircle className="w-3 h-3" />
+                <span>チャット</span>
+                {friendChatUnreadCount > 0 && (
+                  <span
+                    data-testid="friend-chat-unread-badge"
+                    className="ml-0.5 min-w-[16px] h-[16px] px-1 rounded-full bg-[#e05245] text-white font-mono-num text-[9px] font-extrabold inline-flex items-center justify-center leading-none"
+                  >
+                    {friendChatUnreadCount > 99 ? '99+' : friendChatUnreadCount}
+                  </span>
+                )}
+              </button>
+            )}
           </div>
           <div className="flex items-center gap-2">
             {turnTimerDisplay && (
@@ -4789,6 +4916,18 @@ export function GameTable({
           );
         })()}
       </div>
+
+      {isFriendOnline && friendChatOpen && onSendFriendChat && (
+        <FriendChatPanel
+          variant="drawer"
+          messages={friendChatMessages}
+          selfId={friendChatSelfId}
+          wsConnected={wsConnected && isOnline}
+          onSend={onSendFriendChat}
+          onClose={() => setFriendChatOpen(false)}
+          title={`友人戦チャット${onlineSession?.code ? `（${onlineSession.code}）` : ''}`}
+        />
+      )}
 
       {peakRankingOpen && (
         <PeakRankingView

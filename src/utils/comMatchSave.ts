@@ -106,12 +106,22 @@ export function createComMatchId(now = Date.now()): string {
 }
 
 export function sanitizeRestoredMatchState(state: MatchState): MatchState {
-  if (!state.auction || state.auction.bidLockUntil === undefined) {
-    return state;
+  let nextState = state;
+  if (nextState.contract && !nextState.contract.revealedCall && typeof nextState.contract.bidNum === 'number' && nextState.contract.num !== nextState.contract.bidNum) {
+    nextState = {
+      ...nextState,
+      contract: {
+        ...nextState.contract,
+        num: nextState.contract.bidNum,
+      },
+    };
   }
-  const { bidLockUntil: _dropped, ...cleanAuction } = state.auction;
+  if (!nextState.auction || nextState.auction.bidLockUntil === undefined) {
+    return nextState;
+  }
+  const { bidLockUntil: _dropped, ...cleanAuction } = nextState.auction;
   return {
-    ...state,
+    ...nextState,
     auction: cleanAuction,
   };
 }

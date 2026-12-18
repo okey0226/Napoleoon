@@ -28,6 +28,33 @@ import {
   type PlayAuditStep,
   type RoundRatingRecord,
 } from './external-rating.ts';
+import {
+  calcAllLastThreshold,
+  finalAuctionRule,
+  computeTeamMinBid,
+  computeAllLastSummary,
+  isSoloForcedForValues,
+  resolveContractBidNum,
+  resolveAllLastEffectiveBid,
+  resolveContractEffectiveNum,
+  evaluateRoundEarlyFinish,
+  buildViewerSafeContract,
+  type TeamMinBidResult,
+  type AllLastCaseSummary,
+  type AllLastSummary,
+  type AllLastConfirmState,
+} from './all-last-contract.ts';
+
+export {
+  calcAllLastThreshold,
+  finalAuctionRule,
+  computeTeamMinBid,
+  computeAllLastSummary,
+  type TeamMinBidResult,
+  type AllLastCaseSummary,
+  type AllLastSummary,
+  type AllLastConfirmState,
+};
 
 export type RoundPhase =
   | 'prep'
@@ -144,232 +171,9 @@ export interface RoundResultSummary {
   roundTrickLogs?: RoundTrickLog[];
 }
 
-export interface TeamMinBidResult {
-  minBid: number;
-  rawMin: number;
-  canOvertake: boolean;
-  achievable: boolean;
-  isPlayoff?: boolean;
-  incentiveBroken: boolean;
-  soloRequired: boolean;
-  case: 'A' | 'B' | 'C' | 'D';
-}
-
-export function calcAllLastThreshold(gap: number, swingPerUnit: number): { rawMin: number; isPlayoff: boolean } {
-  const g = Math.max(0, gap);
-  if (g === 0) return { rawMin: 13, isPlayoff: false };
-  const d = Math.max(1, swingPerUnit);
-  const unitNeeded = Math.ceil(g / d);
-  return { rawMin: 12 + unitNeeded, isPlayoff: g % d === 0 };
-}
-
-export function finalAuctionRule(scores: number[], mult = 1) {
-  const ranked = scores.map((score, seat) => ({ score, seat })).sort((a, b) => a.score - b.score || a.seat - b.seat);
-  const cutoff = ranked[1]?.score ?? 0;
-  const gap = Math.max(0, (ranked[1]?.score ?? 0) - (ranked[0]?.score ?? 0));
-  const m = Math.max(1, mult);
-  const norm = calcAllLastThreshold(gap, 6 * m);
-  const solo = calcAllLastThreshold(gap, 10 * m);
-  const effectiveRaw = norm.rawMin <= 20 ? norm.rawMin : solo.rawMin;
-  const effectivePlayoff = norm.rawMin <= 20 ? norm.isPlayoff : solo.isPlayoff;
-  return {
-    eligible: ranked.filter(x => x.score <= cutoff).map(x => x.seat),
-    bottomSeat: ranked[0]?.seat ?? 0,
-    fourthSeat: ranked[1]?.seat ?? 1,
-    thirdSeat: ranked[2]?.seat ?? 2,
-    thirdScore: ranked[2]?.score ?? 0,
-    minBid: Math.min(20, effectiveRaw),
-    rawMin: norm.rawMin,
-    isPlayoff: effectivePlayoff,
-    canOvertake: norm.rawMin <= 20 || solo.rawMin <= 20,
-    soloOnly: norm.rawMin > 20 && solo.rawMin <= 20,
-  };
-}
-
-export function computeTeamMinBid(scores: number[], mult: number, napSeat: number, deputySeat: number): TeamMinBidResult | null {
-  const ranked = scores.map((s, i) => ({ s, i })).sort((a, b) => a.s - b.s || a.i - b.i);
-  const S5 = ranked[0].s;
-  const S4 = ranked[1].s;
-  const S3 = ranked[2].s;
-  const bottomSeat = ranked[0].i;
-  const fourthSeat = ranked[1].i;
-  const m = Math.max(1, mult);
-
-  if (napSeat === bottomSeat && deputySeat === fourthSeat) {
-    const a = calcAllLastThreshold(S3 - S5, 6 * m);
-    const b = calcAllLastThreshold(S3 - S4, 4 * m);
-    const raw = Math.max(a.rawMin, b.rawMin);
-    const achievable = raw <= 20;
-    const u = raw - 12;
-    const isPlayoff = achievable && Math.min(S5 + 4 * m * u, S4 + 2 * m * u) === (S3 - 2 * m * u);
-    return {
-      minBid: Math.min(20, raw),
-      rawMin: raw,
-      canOvertake: achievable,
-      achievable,
-      isPlayoff,
-      incentiveBroken: !achievable,
-      soloRequired: !achievable,
-      case: 'A',
-    };
-  }
-  if (napSeat === fourthSeat && deputySeat === bottomSeat) {
-    const a = calcAllLastThreshold(S3 - S4, 6 * m);
-    const b = calcAllLastThreshold(S3 - S5, 4 * m);
-    const raw = Math.max(a.rawMin, b.rawMin);
-    const achievable = raw <= 20;
-    const u = raw - 12;
-    const isPlayoff = achievable && Math.min(S4 + 4 * m * u, S5 + 2 * m * u) === (S3 - 2 * m * u);
-    return {
-      minBid: Math.min(20, raw),
-      rawMin: raw,
-      canOvertake: achievable,
-      achievable,
-      isPlayoff,
-      incentiveBroken: !achievable,
-      soloRequired: false,
-      case: 'B',
-    };
-  }
-  if (napSeat === bottomSeat && deputySeat !== fourthSeat) {
-    const c = calcAllLastThreshold(S4 - S5, 6 * m);
-    const achievable = c.rawMin <= 20;
-    return {
-      minBid: Math.min(20, c.rawMin),
-      rawMin: c.rawMin,
-      canOvertake: achievable,
-      achievable,
-      isPlayoff: achievable && c.isPlayoff,
-      incentiveBroken: false,
-      soloRequired: !achievable,
-      case: 'C',
-    };
-  }
-  if (napSeat === fourthSeat && deputySeat !== bottomSeat) {
-    return {
-      minBid: 13,
-      rawMin: 13,
-      canOvertake: true,
-      achievable: true,
-      isPlayoff: false,
-      incentiveBroken: false,
-      soloRequired: false,
-      case: 'D',
-    };
-  }
-  return null;
-}
-
-export interface AllLastCaseSummary {
-  minBid: number;
-  rawMin: number;
-  achievable: boolean;
-  isPlayoff?: boolean;
-  soloRequired?: boolean;
-}
-
-export interface AllLastSummary {
-  mult: number;
-  eligible: number[];
-  bottomSeat: number;
-  fourthSeat: number;
-  thirdSeat: number;
-  bottomScore: number;
-  fourthScore: number;
-  thirdScore: number;
-  bottomRank: number;
-  fourthRank: number;
-  thirdRank: number;
-  isBottomTied: boolean;
-  normal: AllLastCaseSummary;
-  teamed: AllLastCaseSummary;
-  reverse: AllLastCaseSummary;
-  soloMin?: AllLastCaseSummary;
-  canAppeal: boolean;
-  appealDisabledReason: string;
-}
-
-export interface AllLastConfirmState {
-  confirmed: boolean[];
-  summary: AllLastSummary;
-}
-
-export function computeAllLastSummary(scores: number[], mult = 1): AllLastSummary {
-  const ranked = scores.map((score, seat) => ({ score, seat })).sort((a, b) => a.score - b.score || a.seat - b.seat);
-  const bottomSeat = ranked[0]?.seat ?? 0;
-  const fourthSeat = ranked[1]?.seat ?? 1;
-  const thirdSeat = ranked[2]?.seat ?? 2;
-  const bottomScore = ranked[0]?.score ?? 0;
-  const fourthScore = ranked[1]?.score ?? 0;
-  const thirdScore = ranked[2]?.score ?? 0;
-  const rankForScore = (s: number) => 1 + scores.filter(x => x > s).length;
-  const bottomRank = rankForScore(bottomScore);
-  const fourthRank = rankForScore(fourthScore);
-  const thirdRank = rankForScore(thirdScore);
-  const isBottomTied = bottomScore === fourthScore;
-  const m = Math.max(1, mult);
-
-  const rule = finalAuctionRule(scores, m);
-  const caseC = computeTeamMinBid(scores, m, bottomSeat, thirdSeat);
-  const caseA = computeTeamMinBid(scores, m, bottomSeat, fourthSeat);
-  const caseB = computeTeamMinBid(scores, m, fourthSeat, bottomSeat);
-
-  const normal: AllLastCaseSummary = caseC
-    ? { minBid: caseC.minBid, rawMin: caseC.rawMin, achievable: caseC.achievable, isPlayoff: Boolean(caseC.isPlayoff) }
-    : { minBid: rule.minBid, rawMin: rule.rawMin, achievable: rule.canOvertake, isPlayoff: rule.isPlayoff };
-  const teamed: AllLastCaseSummary = caseA
-    ? { minBid: caseA.minBid, rawMin: caseA.rawMin, achievable: caseA.achievable, isPlayoff: Boolean(caseA.isPlayoff), soloRequired: caseA.soloRequired }
-    : { minBid: 20, rawMin: 21, achievable: false, isPlayoff: false, soloRequired: true };
-  const reverse: AllLastCaseSummary = caseB
-    ? { minBid: caseB.minBid, rawMin: caseB.rawMin, achievable: caseB.achievable, isPlayoff: Boolean(caseB.isPlayoff) }
-    : { minBid: 20, rawMin: 21, achievable: false, isPlayoff: false };
-  const soloThreshold = calcAllLastThreshold(fourthScore - bottomScore, 10 * m);
-  const soloMin: AllLastCaseSummary = {
-    minBid: Math.min(20, soloThreshold.rawMin),
-    rawMin: soloThreshold.rawMin,
-    achievable: soloThreshold.rawMin <= 20,
-    isPlayoff: soloThreshold.rawMin <= 20 && soloThreshold.isPlayoff,
-  };
-
-  const sameNormalAndTeamed =
-    normal.achievable &&
-    teamed.achievable &&
-    normal.minBid === teamed.minBid &&
-    Boolean(normal.isPlayoff) === Boolean(teamed.isPlayoff);
-  const canAppeal = !isBottomTied && !sameNormalAndTeamed;
-  const appealDisabledReason = isBottomTied
-    ? `最下位が同点（${bottomRank}位タイ）のためアピール不可`
-    : sameNormalAndTeamed
-      ? `通常と組んだらの最低宣言枚数が同じ（${normal.minBid}枚${normal.isPlayoff ? '・PO' : ''}）のためアピール不可`
-      : '';
-
-  return {
-    mult: m,
-    eligible: rule.eligible,
-    bottomSeat,
-    fourthSeat,
-    thirdSeat,
-    bottomScore,
-    fourthScore,
-    thirdScore,
-    bottomRank,
-    fourthRank,
-    thirdRank,
-    isBottomTied,
-    normal,
-    teamed,
-    reverse,
-    soloMin,
-    canAppeal,
-    appealDisabledReason,
-  };
-}
-
 export function isSoloForced(state: MatchState): boolean {
-  if (state.round < 10 || !state.contract) return false;
-  const summary = computeAllLastSummary(state.matchScores, state.mult);
-  if (state.contract.nap !== summary.bottomSeat) return false;
-  return !summary.normal.achievable && !summary.teamed.achievable;
+  if (!state.contract) return false;
+  return isSoloForcedForValues(state.matchScores, state.mult, state.round, state.contract.nap);
 }
 
 export function createMatchState(playerNames: string[], botFlags: boolean[]): MatchState {
@@ -933,6 +737,8 @@ export function finalizeAuction(state: MatchState): MatchState {
       nap,
       suit: high.suit as BidSuit,
       num: high.num,
+      bidNum: high.num,
+      effectiveNum: high.num,
       call: null,
       solo: false,
       deputy: -1,
@@ -1033,20 +839,25 @@ export function applyDeputyCall(state: MatchState, seat: number, card: Card): Ma
     deputy = holder >= 0 ? holder : seat;
   }
 
-  let updatedBid = state.contract.num;
-  // Rule §16: In All-Last, if actual (nap, deputy) team needs higher minBid (only when it exceeds current contract.num without exceeding 20)
-  if (state.round >= 10 && !solo && deputy !== seat) {
-    const teamReq = computeTeamMinBid(state.matchScores, state.mult, seat, deputy);
-    if (teamReq && teamReq.achievable && teamReq.minBid > updatedBid) {
-      updatedBid = teamReq.minBid;
-    }
-  }
+  const bidNum = resolveContractBidNum(state.contract);
+  // Rule §16: Compute internal effectiveNum for settlement/reveal, while keeping contract.num at bidNum until revealedCall === true
+  const effectiveNum = resolveAllLastEffectiveBid({
+    round: state.round,
+    mult: state.mult,
+    matchScores: state.matchScores,
+    napSeat: seat,
+    deputySeat: deputy,
+    solo,
+    bidNum,
+  });
 
   return {
     ...state,
     contract: {
       ...state.contract,
-      num: updatedBid,
+      num: bidNum,
+      bidNum,
+      effectiveNum,
       call: card,
       solo,
       deputy,
@@ -1106,8 +917,17 @@ export function applyPlayCard(state: MatchState, seat: number, cardId: string): 
     return card.suit !== ledSuit ? { ...v, [ledSuit]: true } : v;
   });
 
-  const revealedCall = state.contract.revealedCall || (state.contract.call?.id === card.id);
-  const nextContract: Contract = { ...state.contract, revealedCall };
+  const revealedNow = !state.contract.revealedCall && (state.contract.call?.id === card.id);
+  const revealedCall = Boolean(state.contract.revealedCall || revealedNow);
+  const bidNum = resolveContractBidNum(state.contract);
+  const effectiveNum = resolveContractEffectiveNum(state.contract, state.round, state.mult, state.matchScores);
+  const nextContract: Contract = {
+    ...state.contract,
+    bidNum,
+    effectiveNum,
+    num: revealedCall ? effectiveNum : bidNum,
+    revealedCall,
+  };
 
   if (nextTrick.length < 5) {
     const nextSeat = (seat + 1) % 5; // Clockwise
@@ -1120,8 +940,8 @@ export function applyPlayCard(state: MatchState, seat: number, cardId: string): 
       contract: nextContract,
       roundPlayAudit: nextRoundPlayAudit,
       activeSeat: nextSeat,
-      notice: revealedCall && !state.contract.revealedCall
-        ? `${card.id} 公開！副官が判明しました。次は ${nextPlayers[nextSeat].name} の手番です。`
+      notice: revealedNow
+        ? `${card.id} 公開！${nextContract.solo ? '独り立ち' : '副官'}が判明しました（宣言 ${nextContract.num}${nextContract.suit}）。次は ${nextPlayers[nextSeat].name} の手番です。`
         : `${nextPlayers[nextSeat].name} の手番です。`,
     };
   }
@@ -1141,14 +961,14 @@ export function applyPlayCard(state: MatchState, seat: number, cardId: string): 
       : p,
   );
 
-  const nap = nextContract.nap;
-  const deputy = nextContract.deputy;
-  const napPts = resolvedPlayers[nap].points + (nextContract.solo ? 0 : (resolvedPlayers[deputy]?.points || 0));
-  const allyPtsRaw = resolvedPlayers.reduce((sum, p, i) =>
-    sum + (i !== nap && (nextContract.solo || i !== deputy) ? p.points : 0), 0);
-  const allyPts = allyPtsRaw + state.allianceKittyPoints;
-
-  const earlyFinish = allyPts > 20 - nextContract.num || (napPts >= nextContract.num && (nextContract.num === 20 || allyPts >= 1));
+  const earlyFinish = evaluateRoundEarlyFinish({
+    round: state.round,
+    mult: state.mult,
+    matchScores: state.matchScores,
+    contract: nextContract,
+    playerPoints: resolvedPlayers.map(p => p.points),
+    allianceKittyPoints: state.allianceKittyPoints,
+  });
 
   const nextRoundTricks: RoundTrickEntry[] = [
     ...state.roundTricks,
@@ -1175,7 +995,9 @@ export function applyPlayCard(state: MatchState, seat: number, cardId: string): 
     activeSeat: winner.seat,
     earlyFinish,
     phase: 'trick-end',
-    notice: `${resolvedPlayers[winner.seat].name} がトリックを獲得（絵札 ${faceWon.length} 枚）。`,
+    notice: revealedNow
+      ? `${card.id} 公開（宣言 ${nextContract.num}${nextContract.suit}）！${resolvedPlayers[winner.seat].name} がトリックを獲得（絵札 ${faceWon.length} 枚）。`
+      : `${resolvedPlayers[winner.seat].name} がトリックを獲得（絵札 ${faceWon.length} 枚）。`,
   };
 }
 
@@ -1211,7 +1033,14 @@ export function advanceAfterTrick(state: MatchState): MatchState {
 }
 
 export function finishRound(state: MatchState): MatchState {
-  const c = state.contract!;
+  const rawContract = state.contract!;
+  const finalNum = resolveContractEffectiveNum(rawContract, state.round, state.mult, state.matchScores);
+  const c: Contract = {
+    ...rawContract,
+    bidNum: resolveContractBidNum(rawContract),
+    effectiveNum: finalNum,
+    num: finalNum,
+  };
   const nap = c.nap;
   const deputy = c.solo ? nap : c.deputy;
   const points = c.solo ? state.players[nap].points : (state.players[nap].points + (state.players[deputy]?.points || 0));
@@ -1350,6 +1179,7 @@ export function finishRound(state: MatchState): MatchState {
 
   return {
     ...state,
+    contract: c,
     matchScores: nextMatchScores,
     matchRatingRounds: nextMatchRatingRounds,
     playoff: nextPlayoff,
@@ -1379,14 +1209,26 @@ export function startNextRound(state: MatchState, customDeck?: Card[]): MatchSta
 
 /**
  * Secrecy-safe view projection for a specific seat:
- * Before `revealedCall === true`, deputy is hidden (`-1`) unless `viewerSeat` is Napoleon or holds `contract.call`.
+ * Before `revealedCall === true` (and before round settlement), deputy is hidden (`-1`) unless `viewerSeat`
+ * holds `contract.call`, and `num` stays at `bidNum` (`effectiveNum` is never leaked even to Napoleon or deputy).
  */
 export function serializePublicStateForSeat(state: MatchState, viewerSeat: number) {
   const c = state.contract;
-  const viewerHoldsCall = !!(c && c.call && state.players[viewerSeat]?.hand.some(x => x.id === c.call!.id));
-  const canKnowDeputy = !!(c && (c.revealedCall || c.nap === viewerSeat || viewerHoldsCall));
+  const viewerHand = state.players[viewerSeat]?.hand || [];
+  const isRoundSettled = state.phase === 'round-result' || state.phase === 'result';
 
   const isKittyPublicPhase = ['play', 'trick-end', 'round-result', 'result'].includes(state.phase);
+  const safeContract = c
+    ? buildViewerSafeContract({
+        contract: c,
+        viewerSeat,
+        viewerHand,
+        phase: state.phase,
+        round: state.round,
+        mult: state.mult,
+        matchScores: state.matchScores,
+      })
+    : null;
 
   return {
     phase: state.phase,
@@ -1399,17 +1241,7 @@ export function serializePublicStateForSeat(state: MatchState, viewerSeat: numbe
     revealedKitty: isKittyPublicPhase
       ? state.discardedKitty.filter(k => FACE.includes(k.rank))
       : [],
-    contract: c
-      ? {
-          nap: c.nap,
-          num: c.num,
-          suit: c.suit,
-          call: c.call,
-          solo: c.revealedCall ? c.solo : false,
-          deputy: canKnowDeputy ? c.deputy : -1,
-          revealedCall: !!c.revealedCall,
-        }
-      : null,
+    contract: safeContract,
     players: state.players.map((p, idx) => ({
       seat: p.seat,
       name: p.name,
@@ -1417,12 +1249,16 @@ export function serializePublicStateForSeat(state: MatchState, viewerSeat: numbe
       handCount: p.hand.length,
       points: p.points,
       role: c
-        ? (c.nap === idx ? 'ナポレオン' : !c.revealedCall ? '' : c.deputy === idx ? '副官' : '連合軍')
+        ? (c.nap === idx
+          ? 'ナポレオン'
+          : (!c.revealedCall && !isRoundSettled)
+            ? ''
+            : (!c.solo && c.deputy === idx ? '副官' : '連合軍'))
         : '',
     })),
-    myHand: state.players[viewerSeat]?.hand || [],
+    myHand: viewerHand,
     myLegalIds: state.phase === 'play' && state.activeSeat === viewerSeat
-      ? legalCardsFor(state.players[viewerSeat].hand, state.trick, state.trickNo).map(x => x.id)
+      ? legalCardsFor(viewerHand, state.trick, state.trickNo).map(x => x.id)
       : [],
   };
 }

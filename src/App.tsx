@@ -98,6 +98,11 @@ import { PastGamesView } from './components/PastGamesView.tsx';
 import { ProfileView, type ProfileSubTab } from './components/ProfileView.tsx';
 import { GachaView } from './components/GachaView.tsx';
 import { CardSkinProvider } from './components/CardSkinContext.tsx';
+import {
+  mergeFriendChatMessages,
+  normalizeFriendChatText,
+  type FriendChatMessage,
+} from './utils/friendChat.ts';
 
 const GUEST_ID_KEY = 'nap_guest_id';
 const ACTIVE_MATCH_KEY = 'nap_active_online_match_v1';
@@ -278,6 +283,12 @@ export default function App() {
   const [resumableMatch, setResumableMatch] = useState<{ matchId: string; mode: 'ranked' | 'friend'; round: number; reconnectToken?: string | null } | null>(null);
   const [onlineSession, setOnlineSession] = useState<OnlineGameSession | null>(null);
   const [rematchState, setRematchState] = useState<RematchPublicView | null>(null);
+  // 友人戦限定チャット（チャット廃止の例外、2026-12-17決定）
+  const [friendChatGroupId, setFriendChatGroupId] = useState<string | null>(null);
+  const [friendChatSelfId, setFriendChatSelfId] = useState<string | null>(null);
+  const [friendChatMessages, setFriendChatMessages] = useState<FriendChatMessage[]>([]);
+  const friendChatGroupIdRef = useRef<string | null>(null);
+  friendChatGroupIdRef.current = friendChatGroupId;
   const [notificationSettings, setNotificationSettings] = useState<NotificationSettingsState | null>(null);
   const [notificationBusy, setNotificationBusy] = useState(false);
   const onlineSessionRef = useRef<OnlineGameSession | null>(null);
@@ -304,6 +315,13 @@ export default function App() {
     }
     q.push(payload);
     if (q.length > 16) q.shift();
+  }, []);
+
+  const clearFriendChat = useCallback(() => {
+    friendChatGroupIdRef.current = null;
+    setFriendChatGroupId(null);
+    setFriendChatSelfId(null);
+    setFriendChatMessages([]);
   }, []);
 
   const showToast = useCallback((msg: string) => {
@@ -795,6 +813,7 @@ export default function App() {
           setQueueJoinedAt(prev => serverJoinedAt ?? prev ?? Date.now());
           if (typeof msg.queueCount === 'number') setRankedQueueSize(msg.queueCount);
           setFriendLobby(null);
+          clearFriendChat();
         } else if (msg.type === 'friend-lobby') {
           setFriendLobby({
             code: String(msg.code),
@@ -815,6 +834,7 @@ export default function App() {
           setQueueStatusText(null);
           setQueueJoinedAt(null);
           setFriendLobby(null);
+          clearFriendChat();
         } else if (msg.type === 'active-match-available') {
           setResumableMatch({
             matchId: String(msg.matchId),
@@ -827,8 +847,37 @@ export default function App() {
           setResumableMatch(null);
         } else if (msg.type === 'rematch-state') {
           setRematchState(msg.rematch || null);
+          if (!msg.rematch || msg.rematch.mode !== 'friend') {
+            clearFriendChat();
+          }
         } else if (msg.type === 'rematch-cleared') {
           setRematchState(null);
+          clearFriendChat();
+        } else if (msg.type === 'friend-chat-history') {
+          if (typeof msg.groupId === 'string' && msg.groupId) {
+            const nextGroupId = msg.groupId;
+            const incoming = Array.isArray(msg.messages) ? (msg.messages as FriendChatMessage[]) : [];
+            setFriendChatSelfId(typeof msg.selfId === 'string' ? msg.selfId : null);
+            if (friendChatGroupIdRef.current === nextGroupId) {
+              setFriendChatMessages(prev => mergeFriendChatMessages(prev, incoming));
+            } else {
+              friendChatGroupIdRef.current = nextGroupId;
+              setFriendChatGroupId(nextGroupId);
+              setFriendChatMessages(mergeFriendChatMessages([], incoming));
+            }
+          }
+        } else if (msg.type === 'friend-chat-message') {
+          if (typeof msg.groupId === 'string' && msg.message && typeof msg.message.id === 'number') {
+            if (!friendChatGroupIdRef.current || friendChatGroupIdRef.current === msg.groupId) {
+              if (!friendChatGroupIdRef.current) {
+                friendChatGroupIdRef.current = msg.groupId;
+                setFriendChatGroupId(msg.groupId);
+              }
+              setFriendChatMessages(prev =>
+                mergeFriendChatMessages(prev, [msg.message as FriendChatMessage]),
+              );
+            }
+          }
         } else if (msg.type === 'matched') {
           setQueueStatusText(null);
           setQueueJoinedAt(null);
@@ -836,6 +885,9 @@ export default function App() {
           setResumableMatch(null);
           setRematchState(null);
           const modeVal: 'ranked' | 'friend' = msg.mode === 'ranked' ? 'ranked' : 'friend';
+          if (modeVal !== 'friend') {
+            clearFriendChat();
+          }
           if (!msg.rejoined) {
             setLogs([]);
             soundFX.playMatchFound();
@@ -932,7 +984,7 @@ export default function App() {
       if (reconnectTimer) clearTimeout(reconnectTimer);
       wsRef.current?.close();
     };
-  }, [showToast]);
+  }, [clearFriendChat, showToast]);
 
   // Auto-join friend room if opened via ?room=CODE invite URL
   useEffect(() => {
@@ -1127,6 +1179,7 @@ export default function App() {
       setQueueJoinedAt(null);
       setFriendLobby(null);
     }
+    clearFriendChat();
     setActiveComSave(null);
     setLogs([]);
     setOnlineSession(null);
@@ -1145,6 +1198,7 @@ export default function App() {
       setQueueJoinedAt(null);
       setFriendLobby(null);
     }
+    clearFriendChat();
     setActiveComSave(existing.payload);
     setLogs([]);
     setOnlineSession(null);
@@ -1221,7 +1275,27 @@ export default function App() {
     setQueueStatusText(null);
     setQueueJoinedAt(null);
     setFriendLobby(null);
+    clearFriendChat();
   };
+
+  // 友人戦限定チャット送信（切断中はキューに積まない）
+  const handleSendFriendChat = useCallback((rawText: string): boolean => {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return false;
+    }
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    const normalized = normalizeFriendChatText(rawText);
+    if (!normalized.ok) return false;
+    try {
+      ws.send(JSON.stringify({ type: 'friend-chat', text: normalized.text }));
+      return true;
+    } catch {
+      return false;
+    }
+  }, []);
 
   const handleEnablePush = async () => {
     if (!profile) {
@@ -1447,6 +1521,7 @@ export default function App() {
       saveActiveMatch(saved);
       setResumableMatch(saved);
       sendWs({ type: 'pause-match' });
+      clearFriendChat();
       setOnlineSession(null);
       showToast('一時離脱しました。復帰するまで卓は待機しています');
     }
@@ -1467,6 +1542,7 @@ export default function App() {
       sendWs({ type: 'leave-room' });
       sendWs({ type: 'rematch-leave' });
       setRematchState(null);
+      clearFriendChat();
       setOnlineSession(null);
     } else {
       setActiveComSave(null);
@@ -1501,6 +1577,7 @@ export default function App() {
   const handleLeaveRematchGroup = () => {
     sendWs({ type: 'rematch-leave' });
     setRematchState(null);
+    clearFriendChat();
   };
 
   const handleRequeueRanked = () => {
@@ -1510,6 +1587,7 @@ export default function App() {
       sendWs({ type: 'leave-room' });
       sendWs({ type: 'rematch-leave' });
       setRematchState(null);
+      clearFriendChat();
       setOnlineSession(null);
     }
     setScreen('hub');
@@ -1619,7 +1697,8 @@ export default function App() {
         {toastMsg && (
           <div
             role="status"
-            className="fixed top-4 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-lg border border-[#e1bc70]/50 bg-[#0b231c] text-xs font-semibold text-[#f4d78e] shadow-xl"
+            data-testid="global-toast"
+            className="fixed top-[calc(1rem+var(--safe-top))] left-1/2 -translate-x-1/2 z-50 max-w-[calc(100vw-2rem-var(--safe-left)-var(--safe-right))] px-4 py-2.5 rounded-lg border border-[#e1bc70]/50 bg-[#0b231c] text-xs font-semibold text-[#f4d78e] shadow-xl"
           >
             {toastMsg}
           </div>
@@ -1673,6 +1752,9 @@ export default function App() {
             onRematchStartNow={handleRematchStartNow}
             onLeaveRematchGroup={handleLeaveRematchGroup}
             onCancelQueueOrRoom={handleCancelQueueOrRoom}
+            friendChatMessages={friendChatMessages}
+            friendChatSelfId={friendChatSelfId}
+            onSendFriendChat={handleSendFriendChat}
           />
         )}
 
@@ -1714,6 +1796,9 @@ export default function App() {
             onRematchStartNow={handleRematchStartNow}
             onPauseFriend={handlePauseFriendGame}
             onLeave={handleLeaveGame}
+            friendChatMessages={friendChatMessages}
+            friendChatSelfId={friendChatSelfId}
+            onSendFriendChat={handleSendFriendChat}
           />
         )}
 

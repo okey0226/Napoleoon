@@ -30,7 +30,7 @@ export function PeakRankingView({
       aria-modal="true"
       aria-labelledby="peak-ranking-page-title"
       data-testid="peak-ranking-page"
-      className="fixed inset-0 z-[60] bg-[#061411] bg-[radial-gradient(ellipse_at_50%_20%,#133b30_0%,#0b241d_55%,#061411_100%)] text-[#edf3ed] overflow-y-auto emerald-scroll px-4 py-5 sm:px-6 sm:py-8"
+      className="fixed inset-0 z-[60] bg-[#061411] bg-[radial-gradient(ellipse_at_50%_20%,#133b30_0%,#0b241d_55%,#061411_100%)] text-[#edf3ed] overflow-y-auto emerald-scroll pt-[calc(1.25rem+var(--safe-top))] pb-[calc(1.25rem+var(--safe-bottom))] pl-[calc(1rem+var(--safe-left))] pr-[calc(1rem+var(--safe-right))] sm:pt-[calc(2rem+var(--safe-top))] sm:pb-[calc(2rem+var(--safe-bottom))] sm:pl-[calc(1.5rem+var(--safe-left))] sm:pr-[calc(1.5rem+var(--safe-right))]"
     >
       <div className="max-w-3xl mx-auto space-y-6">
         <div className="flex items-center justify-between gap-3">

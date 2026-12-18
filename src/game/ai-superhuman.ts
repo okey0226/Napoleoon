@@ -72,6 +72,11 @@ import {
   type EndgameCandidateStats,
 } from './ai-precision.ts';
 import { resolveBooleanSwitch } from './post-reveal-spend.ts';
+import {
+  applyStrictFollowGuards,
+  applyStrictLeadGuards,
+  shouldSuppressDeputyRevealForStrictGuards,
+} from './strict-play-guards.ts';
 
 export interface ExtraPlayContext {
   playedCards?: Card[];
@@ -348,9 +353,13 @@ export function buildBeliefModel(ctx: any): BeliefModel {
     if (sameColor && sameColor !== 'NT') suitLogScore[napSeat][sameColor] += 0.15;
   }
 
-  const roleAppealsBelief = extractAuctionRoleAppeals(bidHistory, mySeat);
+  const condRound = typeof ctx.round === 'number' ? ctx.round : undefined;
+  const roundBidHistory = condRound !== undefined
+    ? bidHistory.filter((b: any) => !(b?.round !== undefined && b.round !== condRound))
+    : bidHistory;
+  const roleAppealsBelief = extractAuctionRoleAppeals(roundBidHistory, mySeat, condRound);
 
-  for (const b of bidHistory) {
+  for (const b of roundBidHistory) {
     const bs = typeof b?.seat === 'number' ? b.seat : (typeof b?.player === 'number' ? b.player : -1);
     if (bs < 0 || bs > 4 || !b.suit || b.suit === 'NT') continue;
     if (SUITS.includes(b.suit)) {
@@ -393,7 +402,7 @@ export function buildBeliefModel(ctx: any): BeliefModel {
       }
 
       // Auction signal updates for deputy prior
-      for (const b of bidHistory) {
+      for (const b of roundBidHistory) {
         const bs = typeof b?.seat === 'number' ? b.seat : (typeof b?.player === 'number' ? b.player : -1);
         if (bs < 0 || bs > 4 || bs === mySeat || bs === napSeat || deputyProbs[bs] <= 0) continue;
         const bSuit = b.suit;
@@ -428,7 +437,7 @@ export function buildBeliefModel(ctx: any): BeliefModel {
   // Auction passive-pass vs active-contest role card priors
   const activeBidSeats = new Set<number>();
   const passiveSeats = new Set<number>();
-  for (const b of bidHistory) {
+  for (const b of roundBidHistory) {
     const bs = typeof b?.seat === 'number' ? b.seat : (typeof b?.player === 'number' ? b.player : -1);
     if (bs < 0 || bs > 4) continue;
     if ((b.num || 0) >= 13) activeBidSeats.add(bs);
@@ -879,9 +888,10 @@ export function sampleConstrainedWorld(belief: BeliefModel, rng: () => number, c
     const j = Math.floor(rng() * (i + 1));
     const tmp = pool[i]; pool[i] = pool[j]; pool[j] = tmp;
   }
-  for (let i = 0; i < otherSeats.length; i++) {
-    const s = otherSeats[i];
-    const need = handCounts[i];
+  const fallbackOrder = otherSeats
+    .map((s, idx) => ({ s, need: handCounts[idx], voidCnt: Object.values(voids[s] || {}).filter(Boolean).length }))
+    .sort((a, b) => (b.voidCnt - a.voidCnt) || (a.need - b.need));
+  for (const { s, need } of fallbackOrder) {
     for (let k = 0; k < need && pool.length > 0; k++) {
       let idx = -1;
       for (let j = 0; j < pool.length; j++) {
@@ -893,20 +903,25 @@ export function sampleConstrainedWorld(belief: BeliefModel, rng: () => number, c
       pool.pop();
     }
   }
-  for (const s1 of otherSeats) {
-    for (let idx1 = 0; idx1 < hands[s1].length; idx1++) {
-      const c1 = hands[s1][idx1];
-      if (!voids[s1]?.[c1.suit]) continue;
-      for (const s2 of otherSeats) {
-        if (s2 === s1 || voids[s2]?.[c1.suit]) continue;
-        const idx2 = hands[s2].findIndex(c2 => !voids[s1]?.[c2.suit]);
-        if (idx2 >= 0) {
-          hands[s1][idx1] = hands[s2][idx2];
-          hands[s2][idx2] = c1;
-          break;
+  for (let pass = 0; pass < 2; pass++) {
+    let swapped = false;
+    for (const s1 of otherSeats) {
+      for (let idx1 = 0; idx1 < hands[s1].length; idx1++) {
+        const c1 = hands[s1][idx1];
+        if (!voids[s1]?.[c1.suit]) continue;
+        for (const s2 of otherSeats) {
+          if (s2 === s1 || voids[s2]?.[c1.suit]) continue;
+          const idx2 = hands[s2].findIndex(c2 => !voids[s1]?.[c2.suit]);
+          if (idx2 >= 0) {
+            hands[s1][idx1] = hands[s2][idx2];
+            hands[s2][idx2] = c1;
+            swapped = true;
+            break;
+          }
         }
       }
     }
+    if (!swapped) break;
   }
   // Ensure deputy consistency in fallback if contract is non-solo
   void contract;
@@ -1242,6 +1257,16 @@ export function filterDominatedBlunders(ctx: any, candidates: Card[]): Card[] {
       });
       if (noUnsupportedFaceLeads.length > 0) filtered = noUnsupportedFaceLeads;
     }
+    filtered = applyStrictLeadGuards({
+      ...ctx,
+      hand,
+      trick,
+      trickNo,
+      contract,
+      seat,
+      voids,
+      seenIds,
+    }, filtered);
     return filtered.length > 0 ? filtered : candidates;
   }
 
@@ -1699,6 +1724,18 @@ export function filterDominatedBlunders(ctx: any, candidates: Card[]): Card[] {
     }
   }
 
+  filtered = applyStrictFollowGuards({
+    ...ctx,
+    hand,
+    trick,
+    trickNo,
+    contract,
+    seat,
+    points,
+    allianceKittyPoints,
+    voids,
+    seenIds,
+  }, filtered);
   return filtered.length > 0 ? filtered : candidates;
 }
 
@@ -1973,7 +2010,7 @@ function fastRolloutChooseCard(
   napSuitScores?: Partial<Record<Suit, number>>,
   extraCtx?: ExtraPlayContext,
 ): Card {
-  const legalLen = legal.length;
+  let legalLen = legal.length;
   if (legalLen === 1) return legal[0];
   const handLen = hand.length;
 
@@ -2067,6 +2104,17 @@ function fastRolloutChooseCard(
 
   // ---- LEAD PLAY ----
   if (trick.length === 0) {
+    if (
+      (!isNT && isNap && trickNo <= 5) ||
+      (isNT && !isSolo && isDeputy && hasMighty)
+    ) {
+      const guardCtx = extraCtx
+        ? { ...extraCtx, seat, hand, legal, trick, trickNo, contract, points, allianceKittyPoints, voids, seenIds }
+        : { seat, hand, trick, trickNo, contract, points, allianceKittyPoints, voids, seenIds };
+      legal = applyStrictLeadGuards(guardCtx, legal);
+      legalLen = legal.length;
+      if (legalLen === 1) return legal[0];
+    }
     if (avoidAllTake) {
       return chooseAllTakeMiddleCard(legal, contract, trickNo) || legal[0];
     }
@@ -2597,6 +2645,19 @@ function fastRolloutChooseCard(
     for (let i = 0; i < legalLen; i++) if (legal[i].id === '♠A') return legal[i];
   }
 
+  if (
+    (trickHasLedTwo && trickNo >= 1) ||
+    (!isSolo && !revealed && trickNo <= 7 && !isNap) ||
+    (isNT && !isSolo && isDeputy && hasMighty)
+  ) {
+    const guardCtx = extraCtx
+      ? { ...extraCtx, seat, hand, legal, trick, trickNo, contract, points, allianceKittyPoints, voids, seenIds }
+      : { seat, hand, trick, trickNo, contract, points, allianceKittyPoints, voids, seenIds };
+    legal = applyStrictFollowGuards(guardCtx, legal);
+    legalLen = legal.length;
+    if (legalLen === 1) return legal[0];
+  }
+
   // Check if void in ledSuit
   let isVoid = true;
   for (let i = 0; i < legalLen; i++) if (legal[i].suit === ledSuit) { isVoid = false; break; }
@@ -2823,6 +2884,19 @@ function fastRolloutChooseCard(
     const callCardFast = legal.find(c => c.id === callId);
     if (
       callCardFast &&
+      !shouldSuppressDeputyRevealForStrictGuards({
+        ...(extraCtx || {}),
+        seat,
+        hand,
+        legal,
+        trick,
+        trickNo,
+        contract,
+        points,
+        allianceKittyPoints,
+        voids,
+        seenIds,
+      }, legal, callCardFast) &&
       !(callCardFast.id === '♠A' && trickHasShadow && !mightySaveFast?.allowCandidate && legalLen > 1) &&
       !(callCardFast.id === '♥Q' && trickHasMighty && isAllySeat(mightySeat) && legalLen > 1)
     ) {
@@ -3445,6 +3519,20 @@ export function grandmasterChooseCard(
 
   // ---- LEAD PLAY ----
   if (trick.length === 0) {
+    legal = applyStrictLeadGuards({
+      ...(extraCtx || {}),
+      seat,
+      hand,
+      legal,
+      trick,
+      trickNo,
+      contract,
+      points,
+      allianceKittyPoints,
+      voids,
+      seenIds,
+    }, legal);
+    if (legal.length === 1) return legal[0];
     // Proactive All-Take Escape (Napoleon side): cut a middle spot card so both face cards & low cards remain
     if (avoidAllTake) {
       return chooseAllTakeMiddleCard(legal, contract, trickNo) || legal[0];
@@ -4356,6 +4444,20 @@ export function grandmasterChooseCard(
       }
     }
   }
+  pool = applyStrictFollowGuards({
+    ...(extraCtx || {}),
+    seat,
+    hand,
+    legal: pool,
+    trick,
+    trickNo,
+    contract,
+    points,
+    allianceKittyPoints,
+    voids,
+    seenIds,
+  }, pool);
+  if (pool.length === 1) return pool[0];
 
   const ledSuit = trick[0].card.suit;
   const curW = winningEntryFast(contract, trickNo, trick, false)!;
@@ -5762,10 +5864,12 @@ export function solveEndgamePIMC(
   const shardCount = Math.max(1, Math.round(ctx._shardCount ?? (ctx._workerIndex !== undefined ? 4 : 1)));
   const rawWorkerIdx = Number(ctx._workerIndex) || 0;
   const shardIndex = ((rawWorkerIdx % shardCount) + shardCount) % shardCount;
+  const enableEnumShardSplit = resolveBooleanSwitch(ctx, '__ENUM_SHARD_SPLIT', true);
+  const enableEndgameDeadlineDyn = resolveBooleanSwitch(ctx, '__ENDGAME_DEADLINE_DYN', true);
   const enumPerShardWorlds = targetWorlds;
-  const enumTotalWorlds = shardCount > 1 ? enumPerShardWorlds * shardCount : enumPerShardWorlds;
+  const enumTotalWorlds = (shardCount > 1 && enableEnumShardSplit) ? enumPerShardWorlds * shardCount : enumPerShardWorlds;
   const enumBaseNodes = deepEndgame ? 18000 : 8000;
-  const enumMaxNodes = shardCount > 1 ? enumBaseNodes * Math.min(shardCount, 4) : enumBaseNodes;
+  const enumMaxNodes = (shardCount > 1 && enableEnumShardSplit) ? enumBaseNodes * Math.min(shardCount, 4) : enumBaseNodes;
 
   // Pillar 4 Combinatorics: In the true endgame (<= 15 cards / <= 12 opponent cards = last ~3 tricks),
   // enumerate exact void-consistent, deduplicated, likelihood-weighted worlds split cleanly across shards!
@@ -5774,7 +5878,7 @@ export function solveEndgamePIMC(
         belief,
         enumTotalWorlds,
         enumMaxNodes,
-        shardCount > 1 ? { shardIndex, shardCount } : undefined,
+        (shardCount > 1 && enableEnumShardSplit) ? { shardIndex, shardCount } : undefined,
       )
     : null;
   if (enumeratedWorlds !== null && enumeratedWorlds.length === 0) {
@@ -5900,7 +6004,9 @@ export function solveEndgamePIMC(
       const remGlobalBudget = Math.max(1, deadlineMs - nowCand);
       const dynamicSlice = Math.floor(remWorldBudget / candsLeft);
       const fairGlobalSlice = Math.min(Math.floor(remGlobalBudget / candsLeft), 8);
-      const candBudgetMs = Math.max(1, Math.min(remGlobalBudget, Math.max(dynamicSlice, fairGlobalSlice)));
+      const candBudgetMs = enableEndgameDeadlineDyn
+        ? Math.max(1, Math.min(remGlobalBudget, Math.max(18, Math.min(300, Math.floor(remGlobalBudget / candsLeft)), dynamicSlice)))
+        : Math.max(1, Math.min(remGlobalBudget, Math.max(dynamicSlice, fairGlobalSlice)));
       const moveDeadline = Math.min(deadlineMs, nowCand + candBudgetMs);
 
       const nodesRef = { count: 0, timedOut: false };

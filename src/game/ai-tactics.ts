@@ -30,6 +30,7 @@ import { classifySituation, hashSituation, deriveSeedFromSituation, isKnownTeamm
 import { evaluateSameTwo, shouldAvoidACut, isKnownEnemySeat } from './same-two.ts';
 import { analyzeCombinations } from './combinations.ts';
 import { selectTactic } from './tactics.ts';
+import { isPointsGuaranteedForDeclareWin } from './all-last-contract.ts';
 import {
   decidePlayFromTrickAnalysis,
   isCurrentWinnerLocked,
@@ -76,6 +77,12 @@ import {
   isMightyOrUraJackCard,
   applyPostRevealSpendRestoration,
 } from './post-reveal-spend.ts';
+import {
+  applyAllStrictPlayGuards,
+  applyStrictFollowGuards,
+  applyStrictLeadGuards,
+  shouldSuppressDeputyRevealForStrictGuards,
+} from './strict-play-guards.ts';
 import {
   visibleDiscardedKitty,
   extractAuctionRoleAppeals,
@@ -3370,17 +3377,20 @@ function chooseFollowByRole(ctx: any): Card | null {
 // Main Play Entry Point
 // ==========================================
 export function chooseCardToPlay(ctx: any): Card | null {
-  const { legal } = ctx;
-  if (!legal || !legal.length) return null;
+  const { legal: origLegal } = ctx;
+  if (!origLegal || !origLegal.length) return null;
+
+  const legal = applyAllStrictPlayGuards(ctx, origLegal);
+  const workCtx = legal.length === origLegal.length ? ctx : { ...ctx, legal };
 
   const guardCard = (c: Card | null): Card | null => {
     if (!c || !legal.some((x: Card) => x.id === c.id)) return null;
     return c;
   };
 
-  const outcome = detectGameOutcome(ctx);
+  const outcome = detectGameOutcome(workCtx);
   if (outcome !== 'ongoing') {
-    const fast = guardCard(chooseCardAfterOutcome(ctx, outcome));
+    const fast = guardCard(chooseCardAfterOutcome(workCtx, outcome));
     if (fast) {
       ctx._selectedTacticId = 'GAME_END';
       ctx._situationHash = 'END';
@@ -3389,26 +3399,29 @@ export function chooseCardToPlay(ctx: any): Card | null {
     }
   }
 
-  if (ctx.params?.enableTrickAnalysis !== false && Array.isArray(ctx.trick) && ctx.trick.length > 0 && legal.length >= 2) {
+  if (workCtx.params?.enableTrickAnalysis !== false && Array.isArray(workCtx.trick) && workCtx.trick.length > 0 && legal.length >= 2) {
     try {
-      const decision = decidePlayFromTrickAnalysis(ctx);
+      const decision = decidePlayFromTrickAnalysis(workCtx);
       if (decision && decision.card) {
-        ctx._selectedTacticId = `TRICK_${decision.strategy.toUpperCase()}`;
-        ctx._situationHash = 'TRICK_ANALYSIS';
-        ctx._prior = decision.ev;
-        return guardCard(decision.card) || decision.card;
+        const picked = guardCard(decision.card);
+        if (picked) {
+          ctx._selectedTacticId = `TRICK_${decision.strategy.toUpperCase()}`;
+          ctx._situationHash = 'TRICK_ANALYSIS';
+          ctx._prior = decision.ev;
+          return picked;
+        }
       }
     } catch {}
   }
 
-  if (!ctx.trick || ctx.trick.length === 0) {
-    const c = ctx.contract;
-    const amDeputySelf = !!c && ctx.seat !== c.nap && !c.solo && (
-      (c.revealedCall && ctx.seat === c.deputy) ||
-      (!!c.call && (ctx.hand || []).some((h: Card) => h.id === c.call.id))
+  if (!workCtx.trick || workCtx.trick.length === 0) {
+    const c = workCtx.contract;
+    const amDeputySelf = !!c && workCtx.seat !== c.nap && !c.solo && (
+      (c.revealedCall && workCtx.seat === c.deputy) ||
+      (!!c.call && (workCtx.hand || []).some((h: Card) => h.id === c.call.id))
     );
     if (amDeputySelf) {
-      const depLead = guardCard(chooseDeputyCard(ctx));
+      const depLead = guardCard(chooseDeputyCard(workCtx));
       if (depLead) {
         ctx._selectedTacticId = 'DEPUTY_LEAD_SEQ';
         ctx._situationHash = c.suit === 'NT' ? 'DEPUTY_NT_LEAD' : 'DEPUTY_COLOR_LEAD';
@@ -3416,8 +3429,8 @@ export function chooseCardToPlay(ctx: any): Card | null {
         return depLead;
       }
     }
-    if (c?.suit === 'NT' && ctx.seat === c.nap) {
-      const ntNapLead = guardCard(chooseNTNapoleonLead(ctx));
+    if (c?.suit === 'NT' && workCtx.seat === c.nap) {
+      const ntNapLead = guardCard(chooseNTNapoleonLead(workCtx));
       if (ntNapLead) {
         ctx._selectedTacticId = 'NT_NAP_LEAD';
         ctx._situationHash = 'NT_NAP_LEAD';
@@ -3425,8 +3438,8 @@ export function chooseCardToPlay(ctx: any): Card | null {
         return ntNapLead;
       }
     }
-    if (c && c.suit !== 'NT' && ctx.seat === c.nap) {
-      const colorNapLead = guardCard(chooseColorNapoleonLead(ctx));
+    if (c && c.suit !== 'NT' && workCtx.seat === c.nap) {
+      const colorNapLead = guardCard(chooseColorNapoleonLead(workCtx));
       if (colorNapLead) {
         ctx._selectedTacticId = 'COLOR_NAP_LEAD';
         ctx._situationHash = 'COLOR_NAP_LEAD';
@@ -3434,17 +3447,20 @@ export function chooseCardToPlay(ctx: any): Card | null {
         return colorNapLead;
       }
     }
-    const twoBeforeAce = findTwoBeforeAceLead(ctx);
+    const twoBeforeAce = findTwoBeforeAceLead(workCtx);
     if (twoBeforeAce) {
-      ctx._selectedTacticId = 'TWO_BEFORE_ACE';
-      ctx._situationHash = 'SF1_2';
-      ctx._prior = 2.0;
-      return guardCard(twoBeforeAce) || twoBeforeAce;
+      const guardedTwo = guardCard(twoBeforeAce);
+      if (guardedTwo) {
+        ctx._selectedTacticId = 'TWO_BEFORE_ACE';
+        ctx._situationHash = 'SF1_2';
+        ctx._prior = 2.0;
+        return guardedTwo;
+      }
     }
   }
 
-  if ((ctx.trickNo ?? 0) > 0 && isSameTwoTrap(ctx) && !isOnNapSide(ctx) && !isAllyOrLikelySafeSameTwoLead(ctx)) {
-    const safe = guardCard(chooseSafeFollowForSameTwo(ctx));
+  if ((workCtx.trickNo ?? 0) > 0 && isSameTwoTrap(workCtx) && !isOnNapSide(workCtx) && !isAllyOrLikelySafeSameTwoLead(workCtx)) {
+    const safe = guardCard(chooseSafeFollowForSameTwo(workCtx));
     if (safe) {
       ctx._selectedTacticId = 'SAME_TWO_TRAP';
       ctx._situationHash = 'TRAP';
@@ -3453,28 +3469,31 @@ export function chooseCardToPlay(ctx: any): Card | null {
     }
   }
 
-  const rng = getCtxRng(ctx);
-  if (ctx.params?.enableEndgameSearch !== false && (ctx.trickNo ?? 0) >= (10 - (ctx.params?.endgameTrickThreshold ?? 3))) {
+  const rng = getCtxRng(workCtx);
+  if (workCtx.params?.enableEndgameSearch !== false && (workCtx.trickNo ?? 0) >= (10 - (workCtx.params?.endgameTrickThreshold ?? 3))) {
     try {
-      const endgameResult = enumerateEndgame(ctx, ctx.params?.endgameMaxCombinations ?? 100000, rng);
+      const endgameResult = enumerateEndgame(workCtx, workCtx.params?.endgameMaxCombinations ?? 100000, rng);
       if (endgameResult && endgameResult.bestCard) {
-        ctx._selectedTacticId = 'ENDGAME_SEARCH';
-        ctx._situationHash = 'ENDGAME';
-        ctx._prior = 0;
-        return guardCard(endgameResult.bestCard) || endgameResult.bestCard;
+        const guardedEnd = guardCard(endgameResult.bestCard);
+        if (guardedEnd) {
+          ctx._selectedTacticId = 'ENDGAME_SEARCH';
+          ctx._situationHash = 'ENDGAME';
+          ctx._prior = 0;
+          return guardedEnd;
+        }
       }
     } catch {}
   }
 
   // Unified Deputy follow delegation (both Color & NT, unrevealed & revealed) so tactical overrides don't drift
-  if (ctx.trick && ctx.trick.length > 0) {
-    const c = ctx.contract;
-    const amDeputySelf = !!c && ctx.seat !== c.nap && !c.solo && (
-      (c.revealedCall && ctx.seat === c.deputy) ||
-      (!!c.call && (ctx.hand || []).some((h: Card) => h.id === c.call.id))
+  if (workCtx.trick && workCtx.trick.length > 0) {
+    const c = workCtx.contract;
+    const amDeputySelf = !!c && workCtx.seat !== c.nap && !c.solo && (
+      (c.revealedCall && workCtx.seat === c.deputy) ||
+      (!!c.call && (workCtx.hand || []).some((h: Card) => h.id === c.call.id))
     );
     if (amDeputySelf) {
-      const depFollow = guardCard(chooseDeputyCard(ctx));
+      const depFollow = guardCard(chooseDeputyCard(workCtx));
       if (depFollow) {
         ctx._selectedTacticId = 'DEPUTY_FOLLOW_SEQ';
         ctx._situationHash = c.suit === 'NT' ? 'DEPUTY_NT_FOLLOW' : 'DEPUTY_COLOR_FOLLOW';
@@ -3485,7 +3504,7 @@ export function chooseCardToPlay(ctx: any): Card | null {
   }
 
   // Consult opening book AFTER all hard tactical mandates & Deputy follow guards!
-  const bookCard = guardCard(lookupOpeningBook(ctx));
+  const bookCard = guardCard(lookupOpeningBook(workCtx));
   if (bookCard) {
     ctx._selectedTacticId = 'OPENING_BOOK';
     ctx._situationHash = 'OB';
@@ -3493,15 +3512,15 @@ export function chooseCardToPlay(ctx: any): Card | null {
     return bookCard;
   }
 
-  if (ctx.params?.enableTacticEngine !== false) {
+  if (workCtx.params?.enableTacticEngine !== false) {
     try {
-      const selection = selectTactic(ctx, ctx.params, ctx.experience);
+      const selection = selectTactic(workCtx, workCtx.params, workCtx.experience);
       if (selection) {
         ctx._selectedTacticId = selection.tactic?.id || 'UNIVERSAL';
-        ctx._situationHash = selection.situationHash || hashSituation(ctx);
+        ctx._situationHash = selection.situationHash || hashSituation(workCtx);
         ctx._prior = Number.isFinite(selection.prior) ? selection.prior : 0;
         if (selection.tactic && selection.tactic.id !== 'UNIVERSAL') {
-          const chosen = guardCard(executeTactic(selection.tactic.id, ctx));
+          const chosen = guardCard(executeTactic(selection.tactic.id, workCtx));
           if (chosen) return chosen;
         }
       }
@@ -3517,8 +3536,8 @@ export function chooseCardToPlay(ctx: any): Card | null {
     ctx._situationHash = 'FB';
     ctx._prior = 0;
   }
-  const fb = (!ctx.trick || ctx.trick.length === 0) ? chooseLeadByRole(ctx) : chooseFollowByRole(ctx);
-  return guardCard(fb) || enforceLeadRule(ctx, legal)[0];
+  const fb = (!workCtx.trick || workCtx.trick.length === 0) ? chooseLeadByRole(workCtx) : chooseFollowByRole(workCtx);
+  return guardCard(fb) || enforceLeadRule(workCtx, legal)[0] || legal[0];
 }
 
 // ==========================================
@@ -3755,6 +3774,16 @@ function fastRolloutChooseCard(
 
   // ---- LEAD PLAY ----
   if (trick.length === 0) {
+    if (
+      (!isNT && isNap && trickNo <= 5) ||
+      (isNT && !contract.solo && isDeputy && hasMightyInHand)
+    ) {
+      const guardCtx = extraCtx
+        ? { ...extraCtx, seat, hand, legal, trick, trickNo, contract, points, allianceKittyPoints, voids, seenIds }
+        : { seat, hand, trick, trickNo, contract, points, allianceKittyPoints, voids, seenIds };
+      legal = applyStrictLeadGuards(guardCtx, legal);
+      if (legal.length === 1) return legal[0];
+    }
     // All-take avoidance: lead a middle spot card so both face cards and low cards stay in hand
     if (avoidAllTake) {
       return chooseAllTakeMiddleCard(legal, contract, trickNo) || legal[0];
@@ -3942,6 +3971,19 @@ function fastRolloutChooseCard(
       }
     }
   }
+  const ledSuitGuard = trick[0]?.card?.suit;
+  const trickHasLedTwoGuard = trickNo >= 1 && !!ledSuitGuard && trick.some(t => t.card.suit === ledSuitGuard && t.card.rank === '2');
+  if (
+    trickHasLedTwoGuard ||
+    (!contract.solo && !contract.revealedCall && trickNo <= 7 && !isNap) ||
+    (isNT && !contract.solo && isDeputy && hasMightyInHand)
+  ) {
+    const guardCtx = extraCtx
+      ? { ...extraCtx, seat, hand, legal: pool, trick, trickNo, contract, points, allianceKittyPoints, voids, seenIds }
+      : { seat, hand, trick, trickNo, contract, points, allianceKittyPoints, voids, seenIds };
+    pool = applyStrictFollowGuards(guardCtx, pool);
+    if (pool.length === 1) return pool[0];
+  }
 
   const hasLedRollT = pool.some(c => c.suit === trick[0].card.suit);
   const curW = winningEntry(contract, trickNo, trick, !hasLedRollT)!;
@@ -4021,7 +4063,23 @@ function fastRolloutChooseCard(
   // Deputy 1st-round called-suit reveal in rollouts (respecting napStrongLeadHold & 4th/5th-seat 0-pt skip)
   if (onNapSide && !isNap && !contract.solo && !contract.revealedCall && contract.call && !avoidAllTake) {
     const callCardR = pool.find(c => c.id === contract.call!.id);
-    if (callCardR && trick[0]?.card?.suit === callCardR.suit) {
+    if (
+      callCardR &&
+      trick[0]?.card?.suit === callCardR.suit &&
+      !shouldSuppressDeputyRevealForStrictGuards({
+        ...(extraCtx || {}),
+        seat,
+        hand,
+        legal: pool,
+        trick,
+        trickNo,
+        contract,
+        points,
+        allianceKittyPoints,
+        voids,
+        seenIds,
+      }, pool, callCardR)
+    ) {
       const napStrongHoldR = isNapStrongLeadHold({
         seat,
         hand,
@@ -5140,6 +5198,14 @@ export function evaluatePlayShard(ctx: any): PlayShardResult {
     }
   }
 
+  playableLegal = isFollow
+    ? applyStrictFollowGuards(ctx, playableLegal, { postRestoreOnly: true })
+    : applyStrictLeadGuards({ ...ctx, legal: playableLegal }, playableLegal);
+  if (playableLegal.length <= 1) {
+    const id = playableLegal[0]?.id || baseLegal[0].id;
+    return { mode: 'forced', cardId: id, playableIds: [id] };
+  }
+
   const playableIds = playableLegal.map(c => c.id);
 
   const requestedMs = ctx.params?.maxThinkTimeMs ?? 900;
@@ -5366,21 +5432,18 @@ export function canDeclareWin(ctx: any): boolean {
     }
   }
 
-  const isNapSide = isViewerKnownNapSide(seat, seat, contract, hand);
-  const deputyVisible = !contract.solo && (contract.revealedCall || isNapSide);
-  const currentNapPts = points ? (points[contract.nap] || 0) + (deputyVisible && contract.deputy >= 0 ? (points[contract.deputy] || 0) : 0) : 0;
-  const currentAlliancePts = points ? points.reduce((sum: number, p: number, i: number) => sum + (i !== contract.nap && (!deputyVisible || i !== contract.deputy) ? p : 0), 0) + (allianceKittyPoints || 0) : 0;
   const remainingPoints = unseen.filter(c => FACE.includes(c.rank)).length;
-
-  if (isNapSide) {
-    const finalNapPts = currentNapPts + remainingPoints;
-    if (finalNapPts === 20 && contract.num < 20) return false;
-    if (!(finalNapPts >= contract.num && (contract.num === 20 || finalNapPts < 20))) return false;
-  } else {
-    const finalAlliancePts = currentAlliancePts + remainingPoints;
-    if (!(finalAlliancePts > 20 - contract.num)) return false;
-  }
-  return true;
+  return isPointsGuaranteedForDeclareWin({
+    round: Number(ctx.round) || 1,
+    mult: Number(ctx.mult) || 1,
+    matchScores: Array.isArray(ctx.matchScores) ? ctx.matchScores : [],
+    contract,
+    seat,
+    hand,
+    points: Array.isArray(points) ? points : [0, 0, 0, 0, 0],
+    allianceKittyPoints: Number(allianceKittyPoints) || 0,
+    remainingPoints,
+  });
 }
 
 // ==========================================
@@ -5866,6 +5929,8 @@ export function decideNextBid(
   const hasMightyCard = hand.some(c => c.id === '♠A');
   const appealRoleCount = heldJackSuits.length + (hasMightyCard ? 1 : 0);
 
+  const twoRoleAuctionAppeal = resolveBooleanSwitch({ params, ...(context || {}) }, '__TWO_ROLE_AUCTION_APPEAL', true);
+
   const planRoleAppealSequence = (
     targetSuitBase: BidSuit,
     baseProper: number,
@@ -5877,7 +5942,7 @@ export function decideNextBid(
 
     // Role-card auction appeals require holding 2+ role cards (e.g. two Jacks or Mighty + Jack).
     // Never initiate a single-Jack appeal sequence (e.g. thick ♦ + lone ♥J must not stand ♥ alone).
-    if (floorBid !== 13 || appealRoleCount < 2) {
+    if (!twoRoleAuctionAppeal || floorBid !== 13 || appealRoleCount < 2) {
       return { finalSuit, finalProper, sequence: [finalSuit] };
     }
 
@@ -6243,7 +6308,7 @@ export function decideNextBid(
 
   // Continue active multi-step ROLE_APPEAL chain cleanly before self-high PASS check
   const isMidRoleAppeal = !!(lastMyBid && (lastMyBid.intent === 'ROLE_APPEAL' || lastMyBid.action === 'ROLE_APPEAL'));
-  if (isMidRoleAppeal && floorBid === 13 && currentHigh.num <= 13 && appealRoleCount >= 2) {
+  if (twoRoleAuctionAppeal && isMidRoleAppeal && floorBid === 13 && currentHigh.num <= 13 && appealRoleCount >= 2) {
     const maxMySv = Math.max(...myPriorBids.map((b: any) => SV[b.suit] || 0));
     const bestCont = evaluateBestSuitBid(currentHigh.player === mySeat ? null : currentHigh);
     let contSuit: BidSuit | null = null;
@@ -6684,7 +6749,7 @@ export function decideNextBid(
             ? (ntControls >= 3 && ntVoidCount === 0)
             : (ntControls >= reqNtControls && (ntControls >= 3 || ntVoidCount <= 1));
       if (s4Playable && currentHigh.num <= s4Cap) {
-        if (currentHigh.num === 13 && floorBid === 13 && myPriorBids.length === 0 && heldJackSuits.length >= 1) {
+        if (twoRoleAuctionAppeal && currentHigh.num === 13 && floorBid === 13 && myPriorBids.length === 0 && heldJackSuits.length >= 1) {
           const validJ = heldJackSuits.find(j =>
             classifyAuctionBid({ minBid: floorBid, high: currentHigh }, mySeat, 13, j, null) === 'signal',
           );

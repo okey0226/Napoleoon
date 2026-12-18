@@ -167,7 +167,7 @@ export function ProfileView({
   };
 
   return (
-    <div className="relative min-h-[100dvh] overflow-x-hidden">
+    <div className="relative min-h-[100dvh] pb-[var(--safe-bottom)] pl-[var(--safe-left)] pr-[var(--safe-right)] overflow-x-hidden">
       {/* Ambient salon backdrop */}
       <div className="fixed inset-0 -z-10 pointer-events-none">
         {!bgFailed && (
@@ -189,7 +189,7 @@ export function ProfileView({
       </div>
 
       {/* Top HUD bar */}
-      <header className="sticky top-0 z-20 border-b border-[#e1bc70]/15 bg-[#061511]/85 backdrop-blur-md">
+      <header className="sticky top-0 z-20 pt-[var(--safe-top)] border-b border-[#e1bc70]/15 bg-[#061511]/85 backdrop-blur-md">
         <div className="max-w-2xl mx-auto px-4 sm:px-8 h-16 flex items-center justify-between gap-4">
           <button
             type="button"

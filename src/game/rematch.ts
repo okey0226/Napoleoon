@@ -8,6 +8,7 @@ export interface RematchMember {
   seat: number;
   connId: string | null;
   authUserId: string | null;
+  clientId?: string | null;
   username: string;
   rating: number;
   status: RematchMemberStatus;
@@ -19,6 +20,7 @@ export interface RematchGroup {
   sourceMatchId: string;
   mode: 'ranked' | 'friend';
   code: string | null;
+  chatGroupId?: string | null;
   hostSeat: number;
   members: RematchMember[];
   createdAt: number;
@@ -56,10 +58,12 @@ export interface CreateRematchGroupInput {
   sourceMatchId: string;
   mode: 'ranked' | 'friend';
   code: string | null;
+  chatGroupId?: string | null;
   seats: Array<{
     seat: number;
     connId: string | null;
     authUserId: string | null;
+    clientId?: string | null;
     username: string;
     rating: number;
     bot: boolean;
@@ -76,6 +80,7 @@ export function createRematchGroup(input: CreateRematchGroupInput): RematchGroup
       seat: s.seat,
       connId: s.connId,
       authUserId: s.authUserId,
+      clientId: s.clientId || null,
       username: s.username,
       rating: s.rating,
       status: 'pending' as RematchMemberStatus,
@@ -90,6 +95,7 @@ export function createRematchGroup(input: CreateRematchGroupInput): RematchGroup
     sourceMatchId: input.sourceMatchId,
     mode: input.mode,
     code: input.code || null,
+    chatGroupId: input.mode === 'friend' ? (input.chatGroupId ?? null) : null,
     hostSeat: firstConnected.seat,
     members,
     createdAt: now,

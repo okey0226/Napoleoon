@@ -34,7 +34,7 @@ export class ErrorBoundary extends Component<Props, State> {
       } catch {}
 
       return (
-        <div className="min-h-[100dvh] flex items-center justify-center p-6 bg-[#071914] text-[#edf3ed]">
+        <div className="min-h-[100dvh] flex items-center justify-center pt-[calc(1.5rem+var(--safe-top))] pb-[calc(1.5rem+var(--safe-bottom))] pl-[calc(1.5rem+var(--safe-left))] pr-[calc(1.5rem+var(--safe-right))] bg-[#071914] text-[#edf3ed]">
           <div className="w-full max-w-md p-6 rounded-xl border border-[#e1bc70]/40 bg-[#0d2720] shadow-2xl space-y-4">
             <h1 className="font-display text-2xl font-bold text-[#f4d78e]">エラーが発生しました</h1>
             <p className="text-sm text-[#cedad3] leading-relaxed">{friendly}</p>

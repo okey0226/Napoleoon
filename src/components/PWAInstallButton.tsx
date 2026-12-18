@@ -46,8 +46,8 @@ export function PWAInstallButton({ compact = false }: PWAInstallButtonProps) {
         </button>
 
         {showIOSGuide && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-            <div className="w-full max-w-sm rounded-2xl border border-[#e1bc70]/40 bg-[#081c16] p-5 text-[#edf4f0] shadow-2xl space-y-3">
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 pt-[calc(1rem+var(--safe-top))] pb-[calc(1rem+var(--safe-bottom))] pl-[calc(1rem+var(--safe-left))] pr-[calc(1rem+var(--safe-right))] backdrop-blur-sm">
+            <div className="w-full max-w-sm max-h-[min(90dvh,calc(100dvh-var(--safe-top)-var(--safe-bottom)-2rem))] overflow-y-auto emerald-scroll rounded-2xl border border-[#e1bc70]/40 bg-[#081c16] p-5 text-[#edf4f0] shadow-2xl space-y-3">
               <div className="flex items-center justify-between">
                 <h3 className="text-base font-bold text-[#f4d78e]">iPhone / iPad ホーム画面追加</h3>
                 <button

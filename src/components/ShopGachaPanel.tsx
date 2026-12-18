@@ -143,7 +143,6 @@ export function ShopGachaPanel({
     [wallet, guestLoadoutIds],
   );
 
-  const [stampFilter, setStampFilter] = useState<'all' | 'free' | 'owned' | 'unowned' | 'variants'>('all');
   const [confirmGachaOpen, setConfirmGachaOpen] = useState(false);
   const [gachaResult, setGachaResult] = useState<GachaCatalogItem | null>(null);
   const [wardrobeSlot, setWardrobeSlot] = useState<CosmeticSlot>('card_surface');
@@ -170,16 +169,6 @@ export function ShopGachaPanel({
   );
 
   const loadoutIds = isSignedIn ? effectiveWallet.stampLoadoutIds : guestLoadoutIds;
-
-  const allVariantItems = useMemo(() => getGachaItemsByCategory('stamp_variant'), []);
-  const ownedVariantItems = useMemo(
-    () => allVariantItems.filter(it => effectiveWallet.ownedItemIds.includes(it.id)),
-    [allVariantItems, effectiveWallet.ownedItemIds],
-  );
-  const unownedVariantItems = useMemo(
-    () => allVariantItems.filter(it => !effectiveWallet.ownedItemIds.includes(it.id)),
-    [allVariantItems, effectiveWallet.ownedItemIds],
-  );
 
   const handleMoveSlot = async (idx: number, dir: -1 | 1) => {
     if (loadoutLocked || busy) return;
@@ -516,149 +505,85 @@ export function ShopGachaPanel({
                   初期挨拶4種以外のスタンプ・差分はポイントガチャ（100pt）から獲得できます。
                 </p>
               </div>
-              <div className="flex flex-wrap gap-1.5 text-[11px]">
-                {(
-                  [
-                    ['all', 'すべて'],
-                    ['free', '初期無料(4)'],
-                    ['owned', '所持中'],
-                    ['unowned', '未所持'],
-                    ['variants', '差分'],
-                  ] as const
-                ).map(([key, label]) => (
-                  <button
-                    key={key}
-                    type="button"
-                    onClick={() => setStampFilter(key)}
-                    className={`min-h-[36px] px-2.5 py-1 rounded-lg border font-bold transition-colors cursor-pointer ${
-                      stampFilter === key
-                        ? 'border-[#e1bc70] bg-[#e1bc70]/20 text-[#f4d78e]'
-                        : 'border-white/12 bg-white/5 text-[#b5c7bd] hover:text-white'
-                    }`}
-                  >
-                    {label}
-                  </button>
-                ))}
+              <div className="flex flex-wrap gap-1.5 text-[11px]" data-testid="stamp-filter-tabs">
+                <button
+                  type="button"
+                  aria-pressed={true}
+                  className="min-h-[36px] px-2.5 py-1 rounded-lg border font-bold transition-colors border-[#e1bc70] bg-[#e1bc70]/20 text-[#f4d78e] cursor-pointer"
+                >
+                  すべて
+                </button>
               </div>
             </div>
 
-            {stampFilter === 'variants' ? (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {ownedVariantItems.map(item => {
-                  const equipped = loadoutIds.includes(item.id);
-                  return (
-                    <div key={item.id} className="p-3.5 rounded-xl border border-[#e1bc70]/35 bg-[#081a15] flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-3 min-w-0">
-                        <StampArtwork stampId={item.id} size="md" />
-                        <div className="min-w-0">
-                          <span className={`inline-block px-1.5 py-0.5 rounded border text-[9px] font-bold mb-1 ${RARITY_BADGE_STYLES[item.rarity]}`}>
-                            {GACHA_RARITY_LABELS[item.rarity]}
-                          </span>
-                          <div className="text-xs font-bold text-white truncate">{item.name}</div>
-                          <div className="text-[10px] text-[#9eb2a7] truncate">{item.description}</div>
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        disabled={loadoutLocked || busy || equipped}
-                        onClick={() => void handleAddToLoadout(item.id)}
-                        className={`min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-bold shrink-0 cursor-pointer ${
-                          equipped
-                            ? 'border border-[#83e3b4]/40 bg-[#103328] text-[#83e3b4]'
-                            : 'bg-[#e1bc70] text-[#0c2019] hover:bg-[#edd08b] disabled:opacity-45'
-                        }`}
-                      >
-                        {equipped ? '装備中' : '枠に追加'}
-                      </button>
-                    </div>
-                  );
-                })}
-                {unownedVariantItems.map(item => (
-                  <div
-                    key={item.id}
-                    data-testid={`unowned-stamp-${item.id}`}
-                    className="p-3.5 rounded-xl border border-white/10 bg-[#071511]/85 flex items-center justify-center min-h-[72px]"
-                  >
-                    <span className="text-sm font-bold tracking-widest text-[#8ea59a]">？？？</span>
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {SHOP_STAMPS.filter(entry => {
-                  const owned = isStampIdOwnedByWallet(effectiveWallet, entry.stamp.id);
-                  if (stampFilter === 'free') return entry.isStarterFree;
-                  if (stampFilter === 'owned') return owned;
-                  if (stampFilter === 'unowned') return !owned;
-                  return true;
-                }).map(entry => {
-                  const { stamp, isStarterFree } = entry;
-                  const owned = isStampIdOwnedByWallet(effectiveWallet, stamp.id);
-                  if (!owned) {
-                    return (
-                      <div
-                        key={stamp.id}
-                        data-testid={`unowned-stamp-${stamp.id}`}
-                        className="p-3.5 rounded-xl border border-white/10 bg-[#071511]/85 flex items-center justify-center min-h-[72px]"
-                      >
-                        <span className="text-sm font-bold tracking-widest text-[#8ea59a]">？？？</span>
-                      </div>
-                    );
-                  }
-                  const equipped = loadoutIds.includes(stamp.id);
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3" data-testid="stamp-catalog-grid">
+              {SHOP_STAMPS.map(entry => {
+                const { stamp, isStarterFree } = entry;
+                const owned = isStampIdOwnedByWallet(effectiveWallet, stamp.id);
+                if (!owned) {
                   return (
                     <div
                       key={stamp.id}
-                      data-testid={`shop-stamp-${stamp.id}`}
-                      className="p-3.5 rounded-xl border border-[#83e3b4]/30 bg-[#081a15]/95 flex items-center justify-between gap-3"
+                      data-testid={`unowned-stamp-${stamp.id}`}
+                      className="p-3.5 rounded-xl border border-white/10 bg-[#071511]/85 flex items-center justify-center min-h-[72px]"
                     >
-                      <div className="flex items-center gap-3 min-w-0">
-                        <StampArtwork stampId={stamp.id} size="md" />
-                        <div className="min-w-0">
-                          <div className="text-xs sm:text-sm font-bold text-white truncate">{stamp.text}</div>
-                          <div className="flex flex-wrap items-center gap-1.5 mt-1 text-[10px]">
-                            {isStarterFree ? (
-                              <span className="px-1.5 py-0.5 rounded bg-[#143d2f] text-[#83e3b4] font-bold">初期無料</span>
-                            ) : (
-                              <span className="px-1.5 py-0.5 rounded bg-[#143d2f] text-[#83e3b4] font-bold">ガチャ獲得済み</span>
-                            )}
-                            {stamp.isTaunt && (
-                              <span className="text-[#ffaf99]">煽り系</span>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="shrink-0">
-                        <button
-                          type="button"
-                          disabled={loadoutLocked || busy || equipped}
-                          data-testid={`equip-stamp-${stamp.id}`}
-                          onClick={() => void handleAddToLoadout(stamp.id)}
-                          className={`min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-bold inline-flex items-center gap-1 cursor-pointer ${
-                            equipped
-                              ? 'border border-[#83e3b4]/45 bg-[#0f3428] text-[#83e3b4]'
-                              : 'border border-[#e1bc70]/50 bg-[#142d23] text-[#f4d78e] hover:bg-[#1b3d30] disabled:opacity-40'
-                          }`}
-                        >
-                          {equipped ? (
-                            <>
-                              <Check className="w-3.5 h-3.5" />
-                              装備中
-                            </>
-                          ) : (
-                            <>
-                              <Plus className="w-3.5 h-3.5" />
-                              枠に追加
-                            </>
-                          )}
-                        </button>
-                      </div>
+                      <span className="text-sm font-bold tracking-widest text-[#8ea59a]">？？？</span>
                     </div>
                   );
-                })}
-              </div>
-            )}
+                }
+                const equipped = loadoutIds.includes(stamp.id);
+                return (
+                  <div
+                    key={stamp.id}
+                    data-testid={`shop-stamp-${stamp.id}`}
+                    className="p-3.5 rounded-xl border border-[#83e3b4]/30 bg-[#081a15]/95 flex items-center justify-between gap-3"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <StampArtwork stampId={stamp.id} size="md" />
+                      <div className="min-w-0">
+                        <div className="text-xs sm:text-sm font-bold text-white truncate">{stamp.text}</div>
+                        <div className="flex flex-wrap items-center gap-1.5 mt-1 text-[10px]">
+                          {isStarterFree ? (
+                            <span className="px-1.5 py-0.5 rounded bg-[#143d2f] text-[#83e3b4] font-bold">初期無料</span>
+                          ) : (
+                            <span className="px-1.5 py-0.5 rounded bg-[#143d2f] text-[#83e3b4] font-bold">ガチャ獲得済み</span>
+                          )}
+                          {stamp.isTaunt && (
+                            <span className="text-[#ffaf99]">煽り系</span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="shrink-0">
+                      <button
+                        type="button"
+                        disabled={loadoutLocked || busy || equipped}
+                        data-testid={`equip-stamp-${stamp.id}`}
+                        onClick={() => void handleAddToLoadout(stamp.id)}
+                        className={`min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-bold inline-flex items-center gap-1 cursor-pointer ${
+                          equipped
+                            ? 'border border-[#83e3b4]/45 bg-[#0f3428] text-[#83e3b4]'
+                            : 'border border-[#e1bc70]/50 bg-[#142d23] text-[#f4d78e] hover:bg-[#1b3d30] disabled:opacity-40'
+                        }`}
+                      >
+                        {equipped ? (
+                          <>
+                            <Check className="w-3.5 h-3.5" />
+                            装備中
+                          </>
+                        ) : (
+                          <>
+                            <Plus className="w-3.5 h-3.5" />
+                            枠に追加
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           </section>
         </div>
       )}
@@ -905,12 +830,12 @@ export function ShopGachaPanel({
         <div
           role="dialog"
           aria-modal="true"
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center pt-[calc(1rem+var(--safe-top))] pb-[calc(1rem+var(--safe-bottom))] pl-[calc(1rem+var(--safe-left))] pr-[calc(1rem+var(--safe-right))]"
           onClick={() => !busy && setConfirmGachaOpen(false)}
         >
           <div
             onClick={e => e.stopPropagation()}
-            className="w-full max-w-sm rounded-2xl border border-[#e1bc70]/50 bg-[#0b231c] p-5 text-center space-y-4 shadow-2xl"
+            className="w-full max-w-sm max-h-[min(90dvh,calc(100dvh-var(--safe-top)-var(--safe-bottom)-2rem))] overflow-y-auto emerald-scroll rounded-2xl border border-[#e1bc70]/50 bg-[#0b231c] p-5 text-center space-y-4 shadow-2xl"
           >
             <h4 className="font-display text-lg font-bold text-white">ポイントガチャを実行</h4>
             <p className="text-xs text-[#dce7e1] leading-relaxed">
@@ -947,12 +872,12 @@ export function ShopGachaPanel({
           role="dialog"
           aria-modal="true"
           data-testid="gacha-result-modal"
-          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center pt-[calc(1rem+var(--safe-top))] pb-[calc(1rem+var(--safe-bottom))] pl-[calc(1rem+var(--safe-left))] pr-[calc(1rem+var(--safe-right))]"
           onClick={() => setGachaResult(null)}
         >
           <div
             onClick={e => e.stopPropagation()}
-            className="w-full max-w-sm rounded-2xl border-2 border-[#e1bc70] bg-[#0b231c] p-6 text-center space-y-4 shadow-[0_24px_60px_rgba(0,0,0,0.85)]"
+            className="w-full max-w-sm max-h-[min(90dvh,calc(100dvh-var(--safe-top)-var(--safe-bottom)-2rem))] overflow-y-auto emerald-scroll rounded-2xl border-2 border-[#e1bc70] bg-[#0b231c] p-6 text-center space-y-4 shadow-[0_24px_60px_rgba(0,0,0,0.85)]"
           >
             <span className={`inline-block px-2.5 py-0.5 rounded border text-xs font-bold ${RARITY_BADGE_STYLES[gachaResult.rarity]}`}>
               {GACHA_RARITY_LABELS[gachaResult.rarity]} · {GACHA_CATEGORY_LABELS[gachaResult.category]}

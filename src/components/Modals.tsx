@@ -48,7 +48,7 @@ export function RulesModal({ open, onClose }: RulesModalProps) {
   if (!open) return null;
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center pt-[calc(1rem+var(--safe-top))] pb-[calc(1rem+var(--safe-bottom))] pl-[calc(1rem+var(--safe-left))] pr-[calc(1rem+var(--safe-right))]"
       role="dialog"
       aria-modal="true"
       aria-labelledby="rules-title"
@@ -56,7 +56,7 @@ export function RulesModal({ open, onClose }: RulesModalProps) {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="game-panel-surface w-full max-w-2xl max-h-[86dvh] flex flex-col rounded-2xl border border-[#e1bc70]/40 text-[#edf3ed] overflow-hidden">
+      <div className="game-panel-surface w-full max-w-2xl max-h-[min(86dvh,calc(100dvh-var(--safe-top)-var(--safe-bottom)-2rem))] flex flex-col rounded-2xl border border-[#e1bc70]/40 text-[#edf3ed] overflow-hidden">
         <div className="flex items-center justify-between px-6 py-4 border-b border-[#e1bc70]/20 bg-[#071813]/70">
           <div className="flex items-center gap-2.5">
             <BookOpen className="w-5 h-5 text-[#e1bc70]" />
@@ -141,7 +141,7 @@ export function GameLogModal({ open, logs, onClose }: GameLogModalProps) {
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center pt-[calc(1rem+var(--safe-top))] pb-[calc(1rem+var(--safe-bottom))] pl-[calc(1rem+var(--safe-left))] pr-[calc(1rem+var(--safe-right))]"
       role="dialog"
       aria-modal="true"
       aria-labelledby="log-modal-title"
@@ -149,7 +149,7 @@ export function GameLogModal({ open, logs, onClose }: GameLogModalProps) {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="game-panel-surface w-full max-w-lg max-h-[82dvh] flex flex-col rounded-2xl border border-[#e1bc70]/40 text-[#edf3ed] overflow-hidden">
+      <div className="game-panel-surface w-full max-w-lg max-h-[min(82dvh,calc(100dvh-var(--safe-top)-var(--safe-bottom)-2rem))] flex flex-col rounded-2xl border border-[#e1bc70]/40 text-[#edf3ed] overflow-hidden">
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-[#e1bc70]/20 bg-[#071813]/70">
           <h2 id="log-modal-title" className="font-display text-xl font-bold text-white">
             対局ログ ({logs.length})

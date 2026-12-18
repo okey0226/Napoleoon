@@ -1997,7 +1997,8 @@ export function visibleDiscardedKitty(
 
 export interface AuctionConditioningInput {
   napSeat?: number;
-  bidHistory?: Array<{ seat?: number; player?: number; num?: number; suit?: string; action?: string; intent?: string; signal?: boolean }>;
+  round?: number;
+  bidHistory?: Array<{ seat?: number; player?: number; num?: number; suit?: string; action?: string; intent?: string; signal?: boolean; round?: number }>;
   receivedSignals?: BidSignalInfo[];
 }
 
@@ -2154,10 +2155,14 @@ export function dealAuctionConditionedFourHands(
     if (s < 0 || s > 4 || s === napSeat) return -1;
     return (s - napSeat + 5) % 5 - 1; // 0..3
   };
-  const roleAppeals = extractAuctionRoleAppeals(conditioning?.bidHistory || [], napSeat);
+  const condRound = typeof conditioning?.round === 'number' ? conditioning.round : undefined;
+  const conditionedBids = (conditioning?.bidHistory || []).filter((b: any) =>
+    !(condRound !== undefined && b?.round !== undefined && b.round !== condRound),
+  );
+  const roleAppeals = extractAuctionRoleAppeals(conditionedBids, napSeat, condRound);
 
   // Ingest bidHistory if available
-  for (const b of conditioning?.bidHistory || []) {
+  for (const b of conditionedBids) {
     const bs = typeof b?.seat === 'number' ? b.seat : (typeof b?.player === 'number' ? b.player : -1);
     const slot = seatToOppSlot(bs);
     if (slot < 0) continue;
@@ -2291,12 +2296,16 @@ export function dealAuctionConditionedFourHands(
     const sw = suitWeights[slot];
     while (cap[slot] > 0 && pool.length > 0) {
       let tot = 0;
-      for (let j = 0; j < pool.length; j++) tot += sw[pool[j].suit];
-      let r = rng() * tot;
+      for (let j = 0; j < pool.length; j++) tot += sw[pool[j].suit] || 0;
       let pickIdx = pool.length - 1;
-      for (let j = 0; j < pool.length; j++) {
-        r -= sw[pool[j].suit];
-        if (r <= 0) { pickIdx = j; break; }
+      if (tot > 0) {
+        let r = rng() * tot;
+        for (let j = 0; j < pool.length; j++) {
+          r -= sw[pool[j].suit] || 0;
+          if (r <= 0) { pickIdx = j; break; }
+        }
+      } else {
+        pickIdx = Math.floor(rng() * pool.length);
       }
       hands[slot].push(pool[pickIdx]);
       cap[slot]--;

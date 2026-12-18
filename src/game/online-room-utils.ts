@@ -71,6 +71,7 @@ export interface FriendRoomRemovalResult<T extends FriendRoomLike> {
   code: string;
   room: T | null;
   deleted: boolean;
+  deletedChatGroupId?: string | null;
 }
 
 export function extractActionCardId(cardArg: unknown): string | null {
@@ -147,6 +148,7 @@ export interface FriendRoomGraceLike<P extends FriendRoomPlayerLike = FriendRoom
   host: string;
   players: P[];
   updatedAt?: number;
+  chatGroupId?: string | null;
 }
 
 export function removeConnFromRooms<T extends FriendRoomLike>(
@@ -160,7 +162,12 @@ export function removeConnFromRooms<T extends FriendRoomLike>(
     room.players = room.players.filter(p => p.id !== connId);
     if (room.players.length === 0) {
       rooms.delete(code);
-      affected.push({ code, room: null, deleted: true });
+      affected.push({
+        code,
+        room: null,
+        deleted: true,
+        deletedChatGroupId: (room as FriendRoomGraceLike).chatGroupId ?? null,
+      });
       continue;
     }
     if (room.host === connId || !room.players.some(p => p.id === room.host)) {
@@ -261,7 +268,12 @@ export function pruneExpiredFriendRooms<T extends FriendRoomGraceLike>(
     );
     if (room.players.length === 0) {
       rooms.delete(code);
-      affected.push({ code, room: null, deleted: true });
+      affected.push({
+        code,
+        room: null,
+        deleted: true,
+        deletedChatGroupId: room.chatGroupId ?? null,
+      });
       continue;
     }
     if (!room.players.some(p => p.id === room.host)) {

@@ -130,7 +130,7 @@ export function StrategyLabView({ onBack, onWeightsUpdated }: StrategyLabViewPro
   const activeMeta = LAB_DEPARTMENTS.find(d => d.id === activeDept) || LAB_DEPARTMENTS[0];
 
   return (
-    <div className="min-h-[100dvh] px-4 sm:px-8 py-6 max-w-5xl mx-auto">
+    <div className="min-h-[100dvh] pt-[calc(1.5rem+var(--safe-top))] pb-[calc(1.5rem+var(--safe-bottom))] pl-[calc(1rem+var(--safe-left))] pr-[calc(1rem+var(--safe-right))] sm:pl-[calc(2rem+var(--safe-left))] sm:pr-[calc(2rem+var(--safe-right))] max-w-5xl mx-auto">
       <div className="flex items-center justify-between gap-4 mb-5">
         <button
           type="button"
