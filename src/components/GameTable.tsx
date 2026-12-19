@@ -88,6 +88,8 @@ import {
   classifyAuctionBid,
   extractActionCardId,
   isAuctionBidLocked,
+  resolveFriendSeatReadyDisplay,
+  type FriendNextRoundReadyView,
 } from '../game/online-room-utils.ts';
 import {
   computeComAbandonRatingChange,
@@ -141,6 +143,11 @@ import {
   countUnreadFriendChatMessages,
   type FriendChatMessage,
 } from '../utils/friendChat.ts';
+import {
+  canConfirmPendingDeclaration,
+  shouldRequireDeclarationConfirm,
+  type PendingAuctionDeclaration,
+} from '../utils/auctionConfirm.ts';
 
 export interface EquippedTableCosmetics {
   victoryMotionId?: string | null;
@@ -648,6 +655,11 @@ export function GameTable({
   });
   const [bidNum, setBidNum] = useState<number>(13);
   const [bidSuit, setBidSuit] = useState<BidSuit>('♠');
+  const [pendingConfirmBid, setPendingConfirmBid] = useState<PendingAuctionDeclaration | null>(null);
+  const auctionSubmitBtnRef = useRef<HTMLButtonElement | null>(null);
+  const confirmCancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const confirmDialogWasOpenRef = useRef<boolean>(false);
+  const confirmSubmitGuardRef = useRef<boolean>(false);
   const [discardSet, setDiscardSet] = useState<Set<string>>(new Set());
   const [callSuit, setCallSuit] = useState<Suit>('♠');
   const [callRank, setCallRank] = useState<Rank>('A');
@@ -781,6 +793,7 @@ export function GameTable({
         appeal: s.appeal,
         appealInfo: s.appealInfo || '',
         allLastConfirm: (s.allLastConfirm || null) as AllLastConfirmState | null,
+        nextRoundReady: (s.nextRoundReady || null) as FriendNextRoundReadyView | null,
         voids: (Array.isArray(s.voids) ? s.voids : [{}, {}, {}, {}, {}]) as Array<Record<string, boolean>>,
         contract: s.contract,
         trick: (s.trick || []) as Array<{ seat: number; card: Card }>,
@@ -834,6 +847,7 @@ export function GameTable({
         appeal: null,
         appealInfo: '',
         allLastConfirm: null as AllLastConfirmState | null,
+        nextRoundReady: null as FriendNextRoundReadyView | null,
         voids: [{}, {}, {}, {}, {}] as Array<Record<string, boolean>>,
         contract: null,
         trick: [] as Array<{ seat: number; card: Card }>,
@@ -910,6 +924,7 @@ export function GameTable({
       appeal: comState.appeal,
       appealInfo: comState.appeal?.info || '',
       allLastConfirm: comState.allLastConfirm,
+      nextRoundReady: null as FriendNextRoundReadyView | null,
       voids: comState.voids.map(v => ({ ...v })),
       contract: c
         ? buildViewerSafeContract({
@@ -1227,6 +1242,97 @@ export function GameTable({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [resultDetailOpen]);
+
+  const auctionConfirmDealKey = `${viewState.round}:${viewState.dealSeq}:${viewState.playoff ? 1 : 0}`;
+  const myLastRoundAuctionBid = useMemo(() => {
+    const bids = (viewState.bidHistory || []).filter(
+      (b: any) => b.round === viewState.round && Number(b.num) >= 13 && b.seat === mySeat,
+    );
+    return bids.length > 0 ? bids[bids.length - 1] : null;
+  }, [viewState.bidHistory, viewState.round, mySeat]);
+
+  const cancelPendingConfirmBid = useCallback(() => {
+    setPendingConfirmBid(null);
+  }, []);
+
+  const executeConfirmedPendingBid = useCallback(() => {
+    if (confirmSubmitGuardRef.current || !pendingConfirmBid) return;
+    const stillValid = canConfirmPendingDeclaration(pendingConfirmBid, {
+      phase: viewState.phase,
+      dealKey: auctionConfirmDealKey,
+      auction: viewState.auction,
+      mySeat,
+      myLastRoundBid: myLastRoundAuctionBid,
+    });
+    if (!stillValid) {
+      setPendingConfirmBid(null);
+      return;
+    }
+    if (Date.now() < bidLockUntilMs) return;
+    const target = pendingConfirmBid;
+    confirmSubmitGuardRef.current = true;
+    setPendingConfirmBid(null);
+    sendAction({ type: 'bid', num: target.num, suit: target.suit, solo: false });
+  }, [
+    pendingConfirmBid,
+    viewState.phase,
+    viewState.auction,
+    auctionConfirmDealKey,
+    mySeat,
+    myLastRoundAuctionBid,
+    bidLockUntilMs,
+  ]);
+
+  // Auto-close confirmation dialog if auction ends, supersedes the pending bid, or player approves
+  useEffect(() => {
+    if (!pendingConfirmBid) {
+      confirmSubmitGuardRef.current = false;
+      return;
+    }
+    const stillValid = canConfirmPendingDeclaration(pendingConfirmBid, {
+      phase: viewState.phase,
+      dealKey: auctionConfirmDealKey,
+      auction: viewState.auction,
+      mySeat,
+      myLastRoundBid: myLastRoundAuctionBid,
+    });
+    if (!stillValid) {
+      setPendingConfirmBid(null);
+    }
+  }, [
+    pendingConfirmBid,
+    viewState.phase,
+    viewState.auction,
+    auctionConfirmDealKey,
+    mySeat,
+    myLastRoundAuctionBid,
+  ]);
+
+  // Manage Escape key and focus entry/restoration for 16+ bid confirmation dialog
+  useEffect(() => {
+    if (pendingConfirmBid) {
+      if (!confirmDialogWasOpenRef.current) {
+        confirmDialogWasOpenRef.current = true;
+        requestAnimationFrame(() => {
+          confirmCancelBtnRef.current?.focus();
+        });
+      }
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          cancelPendingConfirmBid();
+        }
+      };
+      window.addEventListener('keydown', onKeyDown);
+      return () => window.removeEventListener('keydown', onKeyDown);
+    }
+    if (confirmDialogWasOpenRef.current) {
+      confirmDialogWasOpenRef.current = false;
+      requestAnimationFrame(() => {
+        auctionSubmitBtnRef.current?.focus();
+      });
+    }
+  }, [pendingConfirmBid, cancelPendingConfirmBid]);
 
   // COM Simultaneous Independent Auction Timers (non-sequential, organic timing)
   const latestComStateRef = useRef(comState);
@@ -2500,14 +2606,20 @@ export function GameTable({
           const cid = selectedPlayCardId;
           setSelectedPlayCardId(null);
           sendAction({ type: 'play', card: cid });
-        } else if (viewState.phase === 'round-result') {
+        } else if (
+          viewState.phase === 'round-result' &&
+          !resultDetailOpen &&
+          !peakRankingOpen &&
+          !confirmLeaveOpen &&
+          !(e.target instanceof HTMLButtonElement)
+        ) {
           sendAction({ type: 'next-round' });
         }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [peakRankingOpen, confirmLeaveOpen, trackerOpen, stampMenuOpen, selectedPlayCardId, viewState.phase, viewState.activeSeat, mySeat]);
+  }, [peakRankingOpen, confirmLeaveOpen, resultDetailOpen, trackerOpen, stampMenuOpen, selectedPlayCardId, viewState.phase, viewState.activeSeat, mySeat]);
 
   const comAbandonOutcome = useMemo(
     () => computeComAbandonRatingChange(comState.matchScores, 0),
@@ -3607,10 +3719,21 @@ export function GameTable({
 
                       <div className="flex flex-wrap gap-2 justify-center items-center">
                         <button
+                          ref={auctionSubmitBtnRef}
                           type="button"
                           data-testid="auction-bid-submit"
                           disabled={!canPlaceBid}
-                          onClick={() => sendAction({ type: 'bid', num: bidNum, suit: bidSuit, solo: false })}
+                          onClick={() => {
+                            if (shouldRequireDeclarationConfirm(bidNum, bidKind)) {
+                              setPendingConfirmBid({
+                                num: bidNum,
+                                suit: bidSuit,
+                                dealKey: auctionConfirmDealKey,
+                              });
+                              return;
+                            }
+                            sendAction({ type: 'bid', num: bidNum, suit: bidSuit, solo: false });
+                          }}
                           className={`min-h-[40px] sm:min-h-[44px] flex-1 sm:flex-initial px-4 py-2 rounded-lg disabled:opacity-40 disabled:cursor-not-allowed font-bold text-xs whitespace-nowrap cursor-pointer ${
                             !myApproved && isAppealSubBid
                               ? 'bg-[#255946] hover:bg-[#2e6b54] border border-[#83e3b4]/60 text-[#e4fbf0]'
@@ -3673,6 +3796,68 @@ export function GameTable({
             })()}
           </div>
         )}
+
+        {/* 16+ Auction Declaration Confirmation Dialog */}
+        {pendingConfirmBid && (() => {
+          const isConfirmCoolingDown = bidLockUntilMs > bidLockNow;
+          const canConfirmNow =
+            !isConfirmCoolingDown &&
+            canConfirmPendingDeclaration(pendingConfirmBid, {
+              phase: viewState.phase,
+              dealKey: auctionConfirmDealKey,
+              auction: viewState.auction,
+              mySeat,
+              myLastRoundBid: myLastRoundAuctionBid,
+            });
+          return (
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="auction-bid-confirm-title"
+              data-testid="auction-bid-confirm-dialog"
+              onClick={e => {
+                if (e.target === e.currentTarget) cancelPendingConfirmBid();
+              }}
+              className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-start sm:items-center justify-center pt-[calc(14dvh+var(--safe-top))] sm:pt-[calc(1rem+var(--safe-top))] pb-[calc(1rem+var(--safe-bottom))] pl-[calc(1rem+var(--safe-left))] pr-[calc(1rem+var(--safe-right))]"
+            >
+              <div className="w-full max-w-sm rounded-2xl border border-[#e1bc70]/45 bg-[#091c17] text-[#edf3ed] p-5 shadow-2xl text-center">
+                <div
+                  data-testid="auction-bid-confirm-value"
+                  className="font-mono-num text-3xl sm:text-4xl font-extrabold text-[#ffe39c] tracking-tight leading-none whitespace-nowrap"
+                >
+                  {pendingConfirmBid.num}
+                  {pendingConfirmBid.suit}
+                </div>
+                <h2 id="auction-bid-confirm-title" className="mt-3 text-base sm:text-lg font-bold text-white">
+                  {pendingConfirmBid.num}
+                  {pendingConfirmBid.suit}で立ちますか？
+                </h2>
+                <div className="mt-5 grid grid-cols-2 gap-2.5">
+                  <button
+                    ref={confirmCancelBtnRef}
+                    type="button"
+                    data-testid="auction-bid-confirm-cancel"
+                    onClick={cancelPendingConfirmBid}
+                    className="min-h-[44px] px-3 py-2 rounded-xl border border-white/20 bg-[#112e26] hover:bg-[#173c32] text-sm font-bold text-white cursor-pointer"
+                  >
+                    戻る
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="auction-bid-confirm-submit"
+                    disabled={!canConfirmNow}
+                    onClick={executeConfirmedPendingBid}
+                    className={`min-h-[44px] px-2.5 py-2 rounded-xl bg-[#e1bc70] hover:bg-[#edd08b] disabled:opacity-45 disabled:cursor-not-allowed font-bold text-[#0c2019] cursor-pointer leading-tight ${
+                      isConfirmCoolingDown ? 'text-[11px] sm:text-xs' : 'text-sm whitespace-nowrap'
+                    }`}
+                  >
+                    {isConfirmCoolingDown ? '他家宣言直後（1秒待機）' : 'この宣言で立つ'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
 
         {viewState.phase === 'discard' && viewState.activeSeat === mySeat && (
           <div className="absolute z-30 bottom-[10%] sm:bottom-[10%] left-1/2 -translate-x-1/2 w-[min(420px,94%)] p-3 sm:p-3.5 rounded-xl border border-[#e1bc70]/45 bg-[#091c17] text-center shadow-2xl">
@@ -4196,53 +4381,85 @@ export function GameTable({
                   })()}
 
                   <div className="mt-4 space-y-1.5">
-                    {viewState.players
-                      .map((pl, idx) => {
-                        const isNapSeat = viewState.result.nap === idx;
-                        const isDepSeat = !viewState.result.solo && viewState.result.deputy === idx;
-                        return {
-                          idx,
-                          name: pl.name,
-                          roleTag: isNapSeat ? 'NAP' : isDepSeat ? '副官' : '連合',
-                          roleClass: isNapSeat
-                            ? 'text-[#f4d78e]'
-                            : isDepSeat
-                              ? 'text-[#83e3b4]'
-                              : 'text-[#8da79a]',
-                          total: Number(viewState.result.matchScores[idx] ?? 0),
-                          delta: Array.isArray(viewState.result.scoreChanges)
-                            ? (typeof viewState.result.scoreChanges[idx] === 'number'
-                              ? viewState.result.scoreChanges[idx]
-                              : viewState.result.scoreChanges[idx]?.delta ?? 0)
-                            : 0,
-                          placement: Array.isArray(viewState.result.placements) && typeof viewState.result.placements[idx] === 'number'
-                            ? viewState.result.placements[idx]
-                            : null,
-                        };
-                      })
-                      .sort((a: { total: number }, b: { total: number }) => b.total - a.total)
-                      .map((row: { idx: number; name: string; roleTag: string; roleClass: string; total: number; delta: number; placement: number | null }, rank: number) => (
-                        <div
-                          key={row.idx}
-                          className={`px-3 py-2 rounded-lg text-xs ${
-                            row.idx === mySeat ? 'bg-[#123429] border border-[#e1bc70]/35' : 'bg-[#081914]'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-2 min-w-0">
-                              <span className="font-mono-num tabular-nums font-bold text-[#e1bc70]">{row.placement ?? (rank + 1)}位</span>
-                              <span className="font-semibold text-white truncate">{row.name}</span>
-                              <span className={`shrink-0 text-[10px] font-bold ${row.roleClass}`}>{row.roleTag}</span>
+                    {(() => {
+                      const friendNextReady =
+                        mode === 'online' && onlineSession?.mode === 'friend'
+                          ? viewState.nextRoundReady
+                          : null;
+                      return viewState.players
+                        .map((pl, idx) => {
+                          const isNapSeat = viewState.result.nap === idx;
+                          const isDepSeat = !viewState.result.solo && viewState.result.deputy === idx;
+                          return {
+                            idx,
+                            name: pl.name,
+                            player: pl,
+                            roleTag: isNapSeat ? 'NAP' : isDepSeat ? '副官' : '連合',
+                            roleClass: isNapSeat
+                              ? 'text-[#f4d78e]'
+                              : isDepSeat
+                                ? 'text-[#83e3b4]'
+                                : 'text-[#8da79a]',
+                            total: Number(viewState.result.matchScores[idx] ?? 0),
+                            delta: Array.isArray(viewState.result.scoreChanges)
+                              ? (typeof viewState.result.scoreChanges[idx] === 'number'
+                                ? viewState.result.scoreChanges[idx]
+                                : viewState.result.scoreChanges[idx]?.delta ?? 0)
+                              : 0,
+                            placement: Array.isArray(viewState.result.placements) && typeof viewState.result.placements[idx] === 'number'
+                              ? viewState.result.placements[idx]
+                              : null,
+                          };
+                        })
+                        .sort((a: { total: number }, b: { total: number }) => b.total - a.total)
+                        .map((row: { idx: number; name: string; player: (typeof viewState.players)[number]; roleTag: string; roleClass: string; total: number; delta: number; placement: number | null }, rank: number) => {
+                          const seatBadge = friendNextReady
+                            ? resolveFriendSeatReadyDisplay(row.player, Boolean(friendNextReady.ready?.[row.idx]))
+                            : null;
+                          const badgeCls =
+                            seatBadge?.kind === 'ready'
+                              ? 'border-[#83e3b4]/50 bg-[#0f3529] text-[#a3f4cb]'
+                              : seatBadge?.kind === 'waiting'
+                                ? 'border-[#e1bc70]/40 bg-[#251f0e] text-[#f4d78e]'
+                                : seatBadge?.kind === 'disconnected-waiting'
+                                  ? 'border-[#ff8b7b]/50 bg-[#3a1916] text-[#ffb4a8]'
+                                  : seatBadge?.kind === 'disconnected-ready'
+                                    ? 'border-[#83e3b4]/40 bg-[#102c23] text-[#9eecc4]'
+                                    : seatBadge?.kind === 'bot'
+                                      ? 'border-white/15 bg-white/5 text-[#8ea59a]'
+                                      : 'border-white/10 bg-white/5 text-[#6d8277]';
+                          return (
+                            <div
+                              key={row.idx}
+                              className={`px-3 py-2 rounded-lg text-xs ${
+                                row.idx === mySeat ? 'bg-[#123429] border border-[#e1bc70]/35' : 'bg-[#081914]'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+                                  <span className="font-mono-num tabular-nums font-bold text-[#e1bc70] shrink-0">{row.placement ?? (rank + 1)}位</span>
+                                  <span className="font-semibold text-white truncate">{row.name}</span>
+                                  <span className={`shrink-0 text-[10px] font-bold ${row.roleClass}`}>{row.roleTag}</span>
+                                  {seatBadge && (
+                                    <span
+                                      data-testid={`next-round-seat-status-${row.idx}`}
+                                      className={`shrink-0 px-1.5 py-0.5 rounded border text-[10px] font-semibold whitespace-nowrap ${badgeCls}`}
+                                    >
+                                      {seatBadge.label}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-2.5 sm:gap-3 font-mono-num tabular-nums shrink-0">
+                                  <span className={row.delta >= 0 ? 'text-[#83e3b4]' : 'text-[#ff9e82]'}>
+                                    {row.delta >= 0 ? `+${row.delta}` : row.delta}
+                                  </span>
+                                  <strong className="text-white w-9 sm:w-10 text-right">{row.total}</strong>
+                                </div>
+                              </div>
                             </div>
-                            <div className="flex items-center gap-3 font-mono-num tabular-nums shrink-0">
-                              <span className={row.delta >= 0 ? 'text-[#83e3b4]' : 'text-[#ff9e82]'}>
-                                {row.delta >= 0 ? `+${row.delta}` : row.delta}
-                              </span>
-                              <strong className="text-white w-10 text-right">{row.total}</strong>
-                            </div>
-                          </div>
-                        </div>
-                      ))}
+                          );
+                        });
+                    })()}
                   </div>
                 </>
               )}
@@ -4304,8 +4521,26 @@ export function GameTable({
                   viewState.phase === 'result' &&
                   (Array.isArray(viewState.result.ratingChanges) || matchRatingTimeline.length > 0);
                 const canOpenDetail = hasRatingDetail || hasHands || hasTricks;
+                const friendNextRoundReady =
+                  viewState.phase === 'round-result' &&
+                  mode === 'online' &&
+                  onlineSession?.mode === 'friend'
+                    ? viewState.nextRoundReady
+                    : null;
+                const myNextRoundReady = Boolean(friendNextRoundReady?.ready?.[mySeat]);
                 return (
                   <div className="mt-3 pt-3 border-t border-[#e1bc70]/20 shrink-0 flex flex-wrap items-center gap-2 justify-end">
+                    {friendNextRoundReady && (
+                      <div
+                        data-testid="next-round-wait-banner"
+                        className="w-full flex items-center justify-between gap-2 text-[11px] text-[#9eb5a9]"
+                      >
+                        <span>全員の確認で次の局へ進みます</span>
+                        <span data-testid="next-round-ready-count" className="font-mono-num font-bold text-[#f4d78e] shrink-0">
+                          {friendNextRoundReady.readyCount}/{friendNextRoundReady.requiredCount}人
+                        </span>
+                      </div>
+                    )}
                     <div className="mr-auto flex items-center gap-2">
                       {canOpenDetail && (
                         <button
@@ -4395,8 +4630,30 @@ export function GameTable({
                           </button>
                         )}
                       </>
+                    ) : friendNextRoundReady ? (
+                      <button
+                        type="button"
+                        data-testid="next-round-btn"
+                        onClick={() => sendAction({ type: 'next-round' })}
+                        className={`min-h-[40px] px-4 py-2 rounded-lg font-bold text-xs cursor-pointer whitespace-nowrap transition-colors ${
+                          myNextRoundReady
+                            ? 'border border-[#83e3b4]/60 bg-[#123d2f] hover:bg-[#184c3b] text-[#a8f5ce]'
+                            : 'bg-[#e1bc70] hover:bg-[#edd08b] text-[#0c2019]'
+                        }`}
+                      >
+                        {myNextRoundReady
+                          ? `次の局へ待機中（${friendNextRoundReady.readyCount}/${friendNextRoundReady.requiredCount}人）· 解除`
+                          : viewState.playoff
+                            ? 'プレーオフへ進む'
+                            : `第${viewState.round + 1}局へ`}
+                      </button>
                     ) : (
-                      <button type="button" onClick={() => sendAction({ type: 'next-round' })} className="min-h-[40px] px-5 py-2 rounded-lg bg-[#e1bc70] hover:bg-[#edd08b] text-[#0c2019] font-bold text-xs cursor-pointer">
+                      <button
+                        type="button"
+                        data-testid="next-round-btn"
+                        onClick={() => sendAction({ type: 'next-round' })}
+                        className="min-h-[40px] px-5 py-2 rounded-lg bg-[#e1bc70] hover:bg-[#edd08b] text-[#0c2019] font-bold text-xs cursor-pointer"
+                      >
                         {viewState.playoff ? 'プレーオフへ進む' : `第${viewState.round + 1}局へ`}
                       </button>
                     )}

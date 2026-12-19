@@ -111,8 +111,10 @@ import {
 import {
   AUCTION_BID_COOLDOWN_MS,
   buildFriendLobbyPayload,
+  buildFriendNextRoundReadyView,
   buildOnlineAllLastForcedNotice,
   classifyAuctionBid,
+  evaluateFriendNextRoundReady,
   findCompletedMatchSeat,
   isAuctionBidLocked,
   joinOrCreateFriendRoom,
@@ -125,6 +127,8 @@ import {
   shouldAutoConfirmDisconnectedSeat,
   shouldAutoStartFriendRoom,
   shouldBotTakeoverOnDisconnect,
+  shouldTickAdvanceOnlineRoundResult,
+  shuffleSeats,
   validateOnlineDeputyCall,
   type CompletedMatchEntry,
 } from './src/game/online-room-utils.ts';
@@ -1430,14 +1434,22 @@ function broadcastRankedQueueStatus() {
   }
 }
 
-function beginOnlineMatch(kind: 'ranked' | 'friend', roomCode: string, group: any[], inheritedChatGroupId: string | null = null) {
+let testSeatRngOverride: ((maxExclusive: number) => number) | null = null;
+
+function beginOnlineMatch(
+  kind: 'ranked' | 'friend',
+  roomCode: string,
+  group: any[],
+  inheritedChatGroupId: string | null = null,
+  seatRng?: (maxExclusive: number) => number,
+) {
   const id = Math.random().toString(36).slice(2, 11).toUpperCase();
   const now = Date.now();
   const chatGroupId = kind === 'friend' ? (inheritedChatGroupId || crypto.randomUUID()) : null;
   if (chatGroupId) {
     friendChatStore.ensureThread(chatGroupId);
   }
-  const seats = group.map(g => {
+  const orderedSeats = group.map(g => {
     const baseName = g.username || 'ゲスト';
     const rawConnId = typeof g.connId !== 'undefined' ? g.connId : g.id;
     const liveConn = rawConnId ? conns.get(rawConnId) : undefined;
@@ -1465,9 +1477,9 @@ function beginOnlineMatch(kind: 'ranked' | 'friend', roomCode: string, group: an
       roundPoints: 0,
     };
   });
-  while (seats.length < 5) {
-    const idx = seats.length;
-    seats.push({
+  while (orderedSeats.length < 5) {
+    const idx = orderedSeats.length;
+    orderedSeats.push({
       connId: null,
       originalUserId: null,
       originalClientId: null,
@@ -1485,6 +1497,12 @@ function beginOnlineMatch(kind: 'ranked' | 'friend', roomCode: string, group: an
       roundPoints: 0,
     });
   }
+  const resolvedSeatRng =
+    seatRng ||
+    (process.env.NAPOLEON_TEST_SKIP_LISTEN === '1' && testSeatRngOverride
+      ? testSeatRngOverride
+      : (maxExclusive: number) => crypto.randomInt(maxExclusive));
+  const seats = shuffleSeats(orderedSeats, resolvedSeatRng);
 
   const m: any = {
     id,
@@ -1503,6 +1521,7 @@ function beginOnlineMatch(kind: 'ranked' | 'friend', roomCode: string, group: an
     appeal: null,
     appealInfo: '',
     allLastConfirm: null,
+    nextRoundReady: [false, false, false, false, false],
     botStrategy: normalizeBotStrategy(store.aiTopWeights),
     phase: 'prep',
     round: 1,
@@ -1616,6 +1635,7 @@ function dealOnline(m: any) {
   m.contract = null;
   m.auction = null;
   m.allLastConfirm = null;
+  m.nextRoundReady = [false, false, false, false, false];
   m.active = 0;
   m.phase = 'prep';
   m.deadline = Date.now() + 2000;
@@ -1639,6 +1659,37 @@ function dealOnline(m: any) {
     m.phase = 'redeal';
     m.notice = `${m.seats[green].player.username}に絵札がないため、倍率${m.mult}倍で配り直します。`;
     m.deadline = Date.now() + 1500;
+  }
+}
+
+function advanceOnlineFromRoundResult(m: any) {
+  if (!m.playoff) {
+    m.round++;
+    m.playoffCount = 0;
+  }
+  m.mult = 1;
+  m.redraws = 0;
+  m.nextRoundReady = [false, false, false, false, false];
+  dealOnline(m);
+  publishOnline(m);
+}
+
+function handleOnlineNextRoundAction(m: any, seat: number) {
+  if (!m || m.phase !== 'round-result') return;
+  if (m.kind === 'friend') {
+    const seatObj = m.seats?.[seat];
+    if (!seatObj || seatObj.bot || seatObj.abandoned) return;
+    if (!Array.isArray(m.nextRoundReady) || m.nextRoundReady.length !== 5) {
+      m.nextRoundReady = [false, false, false, false, false];
+    }
+    m.nextRoundReady[seat] = !m.nextRoundReady[seat];
+    if (evaluateFriendNextRoundReady(m.seats, m.nextRoundReady).allReady) {
+      advanceOnlineFromRoundResult(m);
+    } else {
+      publishOnline(m);
+    }
+  } else {
+    m.deadline = Date.now();
   }
 }
 
@@ -1674,6 +1725,7 @@ function serializeOnlineViewForSeat(m: any, viewerSeat: number) {
     appeal: m.appeal,
     appealInfo: m.appealInfo || '',
     allLastConfirm: m.allLastConfirm || null,
+    nextRoundReady: buildFriendNextRoundReadyView(m.kind, m.phase, m.seats, m.nextRoundReady),
     lastTrickWinner: m.lastTrickWinner ?? null,
     notice: m.notice,
     active: m.active,
@@ -2331,8 +2383,9 @@ function onlineFinishRound(m: any) {
     ...(roundTrickLogs ? { roundTrickLogs } : {}),
     ...(lastRound ? { matchRounds: m.matchRoundSummaries } : {}),
   };
+  m.nextRoundReady = [false, false, false, false, false];
   m.phase = lastRound ? 'result' : 'round-result';
-  m.deadline = lastRound ? 0 : Date.now() + 6500;
+  m.deadline = lastRound ? 0 : m.kind === 'friend' ? 0 : Date.now() + 6500;
   m.notice = lastRound
     ? '対局終了'
     : allTakeLoss
@@ -2901,11 +2954,8 @@ const matchTickTimer = setInterval(() => {
         startOnlineTurnTimer(m, m.active);
         publishOnline(m);
       }
-    } else if (m.phase === 'round-result' && now >= m.deadline) {
-      if (!m.playoff) { m.round++; m.playoffCount = 0; }
-      m.mult = 1; m.redraws = 0;
-      dealOnline(m);
-      publishOnline(m);
+    } else if (shouldTickAdvanceOnlineRoundResult({ kind: m.kind, phase: m.phase, deadline: m.deadline, now })) {
+      advanceOnlineFromRoundResult(m);
     } else if (m.phase === 'auction' && m.auction) {
       const highPlayer = m.auction.high.player;
       const waitingOnlyForHumanBidder =
@@ -2981,7 +3031,15 @@ function detachFromActiveMatch(connId: string) {
       s.player.username = `${base}(COM)`;
       m.notice = `${base}が途中退出しました（COM代行）。`;
     }
-    publishOnline(m);
+    if (
+      m.kind === 'friend' &&
+      m.phase === 'round-result' &&
+      evaluateFriendNextRoundReady(m.seats, m.nextRoundReady).allReady
+    ) {
+      advanceOnlineFromRoundResult(m);
+    } else {
+      publishOnline(m);
+    }
     if (m.kind === 'friend' && m.chatGroupId && m.seats.every((seat: any) => seat.bot || seat.abandoned)) {
       friendChatStore.deleteThread(m.chatGroupId);
     }
@@ -3708,7 +3766,9 @@ wss.on('connection', (ws) => {
           onlineFinishRound(m);
         }
       }
-      else if (a.type === 'next-round' && m.phase === 'round-result') { m.deadline = Date.now(); }
+      else if (a.type === 'next-round' && m.phase === 'round-result') {
+        handleOnlineNextRoundAction(m, seat);
+      }
     }
   });
 
@@ -3913,7 +3973,33 @@ async function start() {
   process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
-start().catch(err => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+if (process.env.NAPOLEON_TEST_SKIP_LISTEN !== '1') {
+  start().catch(err => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}
+
+export const __serverTestHooks = {
+  wss,
+  conns,
+  queues,
+  friendRooms,
+  matches,
+  connMatch,
+  rematchGroups,
+  beginOnlineMatch,
+  launchRematchFromGroup,
+  dealOnline,
+  advanceOnlineFromRoundResult,
+  handleOnlineNextRoundAction,
+  detachFromActiveMatch,
+  markDisconnectedFromMatch,
+  publishOnline,
+  onlineFinishRound,
+  findRejoinableSeat,
+  serializeOnlineViewForSeat,
+  setSeatRngOverride(rng: ((maxExclusive: number) => number) | null) {
+    testSeatRngOverride = rng;
+  },
+};

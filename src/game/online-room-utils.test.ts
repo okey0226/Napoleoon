@@ -16,6 +16,7 @@ import {
   resolveOnlineAllLastForcedSeat,
   shouldAutoConfirmDisconnectedSeat,
   shouldBotTakeoverOnDisconnect,
+  shuffleSeats,
   validateOnlineDeputyCall,
   type CompletedMatchEntry,
   type FriendRoomGraceLike,
@@ -443,4 +444,41 @@ test('Change C TDD: buildFriendLobbyPayload includes member connection status wi
   assert.equal(serialized.includes('secret-uid'), false);
   assert.equal(serialized.includes('cli-secret'), false);
   assert.equal(serialized.includes('conn-1'), false);
+});
+
+test('shuffleSeats executes Fisher-Yates deterministically, preserves exact permutation, and never mutates input', () => {
+  const input = ['A', 'B', 'C', 'D', 'E'] as const;
+  const snapshot = [...input];
+
+  // Fixed draws for i = 4, 3, 2, 1: [0, 1, 0, 0] -> ['D', 'C', 'E', 'B', 'A']
+  const draws = [0, 1, 0, 0];
+  let idx = 0;
+  const out = shuffleSeats(input, (maxExclusive) => {
+    const val = draws[idx++];
+    assert.ok(val < maxExclusive);
+    return val;
+  });
+
+  assert.deepEqual(out, ['D', 'C', 'E', 'B', 'A']);
+  assert.deepEqual(input, snapshot, 'Input array must never be mutated');
+
+  // Verify permutation invariant (exact multiset match, no missing or duplicated entries)
+  for (const sequence of [
+    [0, 0, 0, 0],
+    [4, 3, 2, 1],
+    [2, 1, 2, 0],
+    [1, 2, 0, 1],
+  ]) {
+    let k = 0;
+    const seq = sequence;
+    const perm: string[] = shuffleSeats(input, () => seq[k++]);
+    assert.equal(perm.length, input.length);
+    assert.deepEqual([...perm].sort(), [...input].sort());
+  }
+
+  // Default RNG also returns a valid permutation of all 5 elements
+  const defOut = shuffleSeats(input);
+  assert.equal(defOut.length, 5);
+  assert.deepEqual([...defOut].sort(), [...input].sort());
+  assert.deepEqual(input, snapshot);
 });

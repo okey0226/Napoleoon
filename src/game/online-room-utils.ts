@@ -5,6 +5,46 @@ import type { BidSuit, Suit } from './constants.ts';
 
 export const AUCTION_BID_COOLDOWN_MS = 1000;
 
+function defaultSeatRandomInt(maxExclusive: number): number {
+  if (maxExclusive <= 1) return 0;
+  const webCrypto = globalThis.crypto;
+  if (webCrypto && typeof webCrypto.getRandomValues === 'function') {
+    const range = 0x1_0000_0000;
+    const limit = range - (range % maxExclusive);
+    const buf = new Uint32Array(1);
+    let v = 0;
+    do {
+      webCrypto.getRandomValues(buf);
+      v = buf[0];
+    } while (v >= limit);
+    return v % maxExclusive;
+  }
+  return Math.floor(Math.random() * maxExclusive);
+}
+
+/**
+ * Pure Fisher-Yates shuffle returning a new array without mutating the input.
+ * `rng(maxExclusive)` should return an integer in [0, maxExclusive - 1].
+ */
+export function shuffleSeats<T>(
+  seats: readonly T[],
+  rng?: (maxExclusive: number) => number,
+): T[] {
+  const out = seats.slice();
+  const draw = rng ?? defaultSeatRandomInt;
+  for (let i = out.length - 1; i > 0; i--) {
+    const maxExclusive = i + 1;
+    const raw = draw(maxExclusive);
+    const j = Number.isFinite(raw) ? Math.max(0, Math.min(i, Math.floor(raw))) : i;
+    if (j !== i) {
+      const tmp = out[i];
+      out[i] = out[j];
+      out[j] = tmp;
+    }
+  }
+  return out;
+}
+
 export type AuctionBidKind = 'overtake' | 'signal' | 'invalid';
 
 /**
@@ -558,3 +598,118 @@ export function findCompletedMatchSeat<
   }
   return null;
 }
+
+export interface NextRoundSeatLike {
+  bot?: boolean;
+  abandoned?: boolean;
+  disconnected?: boolean;
+}
+
+export interface NextRoundReadyEvaluation {
+  requiredMask: boolean[];
+  effectiveReady: boolean[];
+  requiredCount: number;
+  readyCount: number;
+  allReady: boolean;
+}
+
+export interface FriendNextRoundReadyView {
+  ready: boolean[];
+  required: boolean[];
+  readyCount: number;
+  requiredCount: number;
+}
+
+/**
+ * Evaluates which seats in a Friend match are required to confirm "Next Round"
+ * and whether all required human seats have confirmed.
+ * - Initial/substituted COM seats (`bot === true`) and exited seats (`abandoned === true`) are excluded.
+ * - Disconnected/paused human seats (`!bot && !abandoned && disconnected`) remain required
+ *   and keep any prior ready=true confirmation across disconnect/rejoin.
+ * - When requiredCount === 0 (e.g., all human seats abandoned), `allReady` is strictly false
+ *   so bot-only matches never advance unattended.
+ */
+export function evaluateFriendNextRoundReady(
+  seats: readonly NextRoundSeatLike[],
+  readyFlags: readonly boolean[] | null | undefined,
+): NextRoundReadyEvaluation {
+  const requiredMask: boolean[] = [];
+  const effectiveReady: boolean[] = [];
+  let requiredCount = 0;
+  let readyCount = 0;
+  for (let i = 0; i < seats.length; i++) {
+    const s = seats[i];
+    const isRequired = Boolean(s && !s.bot && !s.abandoned);
+    const isReady = isRequired && Boolean(readyFlags?.[i]);
+    requiredMask.push(isRequired);
+    effectiveReady.push(isReady);
+    if (isRequired) {
+      requiredCount++;
+      if (isReady) readyCount++;
+    }
+  }
+  const allReady = requiredCount > 0 && readyCount === requiredCount;
+  return {
+    requiredMask,
+    effectiveReady,
+    requiredCount,
+    readyCount,
+    allReady,
+  };
+}
+
+export function buildFriendNextRoundReadyView(
+  kind: string | null | undefined,
+  phase: string | null | undefined,
+  seats: readonly NextRoundSeatLike[],
+  readyFlags: readonly boolean[] | null | undefined,
+): FriendNextRoundReadyView | null {
+  if (kind !== 'friend' || phase !== 'round-result') return null;
+  const ev = evaluateFriendNextRoundReady(seats, readyFlags);
+  return {
+    ready: ev.effectiveReady,
+    required: ev.requiredMask,
+    readyCount: ev.readyCount,
+    requiredCount: ev.requiredCount,
+  };
+}
+
+export function shouldTickAdvanceOnlineRoundResult(params: {
+  kind: string | null | undefined;
+  phase: string | null | undefined;
+  deadline: number;
+  now: number;
+}): boolean {
+  if (params.phase !== 'round-result') return false;
+  if (params.kind === 'friend') return false;
+  return typeof params.deadline === 'number' && params.deadline > 0 && params.now >= params.deadline;
+}
+
+export type FriendSeatReadyKind =
+  | 'ready'
+  | 'waiting'
+  | 'disconnected-waiting'
+  | 'disconnected-ready'
+  | 'bot'
+  | 'abandoned';
+
+export function resolveFriendSeatReadyDisplay(
+  seat: NextRoundSeatLike | null | undefined,
+  isReady: boolean,
+): { kind: FriendSeatReadyKind; label: string } {
+  if (seat?.abandoned) {
+    return { kind: 'abandoned', label: '退出（COM代行）' };
+  }
+  if (seat?.bot) {
+    return { kind: 'bot', label: 'COM' };
+  }
+  if (seat?.disconnected) {
+    return isReady
+      ? { kind: 'disconnected-ready', label: '切断中（確認済み）' }
+      : { kind: 'disconnected-waiting', label: '切断中（復帰待ち）' };
+  }
+  return isReady
+    ? { kind: 'ready', label: '確認済み' }
+    : { kind: 'waiting', label: '確認待ち' };
+}
+
