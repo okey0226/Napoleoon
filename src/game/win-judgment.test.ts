@@ -3,9 +3,8 @@ import test from 'node:test';
 import {
   buildBotPlaySafeContract,
   buildViewerSafeContract,
-  computePublicNapPointRange,
   evaluateRoundEarlyFinish,
-  getPublicDeputyCandidates,
+  formatDeclarationDisplay,
   isPointsGuaranteedForDeclareWin,
 } from './all-last-contract.ts';
 import { canDeclareWin } from './ai-tactics.ts';
@@ -61,57 +60,174 @@ function makePlayState(opts: {
 }
 
 // =====================================================================
-// Acceptance Test 1: Pre-reveal earlyFinish succeeds for both sides when ALL candidates agree
+// Acceptance Test 1: Unrevealed Loss Confirmation (ALL bids 13..20 + boundary controls)
 // =====================================================================
-test('Acceptance 1: pre-reveal earlyFinish triggers immediately for both Nap win and Alliance win when all public candidates agree', () => {
-  // 1A: Napoleon alone already has 13 pts + kitty=1 (bid=13) -> ALL candidates d∈[0..4] have napPts>=13 & allyPts>=1
-  assert.equal(
-    evaluateRoundEarlyFinish({
-      round: 1,
-      mult: 1,
-      matchScores: [0, 0, 0, 0, 0],
-      contract: { nap: 0, suit: '♠', num: 13, bidNum: 13, solo: false, deputy: 2, revealedCall: false, call: cardById('♥K') },
-      playerPoints: [13, 0, 0, 0, 0],
-      allianceKittyPoints: 1,
-    }),
-    true,
-  );
+test('Acceptance 1: unrevealed Alliance loss triggers immediate earlyFinish across all bids 13..20 and keeps 20-num boundary ongoing', () => {
+  for (let num = 13; num <= 20; num++) {
+    const lossThreshold = 21 - num; // 13->8, 14->7, 15->6, 16->5, 17->4, 18->3, 19->2, 20->1
+    const boundary = 20 - num; // 13->7, 14->6, 15->5, 16->4, 17->3, 18->2, 19->1, 20->0
 
-  // 1B: Alliance kitty alone = 8 pts (bid=13 -> max Nap total is 12 < 13) -> ALL candidates lose for Nap -> Alliance earlyFinish
-  assert.equal(
-    evaluateRoundEarlyFinish({
-      round: 1,
-      mult: 1,
-      matchScores: [0, 0, 0, 0, 0],
-      contract: { nap: 0, suit: '♠', num: 13, bidNum: 13, solo: false, deputy: 2, revealedCall: false, call: cardById('♥K') },
-      playerPoints: [0, 0, 0, 0, 0],
-      allianceKittyPoints: 8,
-    }),
-    true,
-  );
+    for (const suit of ['♠', '♥', 'NT'] as const) {
+      for (const solo of [false, true]) {
+        const contract: Contract = {
+          nap: 0,
+          suit,
+          num,
+          bidNum: num,
+          effectiveNum: num,
+          solo,
+          deputy: solo ? 0 : 2,
+          revealedCall: false,
+          call: cardById('♦2'),
+        };
 
-  // 1C: Full engine flow (applyPlayCard -> trick-end earlyFinish -> advanceAfterTrick -> round-result) reveals real deputy & points
+        // At 21 - num -> MUST terminate immediately without waiting for revealedCall
+        assert.equal(
+          evaluateRoundEarlyFinish({
+            round: 1,
+            mult: 1,
+            matchScores: [0, 0, 0, 0, 0],
+            contract,
+            playerPoints: [0, lossThreshold, 0, 0, 0],
+            allianceKittyPoints: 0,
+          }),
+          true,
+          `Expected loss earlyFinish for bid=${num}, suit=${suit}, solo=${solo}, allyPts=${lossThreshold}`,
+        );
+
+        // At boundary 20 - num (with napPts < num) -> MUST remain ongoing
+        assert.equal(
+          evaluateRoundEarlyFinish({
+            round: 1,
+            mult: 1,
+            matchScores: [0, 0, 0, 0, 0],
+            contract,
+            playerPoints: [0, boundary, 0, 0, 0],
+            allianceKittyPoints: 0,
+          }),
+          false,
+          `Expected ongoing at boundary for bid=${num}, suit=${suit}, solo=${solo}, allyPts=${boundary}`,
+        );
+      }
+    }
+  }
+
+  // Full applyPlayCard trick flow for bid=15 unrevealed: Seat 1 takes 6th Alliance face on trick 8 -> immediate earlyFinish
   const st = makePlayState({
-    contract: { nap: 0, suit: '♠', num: 13, bidNum: 13, solo: false, deputy: 2, revealedCall: false, call: cardById('♦K') },
-    points: [12, 0, 0, 0, 0],
-    allianceKittyPoints: 1,
+    contract: { nap: 0, suit: '♠', num: 15, bidNum: 15, solo: false, deputy: 2, revealedCall: false, call: cardById('♦2') },
+    points: [3, 4, 2, 1, 0], // Nap(0)+Dep(2)=5, Ally(1+3+4+kitty=4+1+0+0=5)
+    allianceKittyPoints: 0,
     hands: [
-      [cardById('♠A'), cardById('♣2')],
-      [cardById('♠3'), cardById('♣4')],
-      [cardById('♠4'), cardById('♦K')],
-      [cardById('♠5'), cardById('♣6')],
-      [cardById('♠6'), cardById('♣7')],
+      [cardById('♥3'), cardById('♣3')],
+      [cardById('♥A'), cardById('♣4')],
+      [cardById('♥4'), cardById('♦2')],
+      [cardById('♥5'), cardById('♣5')],
+      [cardById('♥6'), cardById('♣6')],
     ],
     trickNo: 8,
     activeSeat: 0,
   });
-  let cur = st;
-  // Trick 8 plays non-call cards where Nap wins ♠A (+1 face -> Nap=13, kitty=1, call ♦K still unrevealed!)
-  cur = applyPlayCard(cur, 0, '♠A');
-  cur = applyPlayCard(cur, 1, '♠3');
-  cur = applyPlayCard(cur, 2, '♠4');
-  cur = applyPlayCard(cur, 3, '♠5');
-  cur = applyPlayCard(cur, 4, '♠6');
+  let cur = applyPlayCard(st, 0, '♥3');
+  cur = applyPlayCard(cur, 1, '♥A'); // +1 face -> Ally hits 6 (> 20 - 15 = 5)!
+  cur = applyPlayCard(cur, 2, '♥4');
+  cur = applyPlayCard(cur, 3, '♥5');
+  cur = applyPlayCard(cur, 4, '♥6');
+  assert.equal(cur.contract?.revealedCall, false);
+  assert.equal(cur.phase, 'trick-end');
+  assert.equal(cur.earlyFinish, true);
+
+  const settled = advanceAfterTrick(cur);
+  assert.equal(settled.phase, 'round-result');
+  assert.equal(settled.lastResult?.made, false);
+  assert.equal(settled.lastResult?.deputy, 2);
+  assert.equal(settled.lastResult?.points, 5);
+});
+
+// =====================================================================
+// Acceptance Test 2: Unrevealed Win Confirmation (bids 13..20, hidden deputy points, boundary controls)
+// =====================================================================
+test('Acceptance 2: unrevealed Napoleon win including secret deputy points triggers immediate earlyFinish and respects boundaries', () => {
+  for (let num = 13; num <= 20; num++) {
+    for (const solo of [false, true]) {
+      const contract: Contract = {
+        nap: 0,
+        suit: num === 16 ? 'NT' : '♠',
+        num,
+        bidNum: num,
+        effectiveNum: num,
+        solo,
+        deputy: solo ? 0 : 2,
+        revealedCall: false,
+        call: cardById('♦2'),
+      };
+      const napPtsArr = solo ? [num, 0, 0, 0, 0] : [Math.floor(num / 2), 0, Math.ceil(num / 2), 0, 0];
+      const allyPtsInit = num === 20 ? 0 : 1; // At least 1 ally face guarantees no 20-take for num < 20
+      assert.equal(
+        evaluateRoundEarlyFinish({
+          round: 1,
+          mult: 1,
+          matchScores: [0, 0, 0, 0, 0],
+          contract,
+          playerPoints: [napPtsArr[0], allyPtsInit, napPtsArr[2], 0, 0],
+          allianceKittyPoints: 0,
+        }),
+        true,
+        `Expected win earlyFinish for bid=${num}, solo=${solo}`,
+      );
+
+      // Boundary control: num - 1 points (with 1 ally pt for num < 20, 0 ally pt for num = 20) -> MUST remain ongoing
+      const lessArr = solo ? [num - 1, allyPtsInit, 0, 0, 0] : [Math.floor((num - 1) / 2), allyPtsInit, Math.ceil((num - 1) / 2), 0, 0];
+      assert.equal(
+        evaluateRoundEarlyFinish({
+          round: 1,
+          mult: 1,
+          matchScores: [0, 0, 0, 0, 0],
+          contract,
+          playerPoints: lessArr,
+          allianceKittyPoints: 0,
+        }),
+        false,
+        `Expected ongoing at num-1=${num - 1} for bid=${num}, solo=${solo}`,
+      );
+
+      // Boundary control: num < 20, napPts >= num, allyPts === 0, napPts + R === 20 -> MUST remain ongoing
+      if (num < 20) {
+        assert.equal(
+          evaluateRoundEarlyFinish({
+            round: 1,
+            mult: 1,
+            matchScores: [0, 0, 0, 0, 0],
+            contract,
+            playerPoints: napPtsArr,
+            allianceKittyPoints: 0,
+          }),
+          false,
+          `Expected ongoing when allyPts=0 and napPts=${num} < 20`,
+        );
+      }
+    }
+  }
+
+  // Full engine applyPlayCard flow: hidden Deputy (Seat 2) takes a face card bringing Nap(7)+Dep(8)=15 with allyPts=1 pre-reveal!
+  const stWin = makePlayState({
+    contract: { nap: 0, suit: '♠', num: 15, bidNum: 15, solo: false, deputy: 2, revealedCall: false, call: cardById('♣2') },
+    points: [7, 1, 7, 0, 0], // Nap=7, Seat1=1 (ally), Seat2(secret deputy)=7 -> 14 before trick
+    allianceKittyPoints: 0,
+    hands: [
+      [cardById('♥3'), cardById('♣3')],
+      [cardById('♥4'), cardById('♣4')],
+      [cardById('♥K'), cardById('♣2')], // Deputy wins ♥K (+1 face -> Nap+Dep=15!) without playing call ♣2
+      [cardById('♥5'), cardById('♣5')],
+      [cardById('♥6'), cardById('♣6')],
+    ],
+    trickNo: 8,
+    activeSeat: 0,
+  });
+  let cur = applyPlayCard(stWin, 0, '♥3');
+  cur = applyPlayCard(cur, 1, '♥4');
+  cur = applyPlayCard(cur, 2, '♥K');
+  cur = applyPlayCard(cur, 3, '♥5');
+  cur = applyPlayCard(cur, 4, '♥6');
   assert.equal(cur.contract?.revealedCall, false);
   assert.equal(cur.phase, 'trick-end');
   assert.equal(cur.earlyFinish, true);
@@ -120,232 +236,102 @@ test('Acceptance 1: pre-reveal earlyFinish triggers immediately for both Nap win
   assert.equal(settled.phase, 'round-result');
   assert.equal(settled.lastResult?.made, true);
   assert.equal(settled.lastResult?.deputy, 2);
-  assert.equal(settled.lastResult?.points, 13);
+  assert.equal(settled.lastResult?.points, 15);
 });
 
 // =====================================================================
-// Acceptance Test 2: Candidate-split non-termination + Deputy/Solo swap invariance
+// Acceptance Test 3: 20-pt All-Take Loss (pre-reveal & revealed) + non-termination guard
 // =====================================================================
-test('Acceptance 2: earlyFinish, public point range, and outsider serialized views are 100% invariant to swapping secret deputy/solo', () => {
-  const buildForSecret = (deputy: number, solo: boolean) => {
-    const base = makePlayState({
-      round: 1,
-      matchScores: [0, 0, 0, 0, 0],
-      contract: {
-        nap: 0,
-        suit: '♠',
-        num: 13,
-        bidNum: 13,
-        effectiveNum: 13,
-        solo,
-        deputy,
-        revealedCall: false,
-        call: cardById('♦2'),
-      },
-      points: [6, 8, 0, 0, 0], // Nap=6, Seat1=8 -> under d=1 Nap has 14 (win); under d=2/solo Nap has 6 (ongoing)
-      allianceKittyPoints: 1,
-      hands: [
-        [cardById('♠A'), solo ? cardById('♦2') : cardById('♣3')],
-        [cardById('♠2'), deputy === 1 && !solo ? cardById('♦2') : cardById('♣4')],
-        [cardById('♠3'), deputy === 2 && !solo ? cardById('♦2') : cardById('♣5')],
-        [cardById('♠4'), cardById('♣6')],
-        [cardById('♠5'), cardById('♣7')],
-      ],
-    });
-    // Play a trick where Nap=0 wins nothing extra (all low cards, call ♦2 still unrevealed)
-    let cur = applyPlayCard(base, 0, '♠A');
-    cur = applyPlayCard(cur, 1, '♠2');
-    cur = applyPlayCard(cur, 2, '♠3');
-    cur = applyPlayCard(cur, 3, '♠4');
-    cur = applyPlayCard(cur, 4, '♠5');
-    return cur;
-  };
-
-  const sDep1 = buildForSecret(1, false);
-  const sDep2 = buildForSecret(2, false);
-  const sSolo = buildForSecret(0, true);
-
-  for (const s of [sDep1, sDep2, sSolo]) {
-    assert.equal(s.contract?.revealedCall, false);
-    assert.equal(s.earlyFinish, false, 'Split across candidates must NOT earlyFinish regardless of who is actual deputy');
-  }
-
-  const range1 = computePublicNapPointRange({
-    round: sDep1.round,
-    mult: sDep1.mult,
-    matchScores: sDep1.matchScores,
-    contract: sDep1.contract!,
-    phase: sDep1.phase,
-    playerPoints: sDep1.players.map(p => p.points),
-    allianceKittyPoints: sDep1.allianceKittyPoints,
-    voids: sDep1.voids,
-    playerHandCounts: sDep1.players.map(p => p.hand.length),
-  });
-  const range2 = computePublicNapPointRange({
-    round: sDep2.round,
-    mult: sDep2.mult,
-    matchScores: sDep2.matchScores,
-    contract: sDep2.contract!,
-    phase: sDep2.phase,
-    playerPoints: sDep2.players.map(p => p.points),
-    allianceKittyPoints: sDep2.allianceKittyPoints,
-    voids: sDep2.voids,
-    playerHandCounts: sDep2.players.map(p => p.hand.length),
-  });
-  const rangeSolo = computePublicNapPointRange({
-    round: sSolo.round,
-    mult: sSolo.mult,
-    matchScores: sSolo.matchScores,
-    contract: sSolo.contract!,
-    phase: sSolo.phase,
-    playerPoints: sSolo.players.map(p => p.points),
-    allianceKittyPoints: sSolo.allianceKittyPoints,
-    voids: sSolo.voids,
-    playerHandCounts: sSolo.players.map(p => p.hand.length),
-  });
-
-  // All 3 produce byte-identical range (7..15 after +1 face for ♠A)
-  assert.deepEqual(range1, range2);
-  assert.deepEqual(range1, rangeSolo);
-  assert.equal(range1.minNapPts, 7);
-  assert.equal(range1.maxNapPts, 15);
-
-  // Public views for outsiders (seats 3 & 4) AND Napoleon (seat 0 without solo card) are identical between dep1 and dep2
-  assert.deepEqual(serializePublicStateForSeat(sDep1, 3), serializePublicStateForSeat(sDep2, 3));
-  assert.deepEqual(serializePublicStateForSeat(sDep1, 4), serializePublicStateForSeat(sDep2, 4));
-  assert.deepEqual(serializePublicStateForSeat(sDep1, 0), serializePublicStateForSeat(sDep2, 0));
-  // Outsiders (3 & 4) also get identical views even when Nap went solo (same play sequence)
-  assert.deepEqual(serializePublicStateForSeat(sDep1, 3), serializePublicStateForSeat(sSolo, 3));
-  assert.deepEqual(serializePublicStateForSeat(sDep1, 4), serializePublicStateForSeat(sSolo, 4));
-});
-
-// =====================================================================
-// Acceptance Test 3: Instant judgment on the exact trick where call is played
-// =====================================================================
-test('Acceptance 3: playing the call card settles earlyFinish immediately on that exact trick', () => {
-  const st = makePlayState({
-    contract: { nap: 0, suit: '♠', num: 13, bidNum: 13, solo: false, deputy: 1, revealedCall: false, call: cardById('♥K') },
-    points: [5, 8, 0, 0, 0], // Under d=1 Nap has 13, under d=2 Nap has 5 -> ambiguous pre-reveal!
-    allianceKittyPoints: 2,
-    hands: [
-      [cardById('♥2'), cardById('♣2')],
-      [cardById('♥K'), cardById('♣3')],
-      [cardById('♥3'), cardById('♣4')],
-      [cardById('♥4'), cardById('♣5')],
-      [cardById('♥5'), cardById('♣6')],
-    ],
-    trickNo: 8,
-    activeSeat: 0,
-  });
-
-  // Pre-reveal before this trick: ambiguous -> false
-  assert.equal(
-    evaluateRoundEarlyFinish({
-      round: st.round,
-      mult: st.mult,
-      matchScores: st.matchScores,
-      contract: st.contract!,
-      playerPoints: st.players.map(p => p.points),
-      allianceKittyPoints: st.allianceKittyPoints,
-    }),
-    false,
-  );
-
-  // Play trick where Seat 1 plays call ♥K
-  let cur = applyPlayCard(st, 0, '♥2');
-  cur = applyPlayCard(cur, 1, '♥K'); // revealedCall flips true mid-trick
-  assert.equal(cur.contract?.revealedCall, true);
-  cur = applyPlayCard(cur, 2, '♥3');
-  cur = applyPlayCard(cur, 3, '♥4');
-  cur = applyPlayCard(cur, 4, '♥5');
-
-  // MUST earlyFinish on this exact trick with zero extra trick delay!
-  assert.equal(cur.phase, 'trick-end');
-  assert.equal(cur.earlyFinish, true);
-  const done = advanceAfterTrick(cur);
-  assert.equal(done.phase, 'round-result');
-  assert.equal(done.lastResult?.made, true);
-  assert.equal(done.lastResult?.deputy, 1);
-  assert.equal(done.lastResult?.points, 14);
-});
-
-// =====================================================================
-// Acceptance Test 4: 20-pt All-Take Loss earlyFinish (pre-reveal & revealed) & non-premature guard
-// =====================================================================
-test('Acceptance 4: 20-pt All-Take Loss triggers earlyFinish pre-reveal and post-reveal, while remaining open when allyPts === 0 and < 20', () => {
-  // Pre-reveal 20-pt all-take: bid=15, Nap=20, kitty=0, Round 1 (all candidates d∈[0..4] have num_d=15<20 and napPts=20)
+test('Acceptance 3: 20-pt All-Take Loss terminates immediately for num < 20 pre-reveal and post-reveal, while < 20 with ally=0 stays ongoing', () => {
+  // Pre-reveal 20-pt all-take via Nap + hidden Deputy = 20 on bid 15
   assert.equal(
     evaluateRoundEarlyFinish({
       round: 1,
       mult: 1,
       matchScores: [0, 0, 0, 0, 0],
       contract: { nap: 0, suit: '♠', num: 15, bidNum: 15, solo: false, deputy: 2, revealedCall: false, call: cardById('♣2') },
-      playerPoints: [20, 0, 0, 0, 0],
+      playerPoints: [14, 0, 6, 0, 0],
       allianceKittyPoints: 0,
     }),
     true,
   );
 
-  // Revealed 20-pt all-take: bid=15, Nap+Deputy=20
+  // Revealed 20-pt all-take on bid 19
   assert.equal(
     evaluateRoundEarlyFinish({
       round: 1,
       mult: 1,
       matchScores: [0, 0, 0, 0, 0],
-      contract: { nap: 0, suit: '♠', num: 15, bidNum: 15, solo: false, deputy: 2, revealedCall: true, call: cardById('♣2') },
+      contract: { nap: 0, suit: '♠', num: 19, bidNum: 19, solo: false, deputy: 2, revealedCall: true, call: cardById('♣2') },
       playerPoints: [16, 0, 4, 0, 0],
       allianceKittyPoints: 0,
     }),
     true,
   );
 
-  // Non-termination guard: bid=15, Nap=16, kitty=0, allyPts=0 (4 faces left: Alliance could take >=1 -> Nap wins; or Nap takes all 4 -> All-take loss!)
+  // Non-termination guard: bid=15, Nap+Dep=16, allyPts=0, R=4 -> ongoing (could win or hit 20-all-take)
   assert.equal(
     evaluateRoundEarlyFinish({
       round: 1,
       mult: 1,
       matchScores: [0, 0, 0, 0, 0],
-      contract: { nap: 0, suit: '♠', num: 15, bidNum: 15, solo: false, deputy: 2, revealedCall: true, call: cardById('♣2') },
-      playerPoints: [16, 0, 0, 0, 0],
+      contract: { nap: 0, suit: '♠', num: 15, bidNum: 15, solo: false, deputy: 2, revealedCall: false, call: cardById('♣2') },
+      playerPoints: [10, 0, 6, 0, 0],
       allianceKittyPoints: 0,
     }),
     false,
   );
 
-  // bid=20 with 20 pts -> Napoleon wins immediately (NOT all-take loss)
-  assert.equal(
-    evaluateRoundEarlyFinish({
-      round: 1,
-      mult: 1,
-      matchScores: [0, 0, 0, 0, 0],
-      contract: { nap: 0, suit: '♠', num: 20, bidNum: 20, solo: false, deputy: 2, revealedCall: false, call: cardById('♣2') },
-      playerPoints: [20, 0, 0, 0, 0],
-      allianceKittyPoints: 0,
-    }),
-    true,
-  );
-
-  // Verify finishRound settles pre-reveal 20-pt all-take as allTakeLoss = true, made = false
-  const st = makePlayState({
+  // bid=20 with 20 pts -> Nap wins immediately (NOT allTakeLoss)
+  const st20 = makePlayState({
     round: 1,
-    contract: { nap: 0, suit: '♠', num: 15, bidNum: 15, solo: false, deputy: 2, revealedCall: false, call: cardById('♣2') },
-    points: [20, 0, 0, 0, 0],
+    contract: { nap: 0, suit: '♠', num: 20, bidNum: 20, solo: false, deputy: 2, revealedCall: false, call: cardById('♣2') },
+    points: [14, 0, 6, 0, 0],
     hands: [[], [], [], [], []],
   });
-  const ended = finishRound(st);
-  assert.equal(ended.lastResult?.allTakeLoss, true);
-  assert.equal(ended.lastResult?.made, false);
+  const ended20 = finishRound(st20);
+  assert.equal(ended20.lastResult?.made, true);
+  assert.equal(ended20.lastResult?.allTakeLoss, false);
+
+  // bid=15 with 20 pts pre-reveal -> settles allTakeLoss = true, made = false
+  const st15 = makePlayState({
+    round: 1,
+    contract: { nap: 0, suit: '♠', num: 15, bidNum: 15, solo: false, deputy: 2, revealedCall: false, call: cardById('♣2') },
+    points: [14, 0, 6, 0, 0],
+    hands: [[], [], [], [], []],
+  });
+  const ended15 = finishRound(st15);
+  assert.equal(ended15.lastResult?.allTakeLoss, true);
+  assert.equal(ended15.lastResult?.made, false);
 });
 
 // =====================================================================
-// Acceptance Test 5: canDeclareWin pre-reveal, 20-card accounting, All-Take guard & COM/Online parity
+// Acceptance Test 4: Undetermined internal state stays ongoing (pre-reveal & revealed)
 // =====================================================================
-test('Acceptance 5: canDeclareWin works pre-reveal for both sides when all candidates win, blocks splits & all-take, and matches 20-face accounting', () => {
-  // Build a complete 45 played + 2 discarded + 5 in-hand trick-9 snapshot where Seat 0 (Nap) holds ♠A (master, ♠2 already played!)
-  const playedAllButLast5: Card[] = [];
+test('Acceptance 4: undetermined internal state remains ongoing both pre-reveal and post-reveal', () => {
+  for (const revealedCall of [false, true]) {
+    assert.equal(
+      evaluateRoundEarlyFinish({
+        round: 1,
+        mult: 1,
+        matchScores: [0, 0, 0, 0, 0],
+        contract: { nap: 0, suit: '♠', num: 15, bidNum: 15, solo: false, deputy: 2, revealedCall, call: cardById('♥K') },
+        playerPoints: [8, 2, 4, 2, 0], // napPts = 12 < 15, allyPts = 4 <= 5
+        allianceKittyPoints: 1, // allyPts = 5 <= 5
+      }),
+      false,
+    );
+  }
+});
+
+// =====================================================================
+// Acceptance Test 5: canDeclareWin (pre-reveal both sides, All-Take block, 20-face accounting, ZERO secret leaks)
+// =====================================================================
+test('Acceptance 5: canDeclareWin uses true internal state pre-reveal for both sides, blocks 20-take, and serialized payloads never leak secrets', () => {
   const handCards = [cardById('♠A'), cardById('♣3'), cardById('♦3'), cardById('♥3'), cardById('♠3')];
   const kittyCards = [cardById('♣4'), cardById('♦4')]; // 0 faces in kitty
   const excluded = new Set([...handCards.map(c => c.id), ...kittyCards.map(c => c.id)]);
+  const playedAllButLast5: Card[] = [];
   for (const s of ['♣', '♦', '♥', '♠'] as const) {
     for (const r of ['2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K', 'A'] as const) {
       const id = `${s}${r}`;
@@ -354,20 +340,18 @@ test('Acceptance 5: canDeclareWin works pre-reveal for both sides when all candi
   }
   assert.equal(playedAllButLast5.length, 45);
 
-  // 5A: Nap (Seat 0) holds master ♠A (worth +1 face!). points=[14, 1, 1, 1, 2] -> sum=19, kitty=0, remaining=1 (♠A in Seat 0's own hand!)
-  // Wait: Seat 4 has 2 pts, others have >=1 -> for ANY candidate d∈[1,2,3,4], remaining Ally >= 19-14-2 = 3 (max Nap = 14+2+1 = 17 < 20 and >= 13)!
+  // 5A: Nap (Seat 0) pre-reveal: Seat0=10, Seat2(secret deputy)=4, Ally(Seat1+3+4)=5 => remaining=1 (♠A in Seat0 hand)
+  // True internal Nap = 10 + 4 + 1 = 15 >= 15 (and Ally = 5 >= 1 -> no 20-take!) -> canDeclareWin MUST be TRUE!
   const contract5A: Contract = {
     nap: 0,
     suit: '♠',
-    num: 13,
-    bidNum: 13,
+    num: 15,
+    bidNum: 15,
     solo: false,
     deputy: 2,
     revealedCall: false,
-    call: cardById('♣2'), // non-face held by Seat 1 (never leaks to Seat 0!)
+    call: cardById('♣2'),
   };
-  const safeNap = buildBotPlaySafeContract({ contract: contract5A, seat: 0, hand: [cardById('♠A')], round: 1, mult: 1, matchScores: [0, 0, 0, 0, 0] });
-  const viewerNap = buildViewerSafeContract({ contract: contract5A, viewerSeat: 0, viewerHand: [cardById('♠A')], phase: 'play', round: 1, mult: 1, matchScores: [0, 0, 0, 0, 0] });
   const sharedCtxNap = {
     hand: [cardById('♠A')],
     trick: [],
@@ -375,22 +359,25 @@ test('Acceptance 5: canDeclareWin works pre-reveal for both sides when all candi
     round: 1,
     mult: 1,
     matchScores: [0, 0, 0, 0, 0],
+    contract: contract5A,
     playedCards: playedAllButLast5,
     discardedKitty: kittyCards,
     voids: [{}, {}, {}, {}, {}],
     seat: 0,
     players: [{ handCount: 1 }, { handCount: 1 }, { handCount: 1 }, { handCount: 1 }, { handCount: 1 }],
-    points: [14, 1, 1, 1, 2], // Total = 19, remaining = 1 (♠A itself!)
+    points: [10, 2, 4, 2, 1], // Total=19, remaining=1 (♠A)
     allianceKittyPoints: 0,
   };
-  assert.equal(canDeclareWin({ ...sharedCtxNap, contract: safeNap.contract }), true);
-  assert.equal(canDeclareWin({ ...sharedCtxNap, contract: viewerNap }), true);
+  assert.equal(canDeclareWin(sharedCtxNap), true);
 
-  // Settle via declareEarlyWin and verify 100% win with 14+1+1 = 16 pts
+  // Secret Deputy (Seat 2) holding master ♠A also passes canDeclareWin pre-reveal
+  assert.equal(canDeclareWin({ ...sharedCtxNap, seat: 2 }), true);
+
+  // Settle via declareEarlyWin -> 100% guaranteed win (made = true)
   const stWinNap = makePlayState({
     contract: contract5A,
     hands: [[cardById('♠A')], [cardById('♣2')], [cardById('♦2')], [cardById('♥2')], [cardById('♠2')]],
-    points: [14, 1, 1, 1, 2],
+    points: [10, 2, 4, 2, 1],
     discardedKitty: kittyCards,
     playedCards: playedAllButLast5.map(c => ({ ...c, seat: 0 })),
     trickNo: 9,
@@ -399,235 +386,169 @@ test('Acceptance 5: canDeclareWin works pre-reveal for both sides when all candi
   const settledNap = declareEarlyWin(stWinNap, 0);
   assert.equal(settledNap.lastResult?.made, true);
   assert.equal(settledNap.lastResult?.allTakeLoss, false);
+  assert.equal(settledNap.lastResult?.points, 15);
 
-  // 5B: Block when ONE candidate triggers 20-pt All-Take Loss!
-  // Seat 0=14, Seat 1=5, Seat 2=0, Seat 3=0, Seat 4=0 (sum=19, remaining=1 from ♠A).
-  // If d=1 were deputy, Nap+Dep = 14+5+1 = 20 -> 20-pt All-Take Loss! Even if actual deputy is Seat 2, Seat 0 CANNOT distinguish Seat 1 from Seat 2 pre-reveal!
+  // 5B: Block Nap when sweeping remaining face creates 20-pt All-Take Loss!
+  // Seat0=10, Seat2(deputy)=9, others=0, remaining=1 (♠A) -> finalNap = 20 on bid=15 -> MUST be FALSE!
   assert.equal(
-    canDeclareWin({ ...sharedCtxNap, contract: safeNap.contract, points: [14, 5, 0, 0, 0] }),
+    canDeclareWin({ ...sharedCtxNap, points: [10, 0, 9, 0, 0] }),
     false,
   );
 
-  // 5C: Block when ONE candidate leaves Nap < bid (Seat 0=12, Seat 1=4, Seat 2=0, Seat 3=2, Seat 4=1 -> d=2 gives only 12+0+1=13? Say bid=14: d=1 wins 17, d=2 loses 13 < 14 -> MUST block!)
+  // 5C: Block when internal Nap points fall short (Seat0=9, Seat2=4, Ally=6 -> finalNap=14 < 15 -> FALSE)
+  assert.equal(
+    canDeclareWin({ ...sharedCtxNap, points: [9, 3, 4, 2, 1] }),
+    false,
+  );
+
+  // 5D: Alliance Seat 3 pre-reveal holding master ♠A:
+  // Seat0=10, Seat2(deputy)=4, Seat3(ally)=2, kitty=3 -> taken=19, remaining=1 (♠A) -> Ally total = 2 + 3 + 1 = 6 > 20 - 15 = 5 -> TRUE!
   assert.equal(
     canDeclareWin({
       ...sharedCtxNap,
-      contract: { ...safeNap.contract, num: 14, bidNum: 14 },
-      points: [12, 4, 0, 2, 1],
+      seat: 3,
+      points: [10, 0, 4, 2, 0],
+      allianceKittyPoints: 3,
     }),
-    false,
+    true,
   );
 
-  // 5D: Alliance pre-reveal canDeclareWin when ALL candidates lose for Nap (Seat 3 leads master ♠A, kitty=7, Nap=12, sum=19, remaining=1 -> Alliance has >= 7+1 = 8 > 20-13=7 under ALL candidates!)
-  const stAlly = {
+  // 5E: Verify viewer-safe & COM AI play contracts STILL strictly hide deputy/effectiveNum pre-reveal!
+  const publicNap = serializePublicStateForSeat(stWinNap, 0);
+  assert.equal(publicNap.contract?.deputy, -1);
+  assert.equal(publicNap.contract?.solo, false);
+  assert.equal(publicNap.players[2].role, '');
+  const aiNap = buildBotPlaySafeContract({
+    contract: contract5A,
+    seat: 0,
     hand: [cardById('♠A')],
-    trick: [],
-    trickNo: 9,
     round: 1,
     mult: 1,
     matchScores: [0, 0, 0, 0, 0],
-    playedCards: playedAllButLast5,
-    discardedKitty: [], // Seat 3 doesn't see non-face kitty, faces in kitty would be visible, assume kitty had 7? Use standard 2 kitty cards: say Seat 3 has ♥3? Actually test kitty=3 + points=[12,0,0,4,0] (sum=19: 12+4+3=19, Seat 3 already has 4, Nap has 12, Seat 1/2/4 have 0; R=1 -> Ally under ALL d∈[0,1,2,4] has kitty(3)+Seat3(4)+R(1) = 8 > 20-13=7!)
-    voids: [{}, {}, {}, {}, {}],
-    seat: 3,
-    players: [{ handCount: 1 }, { handCount: 1 }, { handCount: 1 }, { handCount: 1 }, { handCount: 1 }],
-    points: [12, 0, 0, 4, 0],
-    allianceKittyPoints: 3,
-  };
-  const safeAlly = buildBotPlaySafeContract({ contract: contract5A, seat: 3, hand: [cardById('♠A')], round: 1, mult: 1, matchScores: [0, 0, 0, 0, 0] });
-  const viewerAlly = buildViewerSafeContract({ contract: contract5A, viewerSeat: 3, viewerHand: [cardById('♠A')], phase: 'play', round: 1, mult: 1, matchScores: [0, 0, 0, 0, 0] });
-  assert.equal(canDeclareWin({ ...stAlly, contract: safeAlly.contract }), true);
-  assert.equal(canDeclareWin({ ...stAlly, contract: viewerAlly }), true);
-
-  // If Seat 2 had 5 pts and kitty=0 (points=[12,0,5,2,0], kitty=0, R=1): if d=2 is Deputy, Ally ends with 2+1 = 3 <= 7 -> MUST block!
-  assert.equal(
-    canDeclareWin({ ...stAlly, contract: safeAlly.contract, points: [12, 0, 5, 2, 0], allianceKittyPoints: 0 }),
-    false,
-  );
+  });
+  assert.equal(aiNap.knownDeputy, -1);
+  assert.equal(aiNap.contract.deputy, -1);
 });
 
 // =====================================================================
-// Acceptance Test 6: All-Last conditional effectiveNum across candidates
+// Acceptance Test 6: All-Last (round=10) conditional display stays masked while internal effectiveNum drives earlyFinish
 // =====================================================================
-test('Acceptance 6: All-Last conditional targets apply consistently per candidate in earlyFinish, canDeclareWin, and HUD point range', () => {
-  const cAllLast: Contract = {
+test('Acceptance 6: All-Last keeps conditional display pre-reveal while internal effectiveNum drives earlyFinish and result disclosure', () => {
+  const cTeamedWith4th: Contract = {
     nap: 0,
     suit: '♠',
     num: 15,
     bidNum: 15,
-    effectiveNum: 16, // Secret teamed value for d=1 — MUST BE IGNORED pre-reveal!
+    effectiveNum: 16, // Teamed with Seat 1 (4th place)
     solo: false,
     deputy: 1,
     revealedCall: false,
     call: cardById('♥K'),
   };
 
-  // Pre-reveal HUD range: Nap=15, Seat1=1 (4th), others=0, kitty=1
-  const range = computePublicNapPointRange({
+  // Viewer contract stays masked pre-reveal so HUD shows conditional suffix instead of leaking 16
+  const viewerContract = buildViewerSafeContract({
+    contract: cTeamedWith4th,
+    viewerSeat: 0,
+    viewerHand: [cardById('♠A')],
+    phase: 'play',
     round: 10,
     mult: 1,
     matchScores: SCORES_DIFF,
-    contract: cAllLast,
-    phase: 'play',
-    playerPoints: [15, 1, 0, 0, 0],
-    allianceKittyPoints: 1,
   });
-  assert.equal(range.minNapPts, 15);
-  assert.equal(range.maxNapPts, 16);
-  assert.equal(range.minTargetNum, 15);
-  assert.equal(range.maxTargetNum, 16);
+  assert.equal(viewerContract.num, 15);
+  assert.equal(viewerContract.deputy, -1);
+  assert.equal(
+    formatDeclarationDisplay({
+      round: 10,
+      mult: 1,
+      matchScores: SCORES_DIFF,
+      contract: viewerContract,
+      phase: 'play',
+    }).fullText,
+    '宣言 15♠（4位と組んだら16）',
+  );
 
-  // With Nap=15, Seat1=1, kitty=1:
-  // d=1 (4th): napPts=16 >= 16 (win), ally=1
-  // d∈{0,2,3,4}: napPts=15 >= 15 (win), ally>=1
-  // Every candidate wins under its OWN condition -> earlyFinish MUST be TRUE pre-reveal!
+  // Internal judgment uses effectiveNum = 16 pre-reveal!
+  // 1) Alliance = 5 > 20 - 16 = 4 -> immediate earlyFinish (even though 5 <= 20 - 15)
   assert.equal(
     evaluateRoundEarlyFinish({
       round: 10,
       mult: 1,
       matchScores: SCORES_DIFF,
-      contract: cAllLast,
-      playerPoints: [15, 1, 0, 0, 0],
-      allianceKittyPoints: 1,
+      contract: cTeamedWith4th,
+      playerPoints: [0, 0, 5, 0, 0],
+      allianceKittyPoints: 0,
     }),
     true,
   );
-
-  // Whereas with Nap=15, Seat1=0, Seat2=1, kitty=1:
-  // d=1 (4th): napPts=15 < 16 (ongoing!), d=2 (3rd): napPts=15 >= 15 (win) -> MUST NOT earlyFinish!
+  // 2) Nap + 4th = 15 (kitty = 1) -> NOT enough for effectiveNum=16 -> ongoing
   assert.equal(
     evaluateRoundEarlyFinish({
       round: 10,
       mult: 1,
       matchScores: SCORES_DIFF,
-      contract: cAllLast,
-      playerPoints: [15, 0, 1, 0, 0],
+      contract: cTeamedWith4th,
+      playerPoints: [15, 0, 0, 0, 0],
       allianceKittyPoints: 1,
     }),
     false,
   );
-
-  // All-Last All-Take vs 20-bid edge: if gap raises teamed target to 20 (S5=-48, S4=0, S3=48? Check S3-S5=48 -> 12+ceil(48/6)=20; Seat 4=S4, Seat 0=S5)
-  // [-48, -48 + 48? Let's make S5=-48, S4=0, S3=48? S5=-48, S4=-30 (diff 18->15 normal), S3=0 (S3-S5=48->6m=6->12+8=20)]
-  // With scores [-48, -30, 0, 39, 39]: normal=15, teamed (0+1)=max(20, 12+ceil(30/4)=20)=20!
-  const scores20 = [-48, -30, 0, 39, 39];
-  const c20: Contract = {
-    nap: 0,
-    suit: '♠',
-    num: 15,
-    bidNum: 15,
-    solo: false,
+  // 3) If Seat 2 (3rd place) were deputy instead (effectiveNum = 15), same Nap=15, kitty=1 -> wins immediately!
+  const cTeamedWith3rd: Contract = {
+    ...cTeamedWith4th,
     deputy: 2,
-    revealedCall: false,
-    call: cardById('♥K'),
+    effectiveNum: 15,
   };
-  // Even if Nap=20, under d=1 target=20 (Nap wins!), under d=2 target=15 (Nap loses by All-Take!) -> candidates disagree -> FALSE!
   assert.equal(
     evaluateRoundEarlyFinish({
       round: 10,
       mult: 1,
-      matchScores: scores20,
-      contract: c20,
-      playerPoints: [20, 0, 0, 0, 0],
-      allianceKittyPoints: 0,
+      matchScores: SCORES_DIFF,
+      contract: cTeamedWith3rd,
+      playerPoints: [15, 0, 0, 0, 0],
+      allianceKittyPoints: 1,
     }),
-    false,
+    true,
   );
-  // Once voids prove Seat 1 CANNOT hold ♥K (only d∈{0,2,3,4}), target is 15<20 for all remaining candidates -> returns TRUE (All-Take Loss)!
   assert.equal(
     evaluateRoundEarlyFinish({
       round: 10,
       mult: 1,
-      matchScores: scores20,
-      contract: c20,
-      playerPoints: [20, 0, 0, 0, 0],
+      matchScores: SCORES_DIFF,
+      contract: cTeamedWith3rd,
+      playerPoints: [0, 5, 0, 0, 0],
       allianceKittyPoints: 0,
-      voids: [{}, { '♥': true }, {}, {}, {}],
-    }),
-    true,
-  );
-});
-
-// =====================================================================
-// Bonus Test 7: Public voids narrowing accelerates sound judgment without secret access
-// =====================================================================
-test('Test 7: public voids[s][call.suit] narrows candidate set D cleanly without reading secret deputy', () => {
-  const contract: Contract = {
-    nap: 0,
-    suit: '♠',
-    num: 13,
-    bidNum: 13,
-    solo: false,
-    deputy: 1,
-    revealedCall: false,
-    call: cardById('♥K'),
-  };
-  // Nap=5, Seat1=8, others=0, kitty=1. Without voids, d∈[0..4] splits -> false.
-  assert.equal(
-    evaluateRoundEarlyFinish({
-      round: 1,
-      mult: 1,
-      matchScores: [0, 0, 0, 0, 0],
-      contract,
-      playerPoints: [5, 8, 0, 0, 0],
-      allianceKittyPoints: 1,
     }),
     false,
   );
 
-  // Public off-suit voids prove Seats 0, 2, 3, 4 are ALL void in ♥ (cannot hold ♥K) -> D = [1]!
-  const publicVoids: Array<Record<string, boolean>> = [{ '♥': true }, {}, { '♥': true }, { '♥': true }, { '♥': true }];
-  assert.deepEqual(
-    getPublicDeputyCandidates({
-      round: 1,
-      mult: 1,
-      matchScores: [0, 0, 0, 0, 0],
-      contract,
-      voids: publicVoids,
-    }),
-    [1],
-  );
-  assert.equal(
-    evaluateRoundEarlyFinish({
-      round: 1,
-      mult: 1,
-      matchScores: [0, 0, 0, 0, 0],
-      contract,
-      playerPoints: [5, 8, 0, 0, 0],
-      allianceKittyPoints: 1,
-      voids: publicVoids,
-    }),
-    true,
-  );
-
-  // Point range narrows to deterministic [13..13] purely from public voids
-  const narrowedRange = computePublicNapPointRange({
-    round: 1,
-    mult: 1,
-    matchScores: [0, 0, 0, 0, 0],
-    contract,
-    phase: 'play',
-    playerPoints: [5, 8, 0, 0, 0],
-    allianceKittyPoints: 1,
-    voids: publicVoids,
+  // Full engine pre-reveal earlyFinish in All-Last discloses true deputy=1 & settled bid=16 on round-result
+  const stAllLast = makePlayState({
+    round: 10,
+    matchScores: [-18, -4, 2, 10, 10],
+    contract: { ...cTeamedWith4th, num: 15, bidNum: 15, effectiveNum: 16, deputy: 1, revealedCall: false, call: cardById('♥K') },
+    points: [0, 0, 4, 0, 0],
+    allianceKittyPoints: 0,
+    hands: [
+      [cardById('♠3'), cardById('♣3')],
+      [cardById('♠4'), cardById('♥K')],
+      [cardById('♠A'), cardById('♣4')],
+      [cardById('♠5'), cardById('♣5')],
+      [cardById('♠6'), cardById('♣6')],
+    ],
+    trickNo: 8,
+    activeSeat: 2,
   });
-  assert.equal(narrowedRange.minNapPts, 13);
-  assert.equal(narrowedRange.maxNapPts, 13);
-
-  // isPointsGuaranteedForDeclareWin respects public voids too
-  assert.equal(
-    isPointsGuaranteedForDeclareWin({
-      round: 1,
-      mult: 1,
-      matchScores: [0, 0, 0, 0, 0],
-      contract,
-      seat: 0,
-      hand: [cardById('♠A')],
-      points: [5, 7, 0, 0, 0],
-      allianceKittyPoints: 1,
-      remainingPoints: 1,
-      voids: publicVoids,
-    }),
-    true,
-  );
+  let cur = applyPlayCard(stAllLast, 2, '♠A'); // Ally Seat 2 takes +1 face -> ally=5 > 20-16!
+  cur = applyPlayCard(cur, 3, '♠5');
+  cur = applyPlayCard(cur, 4, '♠6');
+  cur = applyPlayCard(cur, 0, '♠3');
+  cur = applyPlayCard(cur, 1, '♠4');
+  assert.equal(cur.contract?.revealedCall, false);
+  assert.equal(cur.earlyFinish, true);
+  const done = advanceAfterTrick(cur);
+  assert.equal(done.lastResult?.made, false);
+  assert.equal(done.lastResult?.deputy, 1);
+  assert.equal(done.lastResult?.bid, 16);
 });

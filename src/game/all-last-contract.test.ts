@@ -417,16 +417,16 @@ test('Exceptions: voluntary Solo shows conditional pre-reveal & confirms on reve
   );
 });
 
-test('Pre-reveal earlyFinish and canDeclareWin never fire based on secret effectiveNum or secret deputy points', () => {
+test('Pre-reveal earlyFinish and canDeclareWin evaluate strictly from internal effectiveNum and true deputy regardless of revealedCall', () => {
   const { state } = setupAllLastPlay({
     matchScores: SCORES_DIFF,
     napSeat: 0,
     bidNum: 15,
     deputyChoice: 'fourth',
   });
-  const c = state.contract!;
+  const c = state.contract!; // deputy=1 (4th), effectiveNum=16, revealedCall=false
 
-  // Case A: Alliance kitty = 5 pts (beats 16 since 5 > 4, does NOT beat 15 since 5 <= 5) -> MUST NOT earlyFinish pre-reveal
+  // Case A: Alliance kitty = 5 pts beats internal effectiveNum=16 (5 > 20 - 16 = 4) -> immediate earlyFinish pre-reveal!
   assert.equal(
     evaluateRoundEarlyFinish({
       round: 10,
@@ -436,22 +436,22 @@ test('Pre-reveal earlyFinish and canDeclareWin never fire based on secret effect
       playerPoints: [0, 0, 0, 0, 0],
       allianceKittyPoints: 5,
     }),
-    false,
+    true,
   );
-  // Once revealedCall = true (effectiveNum = 16), MUST earlyFinish
+  // Boundary control: kitty = 4 pts does NOT beat effectiveNum=16 -> ongoing
   assert.equal(
     evaluateRoundEarlyFinish({
       round: 10,
       mult: 1,
       matchScores: SCORES_DIFF,
-      contract: { ...c, revealedCall: true, num: 16 },
+      contract: c,
       playerPoints: [0, 0, 0, 0, 0],
-      allianceKittyPoints: 5,
+      allianceKittyPoints: 4,
     }),
-    true,
+    false,
   );
 
-  // Case B: Nap has 15 pts and kitty = 1 (15 wins if deputy != 4th, loses if deputy == 4th -> 16) -> MUST NOT earlyFinish pre-reveal
+  // Case B: Nap has 15 pts and kitty = 1 -> internal effectiveNum=16 is NOT reached -> ongoing!
   assert.equal(
     evaluateRoundEarlyFinish({
       round: 10,
@@ -463,22 +463,21 @@ test('Pre-reveal earlyFinish and canDeclareWin never fire based on secret effect
     }),
     false,
   );
-
-  // Case C: Alliance kitty = 6 pts (beats BOTH 15 and 16 regardless of deputy) -> CAN earlyFinish pre-reveal
+  // Once hidden deputy (Seat 1) contributes 1 pt -> 15 + 1 = 16 >= 16 -> immediate earlyFinish pre-reveal!
   assert.equal(
     evaluateRoundEarlyFinish({
       round: 10,
       mult: 1,
       matchScores: SCORES_DIFF,
       contract: c,
-      playerPoints: [0, 0, 0, 0, 0],
-      allianceKittyPoints: 6,
+      playerPoints: [15, 1, 0, 0, 0],
+      allianceKittyPoints: 1,
     }),
     true,
   );
 
-  // Case D: Round 1 secret deputy points leak guard -> Seat 1 (secret deputy) took 0, Seat 3 took 6 pts, Nap took 5 pts
-  // Under d=3 (Seat 3 could be deputy), alliance has 0 pts -> MUST NOT earlyFinish pre-reveal
+  // Case C: Round 1 secret deputy (Seat 1) points count toward internal napPts/allyPts immediately
+  // Nap=5, Seat1(deputy)=0, Seat3(ally)=6 -> allyPts=6 > 20-15=5 -> immediate earlyFinish!
   assert.equal(
     evaluateRoundEarlyFinish({
       round: 1,
@@ -488,12 +487,12 @@ test('Pre-reveal earlyFinish and canDeclareWin never fire based on secret effect
       playerPoints: [5, 0, 0, 6, 0],
       allianceKittyPoints: 0,
     }),
-    false,
+    true,
   );
 
-  // canDeclareWin guard for Alliance Seat 2 holding master ♥Q (♠A played)
-  const masterCard = cardById('♥Q');
-  // Alliance Seat 2 has kitty = 3, remainingPoints = 2 (total 5: beats 16, NOT 15) -> must be FALSE pre-reveal
+  // canDeclareWin check for Alliance Seat 2 holding master ♠A (♥Q and ♠2 played) against internal effectiveNum=16
+  const masterCard = cardById('♠A');
+  // Alliance Seat 2 has kitty = 3, remainingPoints = 2 (total 5 > 20 - 16 = 4) -> TRUE pre-reveal!
   assert.equal(
     isPointsGuaranteedForDeclareWin({
       round: 10,
@@ -506,9 +505,9 @@ test('Pre-reveal earlyFinish and canDeclareWin never fire based on secret effect
       allianceKittyPoints: 3,
       remainingPoints: 2,
     }),
-    false,
+    true,
   );
-  // Alliance Seat 2 with remainingPoints = 3 (total 6: beats BOTH 15 and 16) -> TRUE
+  // With kitty = 2, remainingPoints = 2 (total 4 <= 20 - 16) -> FALSE
   assert.equal(
     isPointsGuaranteedForDeclareWin({
       round: 10,
@@ -518,12 +517,12 @@ test('Pre-reveal earlyFinish and canDeclareWin never fire based on secret effect
       seat: 2,
       hand: [masterCard],
       points: [0, 0, 0, 0, 0],
-      allianceKittyPoints: 3,
-      remainingPoints: 3,
+      allianceKittyPoints: 2,
+      remainingPoints: 2,
     }),
-    true,
+    false,
   );
-  // Full canDeclareWin integration check with master ♥Q (♠A in playedCards)
+  // Full canDeclareWin integration check with master ♠A (♥Q and ♠2 already played) where 15 faces are taken, remainingPoints = 5, kitty = 0 -> Seat 2 sweeps >= 5 > 4 -> TRUE
   assert.equal(
     canDeclareWin({
       hand: [masterCard],
@@ -533,15 +532,15 @@ test('Pre-reveal earlyFinish and canDeclareWin never fire based on secret effect
       mult: 1,
       matchScores: SCORES_DIFF,
       contract: { ...c, num: 15 },
-      playedCards: [cardById('♠A')],
+      playedCards: [cardById('♥Q'), cardById('♠2')],
       discardedKitty: [],
       voids: [{}, {}, {}, {}, {}],
       seat: 2,
       players: [{ handCount: 1 }, { handCount: 1 }, { handCount: 1 }, { handCount: 1 }, { handCount: 1 }],
-      points: [0, 0, 0, 0, 0],
-      allianceKittyPoints: 3,
+      points: [10, 5, 0, 0, 0],
+      allianceKittyPoints: 0,
     }),
-    false,
+    true,
   );
 });
 

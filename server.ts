@@ -1717,7 +1717,7 @@ function serializeOnlineViewForSeat(m: any, viewerSeat: number) {
       m.trick.length === 0 &&
       !!c
     )
-      ? canDeclareWin(buildOnlinePlayCtx(m, viewerSeat, m.botStrategy))
+      ? canDeclareWin(buildOnlineDeclareWinCtx(m, viewerSeat))
       : false,
     revealedKitty: (isKittyPublicPhase && m.discardedKitty)
       ? sortFaceCards(m.discardedKitty.filter((k: Card) => FACE.includes(k.rank)))
@@ -2495,6 +2495,27 @@ function runOnlineBotAuctionSeat(m: any, seat: number) {
     .finally(() => {
       if (auctionRef.botPending) auctionRef.botPending[seat] = false;
     });
+}
+
+function buildOnlineDeclareWinCtx(m: any, seat: number) {
+  const c = m.contract;
+  const hand = m.seats[seat].hand as Card[];
+  return {
+    hand,
+    trick: m.trick,
+    trickNo: m.trickNo,
+    contract: c,
+    playedCards: m.playedCards,
+    voids: m.voids,
+    seat,
+    discardedKitty: seat === c.nap ? m.discardedKitty : (m.discardedKitty || []).filter((k: Card) => FACE.includes(k.rank)),
+    players: m.seats.map((s: any) => ({ handCount: s.hand.length })),
+    points: m.seats.map((s: any) => s.points),
+    allianceKittyPoints: m.allianceKittyPoints,
+    round: m.round,
+    mult: m.mult,
+    matchScores: m.matchScores,
+  };
 }
 
 function buildOnlinePlayCtx(m: any, seat: number, params: StrategyParams) {
@@ -3674,7 +3695,7 @@ wss.on('connection', (ws) => {
       else if (a.type === 'call') onlineCallCard(m, seat, a.suit, a.rank);
       else if (a.type === 'play') onlinePlayCard(m, seat, a.card);
       else if (a.type === 'declare-win' && m.phase === 'play' && m.active === seat && Array.isArray(m.trick) && m.trick.length === 0 && m.contract) {
-        if (canDeclareWin(buildOnlinePlayCtx(m, seat, m.botStrategy))) {
+        if (canDeclareWin(buildOnlineDeclareWinCtx(m, seat))) {
           commitOnlineTurnBank(m, seat);
           const remainingFace = m.seats.flatMap((ps: any) => ps.hand || []).filter((c: Card) => FACE.includes(c.rank));
           m.seats[seat].points += remainingFace.length;

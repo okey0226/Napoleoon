@@ -36,7 +36,7 @@ import {
   inferIntentFromBid,
   evaluateBidPlan,
 } from './ai-tactics.ts';
-import { buildBotPlaySafeContract, evaluateRoundEarlyFinish } from './all-last-contract.ts';
+import { evaluateRoundEarlyFinish } from './all-last-contract.ts';
 import { classifySituation, hashSituation } from './situation.ts';
 import { evaluateSameTwo } from './same-two.ts';
 import { getFullCatalogForStats } from './tactics.ts';
@@ -628,21 +628,13 @@ function simRound(
     const trick: TrickEntry[] = [];
     let pointsInTrick = 0;
 
-    // Lead win declaration check (strictly public/self-hand information only)
+    // Lead win declaration check (uses internal contract state; returns boolean)
     {
       const seat = active;
       const simContract: Contract = { ...contractBase, revealedCall: revealed };
-      const safeDeclare = buildBotPlaySafeContract({
-        contract: simContract,
-        seat,
-        hand: hands[seat],
-        round,
-        mult,
-        matchScores,
-      });
       if (canDeclareWin({
         hand: hands[seat], trick: [], trickNo, round, mult, matchScores,
-        contract: safeDeclare.contract, playedCards: played,
+        contract: simContract, playedCards: played,
         voids, seat, discardedKitty: seat === nap ? discard : discard.filter(c => FACE.includes(c.rank)),
         players: hands.map(h => ({ handCount: h.length })),
         points: roundPts, allianceKittyPoints: allianceKittyPts,

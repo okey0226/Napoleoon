@@ -602,9 +602,9 @@ export function computePublicNapPointRange(opts: {
 }
 
 /**
- * Early finish check that NEVER leaks secret deputy identity or secret All-Last effectiveNum before revealedCall.
- * Uses only public information (revealedCall, soloForced, voids[s][call.suit], playerHandCounts[s] === 0)
- * and returns true ONLY if EVERY admissible candidate configuration `d` agrees on 'nap' vs 'ally' (including 20-pt all-take loss).
+ * Internal meta early-finish judgment:
+ * Evaluates strictly from the true internal contract state (actual deputy/solo, actual effectiveNum,
+ * actual captured points + allianceKittyPoints) without waiting for revealedCall or public candidate agreement.
  */
 export function evaluateRoundEarlyFinish(opts: {
   round: number;
@@ -617,59 +617,34 @@ export function evaluateRoundEarlyFinish(opts: {
   playerHandCounts?: number[];
   soloForced?: boolean;
 }): boolean {
-  const {
-    round,
-    mult,
-    matchScores,
-    contract,
-    playerPoints,
-    allianceKittyPoints,
-    voids,
-    playerHandCounts,
-    soloForced,
-  } = opts;
+  const { round, mult, matchScores, contract, playerPoints, allianceKittyPoints } = opts;
   const nap = contract.nap;
-  const bidNum = resolveContractBidNum(contract);
-  const candidates = getPublicDeputyCandidates({
+  const isSolo = Boolean(contract.solo) || contract.deputy === nap || contract.deputy < 0 || contract.deputy > 4;
+  const dep = isSolo ? -1 : contract.deputy;
+  const targetNum = resolveContractEffectiveNum(
+    { ...contract, solo: isSolo, deputy: dep >= 0 ? dep : nap },
     round,
     mult,
     matchScores,
-    contract,
-    voids,
-    playerHandCounts,
-    soloForced,
-  });
-  const effectiveOverride = contract.revealedCall
-    ? resolveContractEffectiveNum(contract, round, mult, matchScores)
-    : undefined;
+  );
+  const napPts = (playerPoints[nap] || 0) + (dep >= 0 ? (playerPoints[dep] || 0) : 0);
+  const takenTotal = playerPoints.reduce((sum, pt) => sum + (pt || 0), 0) + allianceKittyPoints;
+  const allyPts = takenTotal - napPts;
+  const remainingFaces = Math.max(0, 20 - takenTotal);
 
-  let firstOutcome: 'nap' | 'ally' | null = null;
-  for (const d of candidates) {
-    const res = evaluateCandidateWinLoss({
-      candidateSeat: d,
-      round,
-      mult,
-      matchScores,
-      nap,
-      bidNum,
-      effectiveOverride,
-      playerPoints,
-      allianceKittyPoints,
-    });
-    if (res.outcome === 'ongoing') return false;
-    if (firstOutcome === null) {
-      firstOutcome = res.outcome;
-    } else if (firstOutcome !== res.outcome) {
-      return false;
-    }
+  if (allyPts > 20 - targetNum || (targetNum < 20 && napPts === 20)) {
+    return true;
   }
-
-  return firstOutcome !== null;
+  if (napPts >= targetNum && (targetNum === 20 || allyPts >= 1 || napPts + remainingFaces < 20)) {
+    return true;
+  }
+  return false;
 }
 
 /**
- * Evaluates whether points are guaranteed for the declaring player under ALL publicly admissible
- * candidate deputy/effective-bid configurations (and seat's own hand call-card visibility).
+ * Evaluates whether points are guaranteed for a declaring seat under the true internal state
+ * (actual deputy/solo, actual effectiveNum, and sweeping all remaining face cards to `seat`).
+ * Only the boolean result is ever exposed to the client/UI.
  */
 export function isPointsGuaranteedForDeclareWin(opts: {
   round?: number;
@@ -690,75 +665,33 @@ export function isPointsGuaranteedForDeclareWin(opts: {
     matchScores = [],
     contract,
     seat,
-    hand,
     points,
     allianceKittyPoints,
     remainingPoints,
-    voids,
-    playerHandCounts,
   } = opts;
   const nap = contract.nap;
-  const bidNum = resolveContractBidNum(contract);
-  const callId = contract.call?.id;
+  const isSolo = Boolean(contract.solo) || contract.deputy === nap || contract.deputy < 0 || contract.deputy > 4;
+  const dep = isSolo ? -1 : contract.deputy;
+  const targetNum = resolveContractEffectiveNum(
+    { ...contract, solo: isSolo, deputy: dep >= 0 ? dep : nap },
+    round,
+    mult,
+    matchScores,
+  );
 
-  let candidates: number[];
-  let effectiveOverride: number | undefined;
-  if (contract.revealedCall) {
-    candidates = [contract.solo ? nap : contract.deputy];
-    effectiveOverride = resolveContractEffectiveNum(contract, round, mult, matchScores);
-  } else {
-    const publicD = getPublicDeputyCandidates({
-      round,
-      mult,
-      matchScores,
-      contract,
-      voids,
-      playerHandCounts,
-    });
-    const viewerHoldsCall = Boolean(callId && Array.isArray(hand) && hand.some(c => c.id === callId));
-    if (viewerHoldsCall) {
-      candidates = [seat];
-    } else if (callId) {
-      const filtered = publicD.filter(d => d !== seat);
-      candidates = filtered.length > 0 ? filtered : publicD;
-    } else {
-      candidates = publicD;
-    }
+  const isNapSide = seat === nap || (!isSolo && seat === dep);
+  const currentNapPts = (points[nap] || 0) + (dep >= 0 ? (points[dep] || 0) : 0);
+  const takenTotal = points.reduce((sum, p) => sum + (p || 0), 0) + allianceKittyPoints;
+  const currentAllyPts = takenTotal - currentNapPts;
+
+  if (isNapSide) {
+    const finalNapPts = currentNapPts + remainingPoints;
+    if (targetNum < 20 && finalNapPts === 20) return false;
+    return finalNapPts >= targetNum && (targetNum === 20 || currentAllyPts >= 1 || finalNapPts < 20);
   }
 
-  for (const d of candidates) {
-    const isSolo = d === nap;
-    const candBid = typeof effectiveOverride === 'number'
-      ? effectiveOverride
-      : (isSolo
-        ? bidNum
-        : resolveAllLastEffectiveBid({
-            round,
-            mult,
-            matchScores,
-            napSeat: nap,
-            deputySeat: d,
-            solo: false,
-            bidNum,
-          }));
-    const isNapSide = seat === nap || seat === d;
-    const currentNapPts = (points[nap] || 0) + (isSolo ? 0 : (points[d] || 0));
-    const currentAllyPts =
-      points.reduce((sum, p, i) => sum + (i !== nap && (isSolo || i !== d) ? (p || 0) : 0), 0) +
-      allianceKittyPoints;
-
-    if (isNapSide) {
-      const finalNapPts = currentNapPts + remainingPoints;
-      if (finalNapPts === 20 && candBid < 20) return false;
-      if (!(finalNapPts >= candBid && (candBid === 20 || finalNapPts < 20))) return false;
-    } else {
-      const finalAlliancePts = currentAllyPts + remainingPoints;
-      const allTakeWinForAlly = candBid < 20 && currentNapPts === 20;
-      if (!(finalAlliancePts > 20 - candBid || allTakeWinForAlly)) return false;
-    }
-  }
-
-  return candidates.length > 0;
+  const finalAllyPts = currentAllyPts + remainingPoints;
+  return finalAllyPts > 20 - targetNum || (targetNum < 20 && currentNapPts === 20);
 }
 
 /**

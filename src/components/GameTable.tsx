@@ -2374,19 +2374,11 @@ export function GameTable({
     if (comState.phase !== 'play' || comState.activeSeat !== 0 || comState.trick.length !== 0 || !comState.contract) {
       return false;
     }
-    const safeForHuman = buildBotPlaySafeContract({
-      contract: comState.contract,
-      seat: 0,
-      hand: comState.players[0].hand,
-      round: comState.round,
-      mult: comState.mult,
-      matchScores: comState.matchScores,
-    });
     return canDeclareWin({
       hand: comState.players[0].hand,
       trick: comState.trick,
       trickNo: comState.trickNo,
-      contract: safeForHuman.contract,
+      contract: comState.contract,
       playedCards: comState.playedCards,
       voids: comState.voids,
       seat: 0,
